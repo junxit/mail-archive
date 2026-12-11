@@ -233,7 +233,8 @@ mail-archive/
 │   │   │                       through a foreground session per account; indexing what opened
 │   │   ├── body_cache.py       the On Demand cache, bodies/: least recently used evicted first
 │   │   ├── safety.py           link checks, Authentication-Results, impersonation, trackers
-│   │   ├── exchange.py         MBOX and .eml export, imports
+│   │   ├── exchange.py         MBOX (mboxrd) and .eml export of vault copies; imports of MBOX
+│   │   │                       files and .eml directories into Local/Imported/, as a job (#17)
 │   │   └── send.py             SMTP, outbox, drafts (Phase 4)
 │   ├── demo/                   in-memory fake IMAP server, mail generator and the demo mailbox,
 │   │                           which --demo makes in a temporary directory (D12; tests too)
@@ -255,7 +256,8 @@ mail-archive/
 │       │                       conversation, a file at a time; the bin screen's reads, restores
 │       │                       and purges, the bin's purge at start) and writing.py (U, s, m, #,
 │       │                       u and \Seen on open, which log in through live.py's logins with
-│       │                       the writable opener, which only writing.py names) use it
+│       │                       the writable opener, which only writing.py names) and
+│       │                       exporting.py (X, #17) use it
 │       ├── text.py             one-line fields, dates, fitting text to cells
 │       ├── theme.py            dark and light themes, state colors, glyph sets
 │       ├── widgets/            sidebar, message_list (virtual), list_header, search_box,
@@ -265,8 +267,8 @@ mail-archive/
 │       │                       tree, virtual), status_bar
 │       └── screens/            help, links, source, attachments, settings, add_account, view
 │                               (a saved view's form), removal, bin (the vault bin), writing (the
-│                               folder picker and a delete's question); later bulk, compose, chat,
-│                               insights
+│                               folder picker and a delete's question), export (X's dialog);
+│                               later bulk, compose, chat, insights
 └── tests/  core/  demo/  contract/  integration/  tui/  bench/
 ```
 
@@ -281,6 +283,8 @@ mail-archive/
 │                                     deleted-mail bin, tags, views
 ├── Maildir/<account>/<folder>/       cur/ new/ tmp/
 │   └── cur/<uidvalidity>-<uid>:2,<FLAGS>.eml
+├── Local/Imported/<source>/          imported mail, a Maildir for each source (#17)
+│   └── cur/L<first 16 hex of sha256>:2,.eml
 └── .bin/<id>/<path in the vault>     anything removed from the vault, kept bin_retention_days (30)
     .bin/<id>/.entry.json             its entry's record, what vault.db holds of it (#130)
 
@@ -441,6 +445,18 @@ mail-archive/
   isn't where its record says, records nothing and is named; `doctor` reports its files as
   strays, as before, and nothing deletes them. A record beside no file, as a crash can leave
   between an entry's restore or purge and its directory's removal, records nothing.
+- **Imported mail is local, and no account's** (#17). An import of an MBOX file or a directory
+  of `.eml` files writes each message into its source's Maildir, `Local/Imported/<source>/`,
+  whose directory is the source's name encoded as a folder level is (D2), chosen once; a name a
+  case-insensitive disk would fold into an existing source's is that source. Files are written as
+  archived mail is (`LocalWriter`, beside `FolderWriter`): in `tmp/`, flushed, linked into `cur/`
+  without replacing anything, read back and checked. `vault.db` records them apart from the
+  server's mail (vault migration 0015): `import_sources`, `imported_messages` (one row, and one
+  file, for the same bytes in a source, with its date by D18), and the journal, `imports` and
+  `import_items`, whose items move only forward as `job_items`' do. They aren't in `jobs`,
+  whose accounts the config must keep listing (D7), nor in `messages`, which `doctor`,
+  `rebuild-index`, the lists and search read as a server's mail; none of those reads
+  `Local/` yet, so imported mail is neither listed nor checked by them (a follow-up).
 - **`cache.db` is disposable.** A re-sync and re-index rebuild it, the same way gmail-archiver's
   index works.
 - **File names follow MailVault's style:** a Maildir info suffix, then `.eml`
@@ -2109,6 +2125,7 @@ MailVault's defaults are kept wherever a terminal can deliver them. All keys can
 | *TUI additions:* archive & delete | menu | `D`, then the review screen | 3 |
 | *TUI addition:* remove from vault, to the vault bin: the message, the list's selection, or a conversation's every message (a search's, its hits) | none listed | `R`, then one question for all of them, two for the last copy | 2 |
 | *TUI addition:* the vault bin: put an entry back, purge | none listed | `g b`; `Enter`, `p` and `P` there, each with one question | 2 |
+| Export: the message, the list's selection, or the sidebar's folder or view, as MBOX or `.eml` | menu | `X`, then a dialog for the format and the path | 3 |
 | Bulk operations | menu | `B` | 3 |
 | List ↔ Explorer, scope All/Server/Vault | toggles | `v`, `z` | 1, 2 |
 | Open link N (or list them), save attachment, view source | click | `1`–`9` (`L` lists), `o`, `V` | 1 |
@@ -2465,7 +2482,8 @@ mail-archive archive --account A [--folder F] [--after D] [--before D]
 mail-archive archive-delete ... --dry-run                  Phase 3
 mail-archive jobs [resume|cancel ID]                       Phase 3
 mail-archive backup --to PATH                              Phase 3
-mail-archive export --mbox|--eml ...  /  import mbox|eml PATH              Phase 3
+mail-archive export --mbox FILE|--eml DIR (--account A --folder F | --view NAME)    Phase 3
+mail-archive import mbox FILE [--mboxo] [--name N]  /  import eml DIR [--name N] Phase 3
 mail-archive bin list  /  restore ID  /  purge [--older-than D]
 mail-archive send FILE                                     Phase 4
 mail-archive search [--account A] [--limit N] [--flat] QUERY

@@ -98,6 +98,7 @@ ACTIONS: tuple[Action, ...] = (
     Action("delete", (("number_sign",),), "Delete: to the server's Trash", "Reader, list"),
     Action("undo", (("u",),), "Undo the last change to the server"),
     Action("remove_from_vault", (("R",),), "Remove from vault, to the vault bin", "Reader, list"),
+    Action("export", (("X",),), "Export as MBOX or .eml files"),
     Action("vault_bin", (("g", "b"),), "The vault bin: put back, or purge"),
     Action("search", (("slash",),), "Search all mail; in Explorer, the group"),
     Action("search_folder", (("S",),), "Search the whole folder"),

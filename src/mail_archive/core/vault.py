@@ -17,7 +17,8 @@ The user's copy is the product (docs/PLAN.md §1), so this module keeps three pr
     ├── .mail-archive-vault        the marker: the vault's format version and its id
     ├── vault.db                   custody records: core/migrations/vault/
     ├── Maildir/<account>/<folder>/cur/<uidvalidity>-<uid>:2,<FLAGS>.eml
-    ├── Local/                     reserved, for mail that exists only here (#17, #18)
+    ├── Local/                     mail that exists only here: Imported/<source>/cur/L<hash>:2,.eml
+    │                              for imports (#17, :class:`LocalWriter`); the outbox later (#18)
     └── .bin/                      the vault bin: what leaves the vault, until purged (#33)
 
 ``new/`` exists in every folder but stays empty, and ``tmp/`` holds a file only while it is
@@ -101,6 +102,9 @@ MAILDIR = "Maildir"
 
 #: Reserved at the vault's root, for mail that exists only on this machine (D2).
 LOCAL = "Local"
+
+#: The directory under ``Local/`` that holds imported mail, a Maildir for each source (D2, #17).
+IMPORTED = "Imported"
 
 #: Reserved at the vault's root, for the vault bin (D2).
 BIN = ".bin"
@@ -2886,10 +2890,24 @@ class FolderWriter:
                 the account's directory has been renamed in letter case.
             OSError: If a directory can't be made or read.
         """
-        self.directory = vault.folder_directory(folder)
+        _check_account_directory(vault, folder.account)
+        self._open(vault, vault.folder_directory(folder))
+
+    def _open(self, vault: Vault, directory: Path) -> None:
+        """Get a Maildir's directories ready, and note the files in its ``cur/``.
+
+        Args:
+            vault: The vault.
+            directory: The Maildir, inside the vault.
+
+        Raises:
+            VaultGone: If the vault's directory or its marker is gone.
+            VaultError: If a level of the directory is a symbolic link, or a file.
+            OSError: If a directory can't be made or read.
+        """
+        self.directory = directory
         self._cur = self.directory / "cur"
         self._tmp = self.directory / "tmp"
-        _check_account_directory(vault, folder.account)
         for name in ("cur", "new", "tmp"):
             # The levels found aren't flushed here, unlike the vault bin's (#215): that would be
             # four flushes or more for each folder an archive writes to, for a loss no one has
@@ -3068,6 +3086,37 @@ class FolderWriter:
             )
         self._unsynced = True
         return Written(name, sha256, size, new=False)
+
+
+class LocalWriter(FolderWriter):
+    """Writes messages into a local mailbox: a Maildir under ``Local/``, for mail that exists
+    only on this machine, such as an import's ``Local/Imported/<source>/`` (D2, #17).
+
+    It writes as :class:`FolderWriter` does, to ``tmp/`` and then into ``cur/``, never replacing
+    a file, with :func:`local_file_name`'s ``L<hash>`` names: the same bytes, the same name. A
+    leftover in ``tmp/`` is removed as there, since what it could hold is still in its source.
+    The caller holds :func:`vault_lock` while it writes.
+    """
+
+    def __init__(self, vault: Vault, *levels: str) -> None:
+        """Get a local mailbox's directory ready for writing.
+
+        Args:
+            vault: The vault.
+            *levels: Its directory's levels below ``Local/``, such as ``"Imported"`` and an
+                import source's directory, each a single name.
+
+        Raises:
+            ValueError: If no level is given, or one isn't a single name.
+            VaultGone: If the vault's directory or its marker is gone.
+            VaultError: If a level of the directory is a symbolic link, or a file.
+            OSError: If a directory can't be made or read.
+        """
+        if not levels or any(
+            level in ("", ".", "..") or "/" in level or "\0" in level for level in levels
+        ):
+            raise ValueError(f"not a local mailbox's levels: {levels!r}")
+        self._open(vault, vault.root / LOCAL / Path(*levels))
 
 
 # --- Renaming for flags (D2) ------------------------------------------------------------------

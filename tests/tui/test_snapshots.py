@@ -22,6 +22,7 @@ from mail_archive.core.listing import Row
 from mail_archive.demo.mailbox import DemoMailbox
 from mail_archive.tui.app import MailArchiveApp
 from mail_archive.tui.screens.add_account import AddAccountScreen
+from mail_archive.tui.screens.export import ExportScreen
 from mail_archive.tui.screens.help import HelpScreen
 from mail_archive.tui.screens.settings import SettingsScreen
 from mail_archive.tui.widgets.explorer import ExplorerTree
@@ -33,6 +34,7 @@ from tests.test_autodetect import ISPDB, FakeLookups, document
 from tests.tui.helpers import NARROW_SIZE, SIZE, app_on, body_laid_out_late, settle
 from tests.tui.test_actions import until
 from tests.tui.test_conversations import app_of, made_backends
+from tests.tui.test_export import to_folder
 from tests.tui.test_long_conversations import scrolled_to
 from tests.tui.test_thread_cards import cards_server
 
@@ -397,3 +399,21 @@ def test_saving_a_search_as_a_view(
         await pilot.pause()
 
     assert snap_compare(app_on(demo_mailbox), terminal_size=SIZE, run_before=save_the_search)
+
+
+@pytest.mark.usefixtures("home_above_the_demo")
+def test_the_export_dialog(demo_mailbox: DemoMailbox, snap_compare: Callable[..., bool]) -> None:
+    """``X`` on a folder in the sidebar (#17): the format to choose, and the path it suggests,
+    under ``~``, the same on every machine."""
+
+    async def export_a_folder(pilot: Pilot[None]) -> None:
+        await settle(pilot)
+        app = pilot.app
+        assert isinstance(app, MailArchiveApp)
+        await to_folder(pilot, app, "work", "INBOX")
+        await pilot.press("X")
+        await until(pilot, lambda: isinstance(app.screen, ExportScreen), "the export dialog")
+        app.screen.query_one(Input).cursor_blink = False  # Else it shows or not by the time.
+        await settle(pilot)
+
+    assert snap_compare(app_on(demo_mailbox), terminal_size=SIZE, run_before=export_a_folder)

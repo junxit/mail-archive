@@ -165,6 +165,7 @@ from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, tzinfo
 from functools import partial, wraps
+from pathlib import Path
 from typing import Any, ClassVar
 
 from rich.text import Text
@@ -216,7 +217,7 @@ from mail_archive.core.state import Place
 from mail_archive.core.vault import MAILDIR, RetiredAccount
 from mail_archive.core.views import View
 from mail_archive.core.writes import MoveFolder, Undoable, UndoStack, delete_warning
-from mail_archive.tui import archiving, configuring, removing, syncing, writing
+from mail_archive.tui import archiving, configuring, exporting, removing, syncing, writing
 from mail_archive.tui.archiving import ArchiveRequest, IndexFailed
 from mail_archive.tui.commands import ActionCommands
 from mail_archive.tui.configuring import AccountAdded, LoginTested, ServersFound
@@ -225,7 +226,9 @@ from mail_archive.tui.hangup import HangupWatch
 from mail_archive.tui.keys import BY_NAME, CHORD_TIMEOUT, KeyTable, display
 from mail_archive.tui.live import NO_PASSWORD, LiveChanged, LiveUpdates, Logins, LoginWorked
 from mail_archive.tui.screens.add_account import AddAccountScreen
+from mail_archive.tui.screens.attachments import downloads
 from mail_archive.tui.screens.bin import BinScreen
+from mail_archive.tui.screens.export import ExportChoice, ExportScreen
 from mail_archive.tui.screens.help import HelpScreen
 from mail_archive.tui.screens.removal import ConfirmLastCopy, ConfirmRemoval
 from mail_archive.tui.screens.settings import SettingsScreen
@@ -2819,6 +2822,99 @@ class MailArchiveApp(App[None]):
         if owner is not None:
             return owner
         return self.folder.account if isinstance(self.folder, Folder) else None
+
+    def action_export(self) -> None:
+        """Export vault mail to an MBOX file or ``.eml`` files (#17), once a format and a path
+        are given: in the sidebar, the folder, All Inboxes or the view under its cursor; else,
+        out of the reader, the list's selection; else the reader's or the cursor's message, a
+        conversation's row standing for every message of it, and a search's for its hits
+        alone (#289). Only vault copies are written; the rest are counted."""
+        if "export" in self.jobs:
+            self._tell_running("An export is running already")
+            return
+        if any(isinstance(screen, ExportScreen) for screen in self.screen_stack):
+            return
+        target = self._export_target()
+        if isinstance(target, str):
+            self.notify(target, markup=False)
+            return
+        self.run_worker(
+            partial(self._prepare_export, target),
+            thread=True,
+            group="export-ask",
+            exit_on_error=False,
+        )
+
+    def _export_target(self) -> exporting.Target | str:
+        """Work out what ``X`` exports, from what is on the screen, without the disk.
+
+        Returns:
+            What it exports, or why there's nothing to export.
+        """
+        sidebar = self.query_one(Sidebar)
+        if self.focused is sidebar:
+            node = sidebar.cursor_node
+            data = node.data if node is not None else None
+            if isinstance(data, Folder) and data.source is not None:
+                account = self._account(data.account)
+                owner = self._account_name(account) if account else one_line(data.account)
+                short = data.path[-1] if data.path else data.name
+                label = f"{one_line(data.name)} · {owner}"
+                return exporting.Target(label, short, listed=data.source)
+            if isinstance(data, AllInboxes):
+                return exporting.Target("All Inboxes", "All Inboxes", listed=data.source)
+            if isinstance(data, View):
+                listed = self._explored(data)
+                if listed is None:
+                    return f"Can't export {one_line(data.name)}: its query can't be read."
+                return exporting.Target(f"the view {one_line(data.name)}", data.name, listed=listed)
+            return "Nothing to export there: put the sidebar's cursor on a folder or a view."
+        if self.focused is self.query_one(ExplorerTree):
+            return "Export from the List, or from a folder or view in the sidebar."
+        reader = self.query_one(ReaderPane)
+        messages = self.query_one(MessageList)
+        if self.focused is not reader and messages.display and messages.selected:
+            keys = tuple(sorted(messages.selected))
+            label = f"the {count(len(keys), 'chosen message')}"
+            return exporting.Target(label, "messages", keys=keys)
+        row = reader.row if self.focused is reader else messages.current
+        keys = tuple(row.keys) if row is not None else ()
+        if row is None or not keys:
+            return "Nothing to export: no message is chosen."
+        if len(keys) == 1:
+            return exporting.Target("the message", row.subject or "message", keys=keys)
+        label = f"the conversation's {len(keys):,} messages"
+        return exporting.Target(label, row.subject or "conversation", keys=keys)
+
+    def _prepare_export(self, target: exporting.Target) -> None:
+        """Find where an export would go, on a thread worker, then ask."""
+        directory = downloads()
+        self.call_from_thread(self._ask_export, target, directory)
+
+    def _ask_export(self, target: exporting.Target, directory: Path) -> None:
+        """Ask for the format and the path."""
+        if any(isinstance(screen, ExportScreen) for screen in self.screen_stack):
+            return
+        dialog = ExportScreen(target.label, target.name, directory)
+        self.push_screen(dialog, callback=partial(self._export, target))
+
+    def _export(self, target: exporting.Target, choice: ExportChoice | None) -> None:
+        """Export what the dialog was told, as a job."""
+        if choice is None:
+            return
+        if "export" in self.jobs:
+            self._tell_running("An export is running already")
+            return
+        body = partial(
+            exporting.export,
+            backends=self.backends,
+            config=self.config,
+            target=target,
+            written_as=choice.written_as,
+            destination=choice.destination,
+            tz=self._tz,
+        )
+        self.start_job(Job("export", "Exporting"), body)
 
     def action_sync(self) -> None:
         """Sync every account now, as ``mail-archive sync`` does; and have each account's next

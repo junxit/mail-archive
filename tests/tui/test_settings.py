@@ -821,7 +821,7 @@ async def test_at_80_columns_the_keys_screen_shows_each_name_in_keys_whole(
     """At 80 columns the ``?`` screen's table fits: the long descriptions are cut short, so that
     each key, and each name in [keys], at the end of its row, shows whole."""
     app = app_on(demo_mailbox)
-    async with app.run_test(size=(NARROW_SIZE[0], 60)) as pilot:  # Tall enough for every row.
+    async with app.run_test(size=(NARROW_SIZE[0], 64)) as pilot:  # Tall enough for every row.
         await settle(pilot)
         await pilot.press("question_mark")
         # Settle, not pause: the table is laid out for the width it is drawn at, and Pilot's

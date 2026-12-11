@@ -572,6 +572,7 @@ The TUI:
 | `#` | Delete the message: to the server's Trash, once confirmed. In the reader or the list | `delete` |
 | `u` | Undo the last change to a server: a flag, a move or a delete | `undo` |
 | `R` | Remove the message from your vault, to the vault bin, once confirmed; twice for the last copy. In the list, the selection if there is one; on a conversation, every message of it, from its row or the thread view, after one question for all of them; of a search's conversation, its matches alone. In the reader or the list | `remove_from_vault` |
+| `X` | Export vault mail to one MBOX file or to `.eml` files, after a dialog that asks which and where (`~/Downloads` by default): in the sidebar, the folder, All Inboxes or the view under the cursor; in the list, the selection if there is one, else the message or conversation; in the reader, its message. Mail that isn't in your vault is counted and left out, and no file is ever replaced | `export` |
 | `g b` | Show the vault bin: `enter` puts the entry under the cursor back, `p` purges what is due, `P` the whole bin, each once confirmed | `vault_bin` |
 | `/` | Search all your mail; in Explorer, the group under the cursor, or whose messages show | `search` |
 | `S` | Search the whole folder shown, All Inboxes, or the view shown | `search_folder` |
@@ -791,6 +792,61 @@ saved, and 130 when interrupted.
   reads each new file again to index its text for `search`, showing its progress on a terminal,
   without holding the vault's lock. A file it can't read is named, and indexed by the next
   archive or search; if indexing fails, it says why, and the archive and its exit status stand.
+
+Export and import:
+
+```bash
+# Write a folder's vault mail to a new MBOX file, oldest first, or what a saved view finds
+uv run mail-archive export --mbox ~/Downloads/inbox.mbox --account work --folder INBOX
+uv run mail-archive export --mbox ~/Downloads/starred.mbox --view Starred
+
+# Or as .eml files, one a message, named YYYY-MM-DD subject.eml, in a directory made if needed
+uv run mail-archive export --eml ~/Downloads/inbox --account work --folder INBOX
+
+# Bring in mail from an MBOX file, such as Google Takeout's, or a directory of .eml files at
+# any depth, such as gmail-archiver's emails/; --name names its directory in the vault
+uv run mail-archive import mbox ~/Downloads/Takeout/Mail/Inbox.mbox
+uv run mail-archive import eml ~/gmail-archiver/emails --name gmail-archiver
+
+# An MBOX written with mboxo quoting, as some older programs write it
+uv run mail-archive import mbox old.mbox --mboxo
+```
+
+In the TUI, `X` exports the selection, the message or conversation, or, from the sidebar, the
+folder or view under the cursor (see the keys, above).
+
+- **Export writes your vault's copies.** Mail that isn't in the vault, server only, is counted
+  and left out, never fetched: archive it first. A `.eml` file holds the vault file's bytes
+  exactly. The MBOX turns CRLF line endings into LF, as MBOX readers such as Thunderbird and
+  Apple Mail expect, and uses mboxrd quoting: a line starting `From `, after any number of `>`,
+  gets one more `>`, which reading takes off again. Each message's `From ` line gives the day the
+  server received it, in UTC, and its `Return-Path` as the sender, else `MAILER-DAEMON`.
+- **Names safe on any disk.** A `.eml` file is named by the day the server received it, in your
+  time zone, and its subject, without the characters some file system can't hold
+  (`\ / : * ? " < > |`, each made `_`), control or format characters, or dots and spaces at
+  either end, and cut to 200 bytes.
+- **Never over a file.** An MBOX path that is taken is refused; a taken `.eml` name gets a number,
+  `(2)` and so on. The MBOX is written under a temporary name beside its own and linked to it
+  once whole, so Ctrl-C leaves no MBOX at all. `export` exits 0 when every message in the vault
+  was written, 2 when a vault file couldn't be read (it names each), and 1 on an error.
+- **Imported mail exists only here.** It goes into `Local/Imported/<name>/` in the vault (see The
+  vault, below), outside any account's directory, one file for the same bytes. It isn't any
+  account's mail: the config file needn't list it, and nothing is sent to a server. The TUI's
+  lists and search don't show it yet.
+- **Dates.** Imported mail has no date of arrival from a server, so it takes the date on its
+  MBOX `From ` line (as RFC 4155 writes it, or as Google Takeout does, with a zone), else its
+  `Date` header, else the file's modification time.
+- **Picks up where it stopped, and adds nothing twice.** An import is a job, journaled in
+  `vault.db` before any message is read. Ctrl-C, a crash or a full disk leaves it to be
+  finished: run the same command again and it carries on. Each file is written as archived mail
+  is, in `tmp/`, flushed and linked into `cur/`, then read back and checked. Importing the same
+  file or directory again adds nothing, and an MBOX that has changed since an interrupted import
+  is imported afresh, adding only what is new. `import` exits 0 when every message was imported,
+  2 when some couldn't be (it names each), 1 when it couldn't finish, and 130 when interrupted.
+- **Quoting.** MBOX files come in two quotings that nothing in the file tells apart. Import reads
+  mboxrd, which this app writes; `--mboxo` reads the older mboxo, which differs only for a line
+  that read `>From ` before it was quoted. A source's hidden files and symbolic links are left
+  out, as are empty messages, which it counts.
 
 Search:
 
@@ -1281,6 +1337,9 @@ can be on an external drive. Unlike the header cache, it is not disposable.
 ├── vault.db                   the vault's records (SQLite)
 ├── .bin/<id>/                 an entry of the vault bin (see The vault bin, above): its file,
 │                              under the path it had, and beside it .entry.json, its record
+├── Local/
+│   └── Imported/<source>/     mail you imported (see Export and import, above), a Maildir for
+│       └── cur/               each source: L<first 16 hex digits of its sha256>:2,.eml
 └── Maildir/
     └── <account>/
         └── <folder>/          one directory per level of the folder's name
@@ -1584,6 +1643,7 @@ mail-archive/
 │   ├── core/            the library under the TUI and CLI; never imports Textual
 │   │   ├── body_cache.py  the On Demand cache, bodies/: fetched mail, least recently used out first
 │   │   ├── db.py        SQLite connections, transactions and the migration runner
+│   │   ├── exchange.py  export as MBOX or .eml files, and import from them as a resumable job
 │   │   ├── files.py     replacing a file in one step
 │   │   ├── identity.py  message identity, and Message-ID and address normalization
 │   │   ├── imap.py      the IMAP session protocol, its errors and decoding helpers
@@ -1620,6 +1680,7 @@ mail-archive/
 │       ├── work.py      jobs: work on the network or the disk, on threads of their own, with
 │       │                their progress, notifications and cancel
 │       ├── archiving.py archiving with e, and indexing for search, as jobs
+│       ├── exporting.py exporting with X, as a job
 │       ├── syncing.py   syncing with ctrl+r, as a job
 │       ├── writing.py   changing mail on the server with U, s, m, # and u, as jobs
 │       ├── live.py      live updates: a watcher per account, the periodic sync, the status bar's live
@@ -1630,8 +1691,8 @@ mail-archive/
 │       │                reader and a message's body with its folds, the status bar
 │       └── screens/     the keys screen (?), the settings (,) and the add-account form; a
 │                        message's links, its source, and saving an attachment; the form
-│                        that saves a view (N, E); and the folder picker (m) and the
-│                        delete's confirmation (#)
+│                        that saves a view (N, E); the folder picker (m) and the
+│                        delete's confirmation (#); and the export dialog (X)
 ├── tests/               pytest suite: core/, demo/, tui/, the IMAP contract suite in contract/, the benchmarks in bench/, and the Dovecot harness in integration/
 ├── docs/                design and decisions
 ├── .github/             CI workflow and Dependabot configuration
