@@ -46,6 +46,10 @@ LINE = re.compile(r"(\d+\.\d\d)s (setup|call|teardown) +(\S.*)")
 #: What pytest writes in place of the phases quicker than ``--durations-min``, unless it is 0.
 HIDDEN = re.compile(r"\(\d+ durations < \S+ hidden\.")
 
+#: The counts of tests run in pytest's last line, which follows the list in a job that passed,
+#: such as ``1488 passed, 1 skipped, 4490 deselected in 384.31s (0:06:24)``.
+RAN = re.compile(r"(\d+) (?:passed|skipped|xfailed|xpassed)\b")
+
 #: The table's header, before it is wrapped: ``{runs}`` names the runs it was made from.
 HEADER = """\
 How long a test of each test file takes on CI's runner, in milliseconds: its setup, call and
@@ -87,7 +91,8 @@ def read_log(log: str) -> dict[str, float]:
 
     Raises:
         ValueError: If the log doesn't list every test's times, as from a job that ran pytest
-            without ``--durations=0 --durations-min=0``.
+            without ``--durations=0 --durations-min=0``; or if the list ends anywhere but at
+            pytest's last line, counting the tests it timed, as at a line this can't read.
     """
     lines = [PREFIX.sub("", line, count=1) for line in log.splitlines()]
     starts = [number for number, line in enumerate(lines) if START.fullmatch(line)]
@@ -96,11 +101,15 @@ def read_log(log: str) -> dict[str, float]:
     after = lines[starts[-1] + 1 :]
     if any(HIDDEN.match(line) for line in after):
         raise ValueError("it leaves out the quickest tests' times: run with --durations-min=0")
-    tests: dict[str, float] = defaultdict(float)
+    tests: defaultdict[str, float] = defaultdict(float)
+    end = ""
     for line in after:
         if (match := LINE.fullmatch(line)) is None:
+            end = line
             break
         tests[match[3]] += float(match[1])
+    if sum(int(count) for count in RAN.findall(end)) != len(tests):
+        raise ValueError(f"its list of times ends at a line that doesn't count its tests: {end!r}")
     return dict(tests)
 
 

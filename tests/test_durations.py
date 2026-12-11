@@ -38,8 +38,8 @@ def log(*lines: str) -> str:
 
 def test_a_jobs_log_gives_each_tests_setup_call_and_teardown_together() -> None:
     """Each test the list of times names, by its node id, with spaces and brackets, counts
-    with its phases' seconds added up; a line like one of the list before it or after it
-    counts for nothing."""
+    with its phases' seconds added up, skipped ones too, as pytest's last line counts them; a
+    line like one of the list before it or after it counts for nothing."""
     tests = read_log(
         log(
             "Current runner version: '2.338.2'",
@@ -54,7 +54,7 @@ def test_a_jobs_log_gives_each_tests_setup_call_and_teardown_together() -> None:
             "0.00s setup    tests/core/test_vault.py::test_skipped",
             "0.00s teardown tests/core/test_vault.py::TestNames::test_a_name",
             "0.00s teardown tests/core/test_vault.py::test_skipped",
-            "3 passed, 1 skipped, 4490 deselected in 384.31s (0:06:24)",
+            "2 passed, 1 skipped, 4490 deselected in 384.31s (0:06:24)",
             "2.00s call     tests/test_cli.py::test_printed_after_the_list",
             "Post job cleanup.",
         )
@@ -84,15 +84,26 @@ def test_a_jobs_log_gives_each_tests_setup_call_and_teardown_together() -> None:
                 "4.15s call     tests/tui/test_writes.py::test_a",
                 "",
                 "(2 durations < 0.005s hidden.  Use -vv to show these durations.)",
+                "2 passed in 4.16s",
             ],
             "--durations-min=0",
         ),
+        (
+            [
+                "============================= slowest durations =============================",
+                "4.15s call     tests/tui/test_writes.py::test_a",
+                "4.1s call     tests/tui/test_writes.py::test_b",
+                "2 passed in 8.25s",
+            ],
+            "ends at a line that doesn't count its tests: '4.1s call ",
+        ),
     ],
-    ids=["only the slowest tests", "not the quickest tests"],
+    ids=["only the slowest tests", "not the quickest tests", "a line it can't read"],
 )
 def test_a_log_that_leaves_any_tests_time_out_is_refused(lines: list[str], says: str) -> None:
     """A job that listed only its slowest tests, or left out its quickest, gives no times, and
-    says which option it needs."""
+    says which option it needs; nor does a list with a line that isn't a time, which would
+    leave out the times after it, and which it names."""
     with pytest.raises(ValueError, match=says):
         read_log(log(*lines))
 
@@ -153,6 +164,7 @@ def test_the_script_reads_each_runs_test_jobs_through_gh_and_writes_the_table(
                 return log(
                     "============================= slowest durations =============================",
                     f"{seconds}.00s call     tests/test_{job[3]}.py::test_one",
+                    f"1 passed, 9 deselected in {seconds}.01s",
                 )
         raise AssertionError(arguments)
 
