@@ -824,7 +824,9 @@ With `--flat`, each match prints on its own line, newest first, and none is gath
 
   Mail archived by an earlier build of mail-archive may have been read with another Message-ID:
   before relying on these states, delete `cache.db`, sync again, and run
-  `mail-archive rebuild-index`.
+  `mail-archive rebuild-index`. Deleting `cache.db` drops any vault file renames noted in it and
+  not yet made (see Vault file names follow the flags, above): those files keep their old flag
+  letters until their messages' flags next change, and `doctor` doesn't look for such names yet.
 
 Every term must match. A term matches inside words, and ignores case and accents: `cafe` finds
 "Café", and `isket` finds "Brisket".
@@ -1224,12 +1226,16 @@ Logs go to the `logs/` folder of the app data directory:
 | `locks/<account>.lock` | One empty file per account, which a running sync locks so that no second sync of that account starts |
 | `locks/vault-<id>.lock` | One empty file per vault, which `archive`, `doctor` and `rebuild-index` lock while they run |
 
-The cache is disposable. Deleting `cache.db` loses nothing but time: the next sync fetches every
+The cache is disposable. Deleting `cache.db` loses nothing but time, and any vault file renames
+noted in it and not yet made: the next sync fetches every
 header again, and the TUI as it opens, or the next archive or search, indexes the vault's mail
 again, which puts mail only in your vault back in its conversations once a sync has swept the
 account, on Gmail by the conversation id the vault keeps for it (see Conversations, above);
 the TUI opens in All until you pick another scope, and each folder in the List. It never holds
 message bodies, only the search index of their words, and it isn't the vault.
+A vault file whose rename goes with it keeps its old flag letters until its message's flags next
+change (see Vault file names follow the flags, above), and `doctor` doesn't look for such names
+yet.
 Deleting `bodies/` loses nothing either: the reader fetches that mail again when it is opened.
 
 ### The vault

@@ -1,0 +1,2 @@
+- Changed: the roadmap adds the ten tickets filed on 2026-12-11, #423 in Phase 2 and nine in Later, and folds #268 into #311, as the owner decided (roadmap-2026-12-11)
+- Fixed: README says that deleting `cache.db` also drops the vault file renames not yet made, whose files keep their old flag letters until their flags change (roadmap-2026-12-11)
