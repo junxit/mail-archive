@@ -2,7 +2,8 @@
 
 With no command it opens the TUI. The commands work without it, for scripts and quick changes.
 Exit codes: 0 on success, 1 on an error, 2 on a usage error, and 130 when interrupted. For
-``sync`` and ``archive`` (docs/PLAN.md §8), 2 means they finished but something failed; for
+``sync``, ``archive`` and ``import`` (docs/PLAN.md §8), 2 means they finished but something
+failed; for ``export``, that a vault file couldn't be read; for
 ``doctor``, that it found a problem; for ``rebuild-index``, that it left a file out, a
 record's file is missing or changed, or the vault holds mail of an id the config neither lists
 nor has retired; and for ``bin purge``, that an entry due couldn't be deleted. ``search``
@@ -36,6 +37,10 @@ Typical usage example:
     mail-archive sync
     mail-archive sync --account personal --folder INBOX
     mail-archive archive --account work --folder INBOX --after 2024-01-01 --before 2025-01-01
+    mail-archive export --mbox ~/Downloads/inbox.mbox --account work --folder INBOX
+    mail-archive export --eml ~/Downloads/starred --view Starred
+    mail-archive import mbox ~/Downloads/Takeout/Mail/Inbox.mbox --name takeout
+    mail-archive import eml ~/gmail-archiver/emails --name gmail-archiver
     mail-archive search 'from:ines "lunch on friday" -is:read'
     mail-archive doctor
     mail-archive rebuild-index
@@ -90,10 +95,32 @@ from mail_archive.core.bin import REASON_WORDS, BinCheck, BinError, Entry
 from mail_archive.core.conversations import update_indexed
 from mail_archive.core.db import CACHE, CACHE_FILE, DatabaseError, is_corrupt, read_transaction
 from mail_archive.core.db import connect as connect_database
+from mail_archive.core.exchange import (
+    ExchangeError,
+    ExportProgress,
+    ExportResult,
+    ImportProgress,
+    ImportResult,
+    Kind,
+    Quoting,
+    export_eml,
+    export_mbox,
+    listed_keys,
+    run_import,
+    start_import,
+    vault_copies,
+)
 from mail_archive.core.imap import ImapError, ImapSession, WritableSession
 from mail_archive.core.jobs import ArchiveProgress, ArchiveResult, run_archive, start_archive
 from mail_archive.core.links import Linked, LinkProgress, link_by_bytes, mark_renumbered
-from mail_archive.core.listing import Gathered, gathered
+from mail_archive.core.listing import (
+    Gathered,
+    Matching,
+    Source,
+    account_folders,
+    gathered,
+    retired_folders,
+)
 from mail_archive.core.logs import configure_logging
 from mail_archive.core.mime import read_document
 from mail_archive.core.search import (
@@ -146,6 +173,7 @@ from mail_archive.core.vault import (
     retired_accounts,
     vault_lock,
 )
+from mail_archive.core.views import views
 from mail_archive.core.writes import flags_for_vault, owe_renames, renames_owed
 from mail_archive.credentials import CredentialError, Keychain, get_password
 from mail_archive.demo import (
@@ -340,6 +368,81 @@ def build_parser() -> argparse.ArgumentParser:
         help="only mail the server received before this day, written YYYY-MM-DD",
     )
     archive.set_defaults(handler=_archive, check=_archive_account)
+
+    export = commands.add_parser(
+        "export",
+        help="write a folder's or a view's vault mail to an MBOX file or .eml files",
+        description=(
+            "Write the vault's copies of a folder's mail, or of what a saved view finds, to a "
+            "new MBOX file, oldest first, or to .eml files named YYYY-MM-DD subject.eml. The "
+            "MBOX uses mboxrd quoting and LF line endings, and each message's From line gives "
+            "the day the server received it; each .eml file holds the vault file's bytes "
+            "exactly. Mail that isn't in the vault is counted and left out, and nothing is ever "
+            "replaced: a taken .eml name gets a number. Exits 0 when every message in the vault "
+            "was written, 2 when a vault file couldn't be read, 1 on an error, and 130 when "
+            "interrupted, which leaves no MBOX file."
+        ),
+    )
+    written = export.add_mutually_exclusive_group(required=True)
+    written.add_argument("--mbox", metavar="FILE", type=Path, help="write one new MBOX file")
+    written.add_argument(
+        "--eml",
+        metavar="DIR",
+        type=Path,
+        help="write .eml files into this directory, made if it isn't there",
+    )
+    export.add_argument("--account", metavar="A", help="the folder's account")
+    export.add_argument("--folder", metavar="F", help="export this folder of --account's")
+    export.add_argument("--view", metavar="NAME", help="export what this saved view finds")
+    export.set_defaults(handler=_export, check=_export_usage)
+
+    importing = commands.add_parser(
+        "import",
+        help="bring mail into the vault from an MBOX file or a directory of .eml files",
+        description=(
+            "Bring mail into the vault that exists only here: from an MBOX file, such as Google "
+            "Takeout's, or from a directory of .eml files, at any depth. Each source's mail "
+            "goes into Local/Imported/<name>/ in the vault, one file for the same bytes, dated "
+            "by its MBOX From line, else its Date header, else the file's time. An interrupted "
+            "import carries on where it stopped when run again, and importing the same source "
+            "again adds nothing. Exits 0 when every message was imported, 2 when it finished "
+            "but something failed, 1 when it couldn't finish, and 130 when interrupted."
+        ),
+    )
+    sources = importing.add_subparsers(
+        dest="kind", metavar="KIND", title="what to import", required=True
+    )
+    from_mbox = sources.add_parser(
+        "mbox", help="an MBOX file", description="Import the messages of an MBOX file."
+    )
+    from_mbox.add_argument("path", metavar="FILE", type=Path, help="the MBOX file")
+    from_mbox.add_argument(
+        "--mboxo",
+        action="store_true",
+        help=(
+            "read the file as mboxo, which quoted only lines starting 'From ', rather than "
+            "mboxrd; a line that read '>From ' before it was quoted then loses its '>'"
+        ),
+    )
+    from_eml = sources.add_parser(
+        "eml",
+        help="a directory of .eml files",
+        description=(
+            "Import the .eml files in a directory and the directories below it, such as "
+            "gmail-archiver's emails/ tree. Hidden files and symbolic links are left out."
+        ),
+    )
+    from_eml.add_argument("path", metavar="DIR", type=Path, help="the directory")
+    for source in (from_mbox, from_eml):
+        source.add_argument(
+            "--name",
+            metavar="NAME",
+            help=(
+                "what to call the source, which names its directory under Local/Imported/ "
+                "(default: the file's name less .mbox, or the directory's)"
+            ),
+        )
+        source.set_defaults(handler=_import_mail)
 
     finder = commands.add_parser(
         "search",
@@ -637,7 +740,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     except _UsageError as error:
         print(f"mail-archive: error: {error}", file=sys.stderr)
         return 2
-    except (VaultError, VaultBusy, BinError) as error:
+    except (VaultError, VaultBusy, BinError, ExchangeError) as error:
         print(f"mail-archive: error: {safe_line(str(error))}", file=sys.stderr)
         return 1
     except (ConfigError, CredentialError, OSError, DemoBuildError) as error:
@@ -1338,9 +1441,25 @@ class _Progress:
         self._width = 0
 
     def __call__(
-        self, event: SyncEvent | ArchiveProgress | Checked | IndexProgress | LinkProgress
+        self,
+        event: SyncEvent
+        | ArchiveProgress
+        | Checked
+        | IndexProgress
+        | LinkProgress
+        | ExportProgress
+        | ImportProgress,
     ) -> None:
-        if isinstance(event, IndexProgress):
+        if isinstance(event, ExportProgress):
+            self._show(f"  {event.done:,} of {event.total:,} messages")
+        elif isinstance(event, ImportProgress) and event.stage == "finding":
+            if event.total:
+                self._show(f"  finding its messages: {event.done * 100 // event.total}%")
+            else:
+                self._show(f"  finding its messages: {event.done:,} files")
+        elif isinstance(event, ImportProgress):
+            self._show(f"  {event.done:,} of {event.total:,} messages")
+        elif isinstance(event, IndexProgress):
             self._show(f"  indexing for search: {event.done:,} of {event.total:,} messages")
         elif isinstance(event, LinkProgress):
             done, total = event.done, event.total
@@ -1509,6 +1628,233 @@ def _report_unindexed(failed: Sequence[tuple[str, str]]) -> None:
     if len(failed) > _MAX_PROBLEMS:
         more = len(failed) - _MAX_PROBLEMS
         print(f"mail-archive: warning: and {more:,} more; the log has them all", file=sys.stderr)
+
+
+def _export_usage(args: argparse.Namespace, config: Config) -> None:
+    """Check that ``export`` names a folder of an account, or a saved view, and not both.
+
+    Raises:
+        _UsageError: If it doesn't.
+    """
+    if args.view is not None and (args.account is not None or args.folder is not None):
+        raise _UsageError("export takes --view, or --account with --folder, but not both")
+    if args.view is None and (args.account is None or args.folder is None):
+        raise _UsageError("export needs --account with --folder, or --view, to say which mail")
+
+
+def _export(args: argparse.Namespace, backends: Backends) -> int:
+    config = _load(backends)
+    _export_usage(args, config)
+    mounts = backends.check_mounts
+    why = _unreachable(config.vault, check_mounts=mounts)
+    if why is not None:  # As search says: its mail can't be told from mail that isn't there.
+        raise VaultError(f"export can't read the vault at {config.vault}: {why}, then try again")
+    if not (config.vault / MARKER).is_file():
+        print(f"Nothing to export: there's no vault at {config.vault} yet.")
+        return 0
+    vault = open_vault(config.vault, check_mounts=mounts)
+    records = retired_accounts(config.vault)
+    retired = records.keys() - {account.id for account in config.accounts}
+    with contextlib.closing(connect_database(backends.data_dir / CACHE_FILE, CACHE)) as cache:
+        if args.view is not None:  # A view's query can name words in bodies, as a search can.
+            with attach_vault(cache, vault):
+                _index_before_searching(cache, vault)
+        with vault_lock(backends.data_dir / LOCK_DIR, vault), attach_vault(cache, vault):
+            if args.view is not None:
+                listed, what = _view_mail(cache, args.view, retired, config.me(records.values()))
+            else:
+                listed, what = _folder_mail(cache, config, args.account, args.folder, retired)
+            chosen = vault_copies(cache, listed_keys(cache, listed))
+            if not chosen.copies:
+                print(safe_line(_nothing_to_export(what, chosen.missing)))
+                return 0
+            progress = _Progress(sys.stderr) if sys.stderr.isatty() else None
+            try:
+                if args.mbox is not None:
+                    result = export_mbox(vault, chosen, args.mbox.expanduser(), progress=progress)
+                else:
+                    result = export_eml(vault, chosen, args.eml.expanduser(), progress=progress)
+            finally:
+                if progress is not None:
+                    progress.clear()
+    return _report_export(result, what)
+
+
+def _view_mail(
+    cache: sqlite3.Connection, name: str, retired: Iterable[str], me: Iterable[str]
+) -> tuple[Matching, str]:
+    """Find a saved view by its name, in any letter case, and the mail it finds now.
+
+    Returns:
+        Its mail, and what to call it.
+
+    Raises:
+        _UsageError: If no view has the name, or its query can't be read.
+    """
+    saved = views(cache)
+    found = [view for view in saved if view.name == name] or [
+        view for view in saved if view.name.casefold() == name.casefold()
+    ]
+    if not found:
+        raise _UsageError(f"there's no saved view named {safe_line(name)!r}")
+    view = found[0]
+    try:
+        query = parse_query(view.query)
+    except QueryError as error:
+        raise _UsageError(f"can't read the view's query: {safe_line(str(error))}") from None
+    matching = Matching(query, retired=tuple(sorted(retired)), me=tuple(sorted(me)))
+    return matching, f"the view {view.name}"
+
+
+def _folder_mail(
+    cache: sqlite3.Connection, config: Config, account: str, name: str, retired: Iterable[str]
+) -> tuple[Source, str]:
+    """Find an account's folder by its name, as the server lists it, or as the vault knows it.
+
+    A retired account's folders are those the vault holds its mail from (D7).
+
+    Returns:
+        Its rows' source, and what to call it.
+
+    Raises:
+        ConfigError: If no account, listed or retired, has the id.
+        _UsageError: If the account has no such folder, or it holds no mail of its own.
+    """
+    if account in retired:
+        folders = next(found for owner, found in retired_folders(cache) if owner.account == account)
+    else:
+        _chosen(config, account, config.path)
+        folders = account_folders(cache, account)
+    matches = [folder for folder in folders if folder.name == name] or [
+        folder for folder in folders if folder.is_inbox and name.upper() == "INBOX"
+    ]
+    if not matches:
+        raise _UsageError(
+            f"{account} has no folder named {safe_line(name)!r} that the last sync or the vault "
+            "knows; sync first if it's new"
+        )
+    if matches[0].source is None:
+        raise _UsageError(f"{safe_line(name)!r} holds no mail of its own, only other folders")
+    return matches[0].source, f"{matches[0].name} ({account})"
+
+
+def _nothing_to_export(what: str, missing: int) -> str:
+    """Say that a folder or view has no mail in the vault to export."""
+    if not missing:
+        return f"Nothing to export: {what} holds no mail."
+    if missing == 1:
+        return (
+            f"Nothing to export: the message in {what} isn't in your vault yet; archive it first."
+        )
+    return (
+        f"Nothing to export: none of the {missing:,} messages in {what} is in your vault yet; "
+        "archive them first."
+    )
+
+
+def _report_export(result: ExportResult, what: str) -> int:
+    """Print what an export did.
+
+    Returns:
+        The exit code: 0, or 2 when a vault file couldn't be read.
+    """
+    where = result.destination
+    print(
+        safe_line(
+            f"Exported {_count(result.exported, 'message')} of {what}, {_size(result.bytes)}, "
+            f"to {where}."
+        )
+    )
+    if result.missing == 1:
+        print("  Left out 1 message that isn't in your vault; archive it first to export it.")
+    elif result.missing:
+        print(
+            f"  Left out {result.missing:,} messages that aren't in your vault; archive them "
+            "first to export them."
+        )
+    for file, why in result.failed[:_MAX_PROBLEMS]:
+        print(
+            f"mail-archive: warning: couldn't read {safe_line(file)} in the vault: "
+            f"{safe_line(why)}",
+            file=sys.stderr,
+        )
+    if len(result.failed) > _MAX_PROBLEMS:
+        more = len(result.failed) - _MAX_PROBLEMS
+        print(f"mail-archive: warning: and {more:,} more", file=sys.stderr)
+    return 2 if result.failed else 0
+
+
+def _import_mail(args: argparse.Namespace, backends: Backends) -> int:
+    config = _load(backends)
+    vault = open_vault(config.vault, create=True, check_mounts=backends.check_mounts)
+    quoting = Quoting.MBOXO if getattr(args, "mboxo", False) else Quoting.MBOXRD
+    progress = _Progress(sys.stderr) if sys.stderr.isatty() else None
+    with vault_lock(backends.data_dir / LOCK_DIR, vault), _vault_db(vault) as vault_db:
+        try:
+            plan = start_import(
+                vault,
+                vault_db,
+                args.path.expanduser(),
+                Kind(args.kind),
+                name=args.name,
+                quoting=quoting,
+                progress=progress,
+            )
+        finally:
+            if progress is not None:
+                progress.clear()
+        print(
+            safe_line(
+                f"Importing {plan.path} into {vault.root / plan.source.path}: "
+                f"{_count(plan.pending, 'message')}"
+            )
+        )
+        if plan.resumed:
+            print(f"  Carrying on with import {plan.id}, which a run didn't finish.")
+        for cancelled in plan.cancelled:
+            print(f"  Import {cancelled} of it was cancelled, as the file has changed since.")
+        try:
+            result = run_import(vault, vault_db, plan, progress=progress)
+        finally:
+            if progress is not None:
+                progress.clear()
+    return _report_import(result)
+
+
+def _report_import(result: ImportResult) -> int:
+    """Print what an import run did.
+
+    Returns:
+        The exit code: 0 when it finished with nothing failed, 2 when something failed, and 1
+        when it stopped before the end.
+    """
+    print(
+        f"Imported {_count(result.imported, 'message')}, {_size(result.bytes)}; "
+        f"{result.already:,} {'was' if result.already == 1 else 'were'} in the vault already."
+    )
+    if result.skipped:
+        print(f"  Left out {_count(result.skipped, 'empty message')}.")
+    if result.temporary_removed:
+        removed = _count(result.temporary_removed, "file")
+        print(f"  Removed {removed} an interrupted import had left half written.")
+    for kept in result.temporary_kept:
+        print(f"  Left {safe_line(kept)} in place: a file in cur/ has its name.")
+    for where, why in result.problems[:_MAX_PROBLEMS]:
+        print(
+            f"mail-archive: warning: {safe_line(where)}: {safe_line(why)}",
+            file=sys.stderr,
+        )
+    if len(result.problems) > _MAX_PROBLEMS:
+        more = len(result.problems) - _MAX_PROBLEMS
+        print(f"mail-archive: warning: and {more:,} more", file=sys.stderr)
+    if result.error is not None:
+        print(
+            f"mail-archive: error: import {result.id} stopped: {safe_line(result.error)}; run "
+            "the same import again to carry on",
+            file=sys.stderr,
+        )
+        return 1
+    return 2 if result.failed else 0
 
 
 def _search(args: argparse.Namespace, backends: Backends) -> int:
