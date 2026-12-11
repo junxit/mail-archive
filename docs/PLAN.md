@@ -1382,6 +1382,8 @@ untagged `FETCH` carries where the server sends one, as Dovecot does in CI and R
 Example 14 (§3.1.4) shows; no RFC owes that `FETCH` (§3.1.3's MUST is `UNCHANGEDSINCE`'s, and
 RFC 3501 §6.4.6 says `.SILENT` prevents it), so for the UIDs it doesn't name a `UID FETCH`
 of `FLAGS` and `MODSEQ` follows, which every server answers for each message it holds (#203).
+A Gmail label move does the same, with `X-GM-LABELS` in its fetch, since Gmail sends no such
+`FETCH` (#311, below).
 One rule in `writes._confirmed` reads both — some UIDs named is taken as complete, so a UID
 missing from it didn't take; none named while the capability is advertised means the write
 took nothing; none named without it means nothing was owed and nothing can be told.
@@ -1439,17 +1441,30 @@ the change left them.
 
 A Gmail label move (`m` between two label views, D2) is up to four stores on All Mail's UIDs:
 `+X-GM-LABELS` of the target's label, `+FLAGS (\Flagged)` into Starred, `-X-GM-LABELS` of the
-source's label and `-FLAGS` out of Starred. `writes._confirmed` reads each one's MODSEQs on
-their own (#176). A store with nothing to change on a message draws no new mod-sequence for it
-(RFC 7162 §3.1.11; the contract suite checks it against Dovecot), so each store names the
-messages it changed:
+source's label and `-FLAGS` out of Starred. Each goes to every message. The first two count as
+`m`'s change only on the messages whose rows lack the label, or the flag (#268, as the owner
+amended it on 2026-12-11): on a message the target's list shows already, the store changes
+nothing, and were its reply to name the message all the same, or nothing owed to tell, as
+without CONDSTORE, or a fetch to stand in for the reply (below), undo would take away a label
+the message had before `m`. So undo reverses them only where they count: such a message leaves
+the view as asked, keeps the label, and its undo puts back only what came off. The store still
+goes to it, since a row can be out of date: webmail may have taken the label off since the
+last sync, or this app's own `m` out of Starred, whose flag only the next sync writes into the
+row; with the source's store alone, the message would leave the view it was in for no other.
+There it lands in the target's view, as its note says, and its undo leaves the target's label
+or flag on. `writes._confirmed` reads each store's MODSEQs on their own (#176). A store with
+nothing to change on a message draws no new mod-sequence for it (RFC 7162 §3.1.11; the contract
+suite checks it against Dovecot), so each store names the messages it changed, where the server
+names any; for the UIDs no store's reply named, as all of them on Gmail, a fetch follows (#311,
+below):
 
 | The UID's stores | Read as | Written down | Undo |
 |---|---|---|---|
-| every one named it | moved | its row's labels | reverses every store |
-| some did, some didn't | moved: the silent ones had nothing to change on it | its row's labels | reverses only those that named it |
-| none did, under CONDSTORE | gone, or labeled as the move would leave it already | nothing; a move none of whose messages moved is refused | has nothing for it |
-| no CONDSTORE | the server's word | its row's labels | reverses every store |
+| every one sent for it named it | moved | its row's labels | reverses every store that counts for it |
+| some did, some didn't | moved: the silent ones had nothing to change on it | its row's labels | reverses only those that named it and count for it |
+| none did, under CONDSTORE, and a fetch after them shows each one's change made since the move's `SELECT` | moved | the labels the fetch shows | reverses every store that counts for it |
+| none did, under CONDSTORE, and the fetch doesn't | gone, or labeled as the move would leave it already, or changed by another client since | nothing; a move none of whose messages moved is refused | has nothing for it |
+| no CONDSTORE | the server's word | its row's labels | reverses every store that counts for it |
 
 The row stays present, since the message never leaves All Mail, where it lives: it takes the
 new labels, so it leaves one view's list and joins the other's at once, and its vault copy
@@ -1458,8 +1473,9 @@ the next sweep too, which searches All Mail again only when mail arrives or leav
 vault copy then read as only copy, which invariant 3 forbids. A flag, as Starred's, is left to
 the next sync, which finds it as a change and renames the vault file to match (D2); a flag
 change made first can't hide it, since no write moves the folder's cached HIGHESTMODSEQ. The
-undo's own stores are read the same way: one none of whose stores names the message is
-refused, and the row stays as the move left it.
+undo's own stores are read the same way, with a fetch after them read against the undo's own
+`SELECT`: one that neither its stores nor its fetch show put back is refused, and the row stays
+as the move left it; one its fetch shows put back takes the labels the fetch shows.
 
 **How a label goes to Gmail (#232).** Google's IMAP extensions page has `X-GM-LABELS` as a
 list of IMAP astrings, "encoded in UTF-7 as appropriate", and shows a label with a space
@@ -1502,15 +1518,36 @@ neither a place nor a view, as one only the vault has, which the picker lists to
 label to add, and from a view the store taking the view's label away would go out alone.
 Moves to Trash and Spam stay real moves, as `#` sends them, and so do moves out of them.
 
-A label move rests on the server sending the untagged `FETCH` for what a `.SILENT` store
-changed, as Dovecot does, which a flag change no longer does (#203); RFC 7162 requires it only
-of a store with `UNCHANGEDSINCE` (§3.1.3), and what Gmail sends for a label store is
-unobserved. If Gmail sends none, every label move and its
-undo still happens on the server, but reads as the third row: the app says the server changed
-nothing, writes nothing down, and the list trails the server until the next sync. If it sends
-one for flag stores and none for label stores, a move into Starred is confirmed by its flag
-store alone, so its undo takes `\Flagged` away, leaves `\Inbox` off, and says it put the
-message back as it was.
+**What confirms a label move (#311).** Gmail sends no untagged `FETCH` for a `.SILENT` store
+of labels or flags: on the owner's account (2026-12-11), `m` into a label and into Starred,
+then `u`, each said the server changed nothing while Gmail's web view showed the change made.
+So a label move, and its undo, no longer rest on that reply. For the UIDs no store's reply
+named, a `UID FETCH` of `FLAGS`, `MODSEQ` and `X-GM-LABELS` follows (`writes._relabeled_since`),
+read as a flag change's is: a UID it shows with every store sent for it made, the label or flag
+each added there and the one each took away gone, and with a MODSEQ above the HIGHESTMODSEQ the
+write's own `SELECT` reported, moved. Its row takes the labels the fetch shows, which may hold
+another client's changes too, while a flag stays the next sync's; the fetched MODSEQs never go
+into the folder's cached HIGHESTMODSEQ; and nothing touches `present`, so nothing reads as only
+copy. Every store sent is checked, the target's on a message whose row showed its label
+included, so the message must be in the target's view and out of the source's. Anything else is
+refused, as the table's fourth row says: one the fetch doesn't show is gone; one it shows
+unchanged since the `SELECT` had the labels already; one it shows without a store's change
+didn't keep it, or another client changed it back, and the refusal says it changed since, but
+not as moved; one whose labels can't be read is left out. A fetch that fails refuses the move,
+saying it may be on the server. Where every UID is named, as by the fake server's stores, which
+name what they change, nothing is fetched; nor is anything without CONDSTORE, or in a folder
+whose `SELECT` reports no HIGHESTMODSEQ. Each fetch logs one INFO line of counts, as #203's do.
+
+As with #203's fetch, the MODSEQ says only that something changed the message since the
+`SELECT`: another client's change to its labels or flags raises it too. And the fetch can't say
+which of the stores sent for a message changed it, so its undo reverses each of them that counts
+for it (`writes._took`). That is right where the list is: the target's store counts only on a
+message whose row lacks its label, or flag (#268), and the source's comes off a message the
+source's list shows. Where the list is out of date, as when webmail gave the message the
+target's label, or a star, since the last sync, or this app's own move into Starred did, whose
+flag the row lacks until the next sync, the target's store changes nothing and counts all the
+same, so `u` takes away a label, or a star, the message had before `m`; the row still takes the
+server's labels, and nothing reads as only copy.
 
 Undo keeps its steps in memory for the run: each one opens its folder read-write, checks the
 UIDVALIDITY the write saw, and re-flags or moves the mail back by the UID the server gave it; a

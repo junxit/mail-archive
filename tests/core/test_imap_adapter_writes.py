@@ -9,11 +9,14 @@ their UID sets, the exact bytes of an ``APPEND``'s literal, and that no path sen
 
 import socket
 from collections.abc import Callable, Iterator
+from contextlib import closing
 from datetime import UTC, datetime
+from pathlib import Path
 
 import pytest
 from imapclient.response_parser import parse_response
 
+from mail_archive.core.db import CACHE, connect
 from mail_archive.core.imap import NO_UIDPLUS, ImapCommandError
 from mail_archive.core.imap_adapter import (
     GuardedIMAPClient,
@@ -24,6 +27,7 @@ from mail_archive.core.imap_adapter import (
     connect_writable,
 )
 from mail_archive.core.imap_guard import ReadOnlyViolation
+from mail_archive.core.writes import MoveFolder, ServerCopy, move_messages, undo
 from tests.messages import PLAIN
 from tests.scripted_imap import AFTER_LOGIN, PASSWORD, ScriptedServer
 
@@ -168,6 +172,56 @@ def test_gmail_labels_go_out_where_the_server_has_them(server: ScriptedServer) -
     sent = bytes(server.received)
     assert b"UID STORE 3 +X-GM-LABELS.SILENT (Receipts)\r\n" in sent
     assert b"UID STORE 3 -X-GM-LABELS.SILENT (\\Inbox)\r\n" in sent
+
+
+def test_a_gmail_label_move_its_stores_name_nothing_for_is_checked_by_a_uid_fetch_on_the_wire(
+    server: ScriptedServer, tmp_path: Path
+) -> None:
+    """Gmail sends no untagged FETCH for a .SILENT store of labels (#311). A label move then
+    sends a UID FETCH of FLAGS, MODSEQ and X-GM-LABELS for the message no store named, on All
+    Mail open read-write, and reads Gmail's labels back as its stores spelled them, with a
+    MODSEQ above the SELECT's: the move from INBOX to Receipts stands on that reply, and so does
+    its undo, by a fetch of its own."""
+    server.after_login = AFTER_LOGIN + " X-GM-EXT-1"
+    server.replies["UID STORE"] = _reply(b"")
+    shown = iter([(41, b"(Receipts)"), (42, b"(\\Inbox)")])
+
+    def fetched(tag: str, command: bytes) -> bytes:
+        modseq, labels = next(shown)
+        line = b"* 1 FETCH (UID 3 FLAGS () MODSEQ (%d) X-GM-LABELS %s)\r\n" % (modseq, labels)
+        return line + b"%s OK done\r\n" % tag.encode()
+
+    server.replies["UID FETCH"] = fetched
+    copy = ServerCopy(
+        row=1,
+        account="work",
+        folder="[Gmail]/All Mail",
+        delimiter="/",
+        special_use="\\All",
+        uidvalidity=7,
+        uid=3,
+        flags=frozenset(),
+        labels=frozenset({"\\Inbox"}),
+        message_id=None,
+        identity=None,
+        gm_msgid=None,
+        size=None,
+        internal_date=None,
+        subject=None,
+        from_name=None,
+        from_address=None,
+    )
+    receipts, inbox = MoveFolder("Receipts", label="Receipts"), MoveFolder("INBOX", label="\\Inbox")
+    with (
+        closing(connect(tmp_path / "cache.db", CACHE)) as cache,
+        WritableImapSession(_client()) as writer,
+    ):
+        done = move_messages(writer, cache, [copy], receipts, source=inbox)
+        assert (done.uids, done.undo.words) == ((3,), "Moved it to Receipts")
+        assert undo(writer, cache, done.undo) == "Moved it back to INBOX."
+    writes = ["SELECT", "UID STORE", "UID STORE", "UID FETCH"]
+    assert server.commands == ["LOGIN", "ENABLE", *writes, *writes, "LOGOUT"]
+    assert bytes(server.received).count(b"UID FETCH 3 (FLAGS MODSEQ X-GM-LABELS)\r\n") == 2
 
 
 @pytest.mark.parametrize(

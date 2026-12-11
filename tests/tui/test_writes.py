@@ -166,7 +166,8 @@ def cached_flags(demo: DemoMailbox, row_id: int) -> frozenset[str]:
 
 
 #: A server that names each message a ``.SILENT`` store changed with a MODSEQ, as Dovecot's
-#: does, and one that sends no untagged FETCH for it, as RFC 7162 allows and Gmail may (#203).
+#: does, and one that sends no untagged FETCH for it, as RFC 7162 allows (#203) and Gmail does
+#: (#311).
 SILENT_FETCH = pytest.mark.parametrize(
     "silent_fetch", [True, False], ids=["a MODSEQ reply", "no reply"]
 )
@@ -879,6 +880,48 @@ async def test_m_and_u_between_inbox_and_a_label_named_with_a_space_a_quote_and_
         assert server.calls.count("UID STORE") == stores
         assert gmail_state(demo, uid)[0] == labeled
         assert not any("stopped" in note for note in notes(app)), notes(app)
+
+
+async def test_m_and_u_on_a_gmail_that_names_nothing_under_silent(demo: DemoMailbox) -> None:
+    """The owner's check of #311, on the demo's Gmail account standing in for Gmail, which sends
+    no untagged FETCH for a .SILENT store of labels or flags: m a message from INBOX to a label,
+    then u; the same into Starred. A fetch confirms each, so each note says the message moved,
+    then that it went back, never that the server changed nothing, and the server agrees."""
+    server = demo.servers[GMAIL]
+    server.silent_fetch = False
+    app = app_on(demo)
+    async with app.run_test(size=SIZE, notifications=True) as pilot:
+        await settle(pilot)
+        await to_folder(pilot, app, GMAIL, "INBOX")
+        await pilot.press("l")
+        await settle(pilot)
+
+        def plain(wanted: Row) -> bool:
+            if wanted.kind != SERVER_ROW or wanted.messages != 1:
+                return False
+            labels, flags = gmail_state(demo, uid_of(demo, wanted)[1])
+            return "Travel" not in labels and "\\Flagged" not in flags
+
+        row = await cursor_on(pilot, app, plain)
+        _, uid = uid_of(demo, row)
+        before = gmail_state(demo, uid)
+
+        def it(wanted: Row) -> bool:
+            return (wanted.kind, wanted.id) == (row.kind, row.id)
+
+        for typed, name, labels, flags in (
+            ("Travel", "Travel", before[0] - {"\\Inbox"} | {"Travel"}, before[1]),
+            ("Starred", "[Gmail]/Starred", before[0] - {"\\Inbox"}, before[1] | {"\\Flagged"}),
+        ):
+            await cursor_on(pilot, app, it)
+            await m_to(pilot, app, typed)
+            assert notes(app)[-1].startswith(f"Moved it to {name}: "), notes(app)
+            assert gmail_state(demo, uid) == (labels, flags)
+            await pilot.press("u")
+            await done(pilot, app)
+            assert notes(app)[-1] == "Moved it back to INBOX.", notes(app)
+            assert gmail_state(demo, uid) == before
+        assert not any("changed nothing" in note for note in notes(app)), notes(app)
 
 
 async def test_escape_in_the_picker_moves_nothing(demo: DemoMailbox) -> None:
