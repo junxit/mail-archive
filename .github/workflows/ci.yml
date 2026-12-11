@@ -56,7 +56,12 @@ jobs:
   # misses its threshold.
   bench:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    # TEMPORARY (#439's probes): four bench jobs at once, with time for the probes.
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        copy: [1, 2, 3, 4]
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
