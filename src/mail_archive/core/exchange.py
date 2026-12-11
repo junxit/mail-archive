@@ -534,13 +534,25 @@ def eml_name(moment: datetime | None, subject: str | None, tz: tzinfo | None = N
         The name, with ``.eml``.
     """
     day = "undated" if moment is None else moment.astimezone(tz).strftime("%Y-%m-%d")
-    text = "".join(" " if c.isspace() else c for c in _RESERVED.sub("_", subject or ""))
-    text = "".join(c for c in text if unicodedata.category(c) not in ("Cc", "Cf", "Cs"))
-    text = unicodedata.normalize("NFC", " ".join(text.split())).strip(" .")
-    stem = f"{day} {text or '(no subject)'}"
-    while not _fits(f"{stem} (99999){EML}"):
+    return file_stem(f"{day} {file_stem(subject or '') or '(no subject)'}") + EML
+
+
+def file_stem(text: str) -> str:
+    """Make text safe to name a file by on any file system, as :func:`eml_name` does a subject.
+
+    Args:
+        text: The text, such as a subject, or a folder's or a view's name. Untrusted (D20).
+
+    Returns:
+        It, cleaned and cut to fit :data:`MAX_EML_NAME` with a number and a suffix added; empty
+        when nothing of it is left.
+    """
+    kept = "".join(" " if c.isspace() else c for c in _RESERVED.sub("_", text))
+    kept = "".join(c for c in kept if unicodedata.category(c) not in ("Cc", "Cf", "Cs"))
+    stem = unicodedata.normalize("NFC", " ".join(kept.split())).strip(" .")
+    while stem and not _fits(f"{stem} (99999){EML}"):
         stem = stem[:-1].rstrip(" .")
-    return stem + EML
+    return stem
 
 
 def _fits(name: str) -> bool:

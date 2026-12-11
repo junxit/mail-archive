@@ -1,0 +1,6 @@
+- Added: `mail-archive export` writes a folder's or a saved view's vault mail to a new mboxrd MBOX file, or to `.eml` files named by day and subject (#17)
+- Added: `mail-archive import mbox|eml` brings an MBOX file or a directory of `.eml` files into `Local/Imported/<source>/`, one file for the same bytes (#17)
+- Added: an import is a journaled job that a rerun carries on and that adds nothing twice; its mail takes its From line's date, else its Date header's (#17)
+- Added: `X` in the TUI exports the message, the selection, or the sidebar's folder or view, after a dialog that asks the format and the path (#17)
+- Added: vault migration 0015 records import sources, imported messages and the import journal, apart from the server's mail and its jobs (#17)
+- Changed: README.md and docs/PLAN.md (§5.2, §5.3, §6.2, §8) describe export, import, `X` and `Local/Imported/` (#17)
