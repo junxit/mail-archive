@@ -1721,7 +1721,9 @@ def _folder_mail(
         _UsageError: If the account has no such folder, or it holds no mail of its own.
     """
     if account in retired:
-        folders = next(found for owner, found in retired_folders(cache) if owner.account == account)
+        folders = next(
+            (found for owner, found in retired_folders(cache) if owner.account == account), []
+        )
     else:
         _chosen(config, account, config.path)
         folders = account_folders(cache, account)

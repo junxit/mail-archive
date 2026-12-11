@@ -134,6 +134,20 @@ def test_export_must_say_which_mail(
     assert "export" in capsys.readouterr().err
 
 
+def test_a_retired_accounts_folder_exports_from_the_vault(
+    work: FakeImapServer, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Once the account is removed, its archived mail is still the vault's, and exports (D7);
+    a folder the vault holds none of is a usage error."""
+    assert main(["account", "remove", "work"]) == 0
+    mbox = tmp_path / "inbox.mbox"
+    assert main(["export", "--mbox", str(mbox), "--account", "work", "--folder", "INBOX"]) == 0
+    assert "Exported 3 messages of INBOX (work)" in capsys.readouterr().out
+    later = str(tmp_path / "later.mbox")
+    assert main(["export", "--mbox", later, "--account", "work", "--folder", "Later"]) == 2
+    assert "no folder named 'Later'" in capsys.readouterr().err
+
+
 def test_export_names_what_it_cant_find(
     work: FakeImapServer, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
