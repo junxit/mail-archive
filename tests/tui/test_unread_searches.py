@@ -40,6 +40,7 @@ from mail_archive.tui.widgets.message_list import MessageList
 from mail_archive.tui.widgets.reader import ReaderPane
 from mail_archive.tui.widgets.sidebar import Sidebar
 from tests.conftest import DEMO_SEED, DEMO_SIZE
+from tests.messages import crlf
 from tests.tui.helpers import NOW, SIZE, app_on, config_of, said, settle
 from tests.tui.test_conversations import (
     LENGTH,
@@ -52,7 +53,7 @@ from tests.tui.test_conversations import (
 )
 from tests.tui.test_explorer import shown
 from tests.tui.test_search_conversations import saved_view
-from tests.tui.test_writes import done
+from tests.tui.test_writes import done, until
 
 #: A list row's message, by its kind and id.
 type Key = tuple[int, int]
@@ -352,23 +353,46 @@ async def test_an_unread_view_in_explorer_marks_only_the_message_shown(demo: Dem
         assert others and all(row.unread for row in others)
 
 
-#: How many notes, newer than the made conversation, list above it in INBOX: enough that the
+#: How many rows, newer than the made conversation, list above it in INBOX: enough that the
 #: list's read of the pages in view, far down the folder, doesn't read its first page.
 NOTES = 200
 
 
+def bake_sale(part: int) -> bytes:
+    """A message of a conversation of two, apart from the made one."""
+    lines = [
+        f"Date: Tue, 01 Sep 2026 0{part}:00:00 +0000",
+        "From: Lena Park <lena@example.com>",
+        "To: tobias@example.org",
+        f"Subject: {'Re: ' if part else ''}Bake sale",
+        f"Message-ID: <bake-sale-{part}@example.com>",
+    ]
+    if part:
+        lines += ["References: <bake-sale-0@example.com>", "In-Reply-To: <bake-sale-0@example.com>"]
+    lines += ["MIME-Version: 1.0", "Content-Type: text/plain; charset=utf-8", "", "Cakes.", ""]
+    return crlf("\n".join(lines))
+
+
+@pytest.mark.parametrize("onto", ["a note", "a conversation"])
 async def test_a_reread_that_takes_the_expanded_conversation_off_the_pages_read_marks_nothing(
-    tmp_path: Path,
+    tmp_path: Path, onto: str
 ) -> None:
     """In a folder's list, with the made conversation expanded far down INBOX and the cursor on
     its row, a new message of it, synced by another connection, takes the row to the top,
     off the pages the list reads again: the list shows it collapsed and the cursor lands on the
-    note that moved into its place, as before (#382, in Later). The reader shows that note, but
-    sends no read mark for it, with mark_read_on_open on: the user didn't come to it (#404)."""
+    row that moved into its place, as before (#382, in Later), a note or a conversation of two.
+    The reader shows it, a conversation in its thread view, but sends no read mark for it, nor
+    for the conversation's message the thread view shows, with mark_read_on_open on: the user
+    didn't come to it (#404)."""
     server = garden_server()
-    for number in range(NOTES):  # Newer than the conversation, so listed above it.
-        when = START + timedelta(hours=LENGTH + 1 + number)
+    notes = NOTES - 1 if onto == "a conversation" else NOTES
+    for number in range(notes):  # Newer than the conversations, so listed above them.
+        when = START + timedelta(hours=LENGTH + 2 + number)
         server.add_message("INBOX", single(10 + number), internal_date=when)
+    if onto == "a conversation":  # Newer than the made conversation, older than the notes.
+        for part in range(2):
+            when = START + timedelta(hours=LENGTH, minutes=10 * part)
+            server.add_message("INBOX", bake_sale(part), internal_date=when)
     backends = made_backends(tmp_path / "far", server)
     app = marking_app(backends)
     async with app.run_test(size=SIZE) as pilot:
@@ -395,11 +419,20 @@ async def test_a_reread_that_takes_the_expanded_conversation_off_the_pages_read_
         await settle(pilot, seconds=30)
         await done(pilot, app)
         landed = messages.current
-        assert landed is not None and landed.messages == 1 and messages.opened is None
+        assert landed is not None and messages.opened is None
+        assert landed.messages == (2 if onto == "a conversation" else 1)
         assert landed.unread  # Not come to, so not marked read: as the cache has it.
         reader = app.query_one(ReaderPane)
         assert reader.row is not None and (reader.row.kind, reader.row.id) == (
             landed.kind,
             landed.id,
         )
+        if onto == "a conversation":
+            await until(
+                pilot, lambda: reader.loaded is not None, "the thread view's message, opened"
+            )
+            await settle(pilot, seconds=30)
+            await done(pilot, app)
+            assert reader.in_conversation and reader.current is not None
+            assert reader.current.unread
         assert garden_stores(server) == []
