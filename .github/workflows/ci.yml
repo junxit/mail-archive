@@ -47,8 +47,10 @@ jobs:
       - name: Format check
         run: uv run ruff format --check .
 
+      # Warnings fail the run, as in a run before a push (CONTRIBUTING.md). The log lists every
+      # test's times, slowest first, from which tests/durations.py makes the shards' table again.
       - name: Test
-        run: uv run pytest --shard ${{ matrix.shard }} --durations=30
+        run: uv run pytest -W error --shard ${{ matrix.shard }} --durations=0 --durations-min=0
 
   # Benchmarks run apart from the fast suite (docs/decisions.md, D14), and fail when a timing
   # misses its threshold.
