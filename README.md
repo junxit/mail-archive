@@ -401,20 +401,47 @@ The TUI:
 - **Opening a message marks it read** on the server, as other mail clients do: once each time
   you come to it unread, so `U` on the message you're reading, even before it has opened, leaves
   it as `U` says until you move away and back, and `u` right after opening one takes that mark
-  back for good. While another job or command is using the vault, as a sync does for a moment
+  back for good. In a search or a view of unread mail, as `is:unread` or `-is:read` finds it, the
+  message you're reading stays listed under the cursor once it is read, drawn muted as one that
+  no longer matches, until you move off it or run the search again: so the next unread message
+  doesn't slide under the cursor to be marked read in turn. The header counts what the search
+  finds, without it, and `x` and `e` pass it over, as they pass over a conversation's message
+  that doesn't match; a conversation you're reading keeps the matches it had, which `x` and `e`
+  take. A reply that comes in meanwhile leaves you where you are: the conversation's row moves
+  with the cursor on it, and the message you're reading stays current; a message alone stays a
+  row of its own, the reply on another. A message you delete or move goes, and the one that
+  takes its place is marked as you come to it. In a folder, when new mail moves the conversation
+  under the cursor so that the list can't put the cursor back on its row, as when it goes out of
+  the rows the list reads again, or another of its messages becomes the one its row shows, the
+  cursor lands on another message, which shows but isn't marked until you come to it.
+  While another change of yours to the server is still running, as a star whose login is slow,
+  the mark of the message you come to waits for it, shown read, and is sent once that change
+  has ended, if you're still reading the message: so `s` pressed as an unread message opens
+  leaves it starred and read, and `u` right after takes the star back first, then the mark.
+  Meanwhile `U` on the message, shown read, takes the mark back: once that change ends, nothing
+  is sent while the message is still unread, and if another mark of it got there first, `U`
+  marks it unread again; either way no mark of it waiting for the vault follows. Moving on to
+  another message drops the mark: one waits at a time.
+  While another job or command is using the vault, as a sync does for a moment
   after it has looked through an account, or an archive does while it runs, the mark waits,
   saying nothing: one for each message you come to, 20 at most, each sent once the vault is
   free, the oldest first. Meanwhile `U` on a message whose mark waits, while the list shows it
   read, takes the mark back, sending nothing, unless another client has read the message since,
   when `U` marks it unread, as on any read message; shown unread, as after the list is read
   again, `U` marks it read. `u` takes back the newest mark that waits, naming its message, before
-  any change it would otherwise undo. `s`, `m` or `#` on a message drop its mark. A mark that has
-  waited a minute for another command, while the TUI runs no job of its own, or the oldest when a
-  21st would wait, leaves its message unread until you next come to it.
-  While its account's login is refused, opening a message marks nothing; once a login works
-  again, `ctrl+r`'s or the next sync's after the password has changed, the next time you come
-  to it marks it. Set `mark_read_on_open = false` (under Configuration) to leave the server
-  alone; a message you read here then stays unread there until you press `U`.
+  any change it would otherwise undo. `s`, `m` or `#` on a message drop its mark while it waits
+  for the vault. A mark that has waited a minute for another command, while the TUI runs no job
+  of its own, or the oldest when a 21st would wait, leaves its message unread until you next
+  come to it.
+  While its account's login is refused, or its password couldn't be had at the last try, as when
+  the keychain is locked or has none for it, or its `password_cmd` fails, opening a message marks
+  nothing, reads no password and turns no other change away. Once a login works again,
+  `ctrl+r`'s or the next sync's after the password has changed, or a read of the password works,
+  the next time you come to it marks it. A password you put back outside the TUI counts at once
+  with `ctrl+r`; else once a login reads it, 30 seconds or more after the read that failed: the
+  next sync's, within `sync_minutes`, or one as you open mail only on the server. Set
+  `mark_read_on_open = false` (under Configuration) to leave the server alone; a message you read
+  here then stays unread there until you press `U`.
 - **New mail comes in on its own.** While the TUI is open, it waits on each account's INBOX,
   All Mail on Gmail, with IMAP IDLE, and new mail shows in the list within seconds, no key
   needed. As it starts, and then every `sync_minutes` (5 by default, see The config file,

@@ -182,20 +182,31 @@ class MessageList(ScrollView, can_focus=True, inherit_bindings=False):
             again: Whether the row is the one message the row announced last was, read again
                 with another state or flags, as after a write, a sync or another client's
                 change, rather than a row the cursor came to: the reader shows it again, but
-                doesn't mark it read again (#318). False for a conversation's row, and for the
-                first row a list shows.
+                doesn't mark it read again (#318). Of a conversation's row, whether it is the
+                same conversation's, read again, whatever hits it stands for now, as a search's
+                once a reply has come in: the thread view keeps its current message (#404).
+                False for the first row a list shows.
+            slid: Whether the row came under the cursor as the list was read again, in place of
+                a row the read couldn't find though the list still holds its message, as when a
+                new message took an expanded conversation's row off the pages read (#382): the
+                reader shows it, but the user didn't come to it, so it isn't marked read until
+                they do (#404). False for a row the cursor moved to, and for one that took the
+                place of a message that left the list, as after a delete, which the reader
+                comes to as ever.
         """
 
-        def __init__(self, row: Row | None, *, again: bool = False) -> None:
+        def __init__(self, row: Row | None, *, again: bool = False, slid: bool = False) -> None:
             """Make the message.
 
             Args:
                 row: The row, or None.
                 again: Whether it is the message last announced, read again.
+                slid: Whether it slid under the cursor, rather than the cursor came to it.
             """
             super().__init__()
             self.row = row
             self.again = again
+            self.slid = slid
 
     class SelectionChanged(Message):
         """Rows were selected or deselected.
@@ -251,6 +262,9 @@ class MessageList(ScrollView, can_focus=True, inherit_bindings=False):
         self._loading: set[int] = set()
         self._generation = 0
         self._highlighted: Row | None = None
+        # Whether the next row announced slid under the cursor as the list was read again,
+        # rather than the cursor came to it (#404), until it is announced or the cursor moves.
+        self._slid = False
         self._restore = 0
         self._opened: _Opened | None = None
         self.account_colors: dict[str, str] = {}
@@ -334,6 +348,7 @@ class MessageList(ScrollView, can_focus=True, inherit_bindings=False):
         self.selected.clear()
         self._owners.clear()
         self._highlighted = None
+        self._slid = False
         self.note = note if source is None else "Loading…"
         self._resize()
         self.scroll_to(0, 0, animate=False)
@@ -392,12 +407,17 @@ class MessageList(ScrollView, can_focus=True, inherit_bindings=False):
             note: What to say when there are none, or while they are read.
             keep: Keep the cursor on its row, and the selection, as when the same search runs
                 again, but for messages the rows no longer hold (#300's review); else start
-                from the first row, with nothing selected.
+                from the first row, with nothing selected. A search run again keeps the
+                messages under the cursor among its rows itself (:meth:`held`, :meth:`alone`,
+                #404), and the cursor finds a conversation's row by its thread, as a reply that
+                came in may have moved it; so a row that takes the cursor's place is one whose
+                message left, which the reader comes to.
             opened: A conversation's row among them, with its messages, read again, to show
                 below it, as when the same search runs again while they show (#289); None
                 for none.
         """
         before, cursor = self.current, self.cursor
+        self._slid = False
         self._generation += 1
         self.workers.cancel_group(self, "list")
         self.workers.cancel_group(self, "conversation")
@@ -418,7 +438,7 @@ class MessageList(ScrollView, can_focus=True, inherit_bindings=False):
         )
         self.note = note if not rows else None
         if keep:
-            self._place_cursor(before, cursor)
+            self._place_cursor(before, cursor, by_thread=True)
             listed = {key for row in rows for key in row.keys}  # A search's row's: its hits.
             self.deselect(self.selected - listed)
         else:
@@ -442,6 +462,15 @@ class MessageList(ScrollView, can_focus=True, inherit_bindings=False):
         for messages whose rows are gone (#300's review); the rows shown stay until the new ones
         are in.
 
+        A view's mail keeps the message under the cursor listed, though its query no longer
+        matches it, as once the read mark has made it read, while it is there (#404). In a
+        folder's list, or All Inboxes', where the read can't put the cursor back on its row
+        though the list still holds its message, as when a new message took the expanded
+        conversation's row off the pages read (#382), the row the cursor lands on slid there:
+        the reader shows it, but doesn't come to it (#404). Not in a view's, where a hit the
+        user didn't come to is never shown unmarked: one that slides under the cursor there, as
+        its row moved off the pages read, is come to, as ever.
+
         Args:
             source: The folder as it is now, such as with a vault folder of its own since its
                 first archive; None for the one shown.
@@ -450,6 +479,9 @@ class MessageList(ScrollView, can_focus=True, inherit_bindings=False):
             self.source = source
         if self.source is None:
             return
+        matching = isinstance(self.source, Matching)
+        if matching:  # Rows chosen by the query: keep the cursor's (#404).
+            self.source = replace(self.source, kept=self.held())
         self._generation += 1
         self.workers.cancel_group(self, "list")
         self.workers.cancel_group(self, "conversation")
@@ -457,8 +489,9 @@ class MessageList(ScrollView, can_focus=True, inherit_bindings=False):
         generation = self._generation
         numbers = sorted({*self._visible_pages(), self._split(self.cursor)[0] // PAGE_ROWS})
         opened = self._opened.row.thread if self._opened is not None else None
+        anchor = None if matching else self._anchor()  # A folder's alone slides (#404).
         self.run_worker(
-            later(self._read_again, self.source, self.scope, numbers, opened, generation),
+            later(self._read_again, self.source, self.scope, numbers, opened, anchor, generation),
             group="list",
             exit_on_error=False,
         )
@@ -469,12 +502,15 @@ class MessageList(ScrollView, can_focus=True, inherit_bindings=False):
         scope: Scope,
         numbers: list[int],
         opened: int | None,
+        anchor: tuple[int, int] | None,
         generation: int,
     ) -> None:
         """Count the folder again and read the pages in view, and the expanded conversation's
-        messages, then show them at once; and deselect the messages whose rows are gone."""
+        messages, then show them at once; and deselect the messages whose rows are gone. A row
+        that takes the cursor's place, where the list still holds the cursor's message but the
+        read didn't find its row, slid there (#404)."""
         try:
-            size, pages, members, gone = await self._data.call(
+            size, pages, members, gone, still = await self._data.call(
                 _pages_again,
                 source,
                 scope,
@@ -482,6 +518,7 @@ class MessageList(ScrollView, can_focus=True, inherit_bindings=False):
                 self.conversations,
                 opened,
                 sorted(self.selected),
+                anchor,
                 wanted=lambda: generation == self._generation,
             )
         except Exception as error:  # Shown as a notification, never as a traceback.
@@ -492,6 +529,7 @@ class MessageList(ScrollView, can_focus=True, inherit_bindings=False):
         if generation != self._generation:
             return
         before, cursor = self.current, self.cursor  # As keys may have moved it meanwhile.
+        moved = self._anchor() != anchor  # Then the read can't say where its message is.
         self._count = size
         self._known = True
         self._pages = OrderedDict(pages)
@@ -500,17 +538,61 @@ class MessageList(ScrollView, can_focus=True, inherit_bindings=False):
             top, row, shown = members
             self._opened = self._open(top, row, shown)
         self.note = _empty(source, scope) if size.rows == 0 else None
-        self._place_cursor(before, cursor)
+        found = self._place_cursor(before, cursor)
+        self._slid = before is not None and not found and still and not moved
         self._resize()
         self.refresh()
         if size.rows == 0:
             self._highlighted = None
+            self._slid = False
             self.post_message(self.Highlighted(None))
         self.deselect(gone)
         self._want_visible()
         self._announce()
 
-    def _place_cursor(self, row: Row | None, index: int) -> None:
+    def held(self) -> tuple[tuple[int, int], ...]:
+        """The messages a read of the list again keeps listed though they no longer match, as
+        once the read mark has made them read, while the cursor is on them (#404): the cursor's
+        row's own, a message alone or the hits a search's conversation's row stands for; and on a
+        message of the expanded conversation, that message, if it is one the row stands for,
+        with the conversation's row's.
+
+        Returns:
+            Each as ``(kind, id)``; none while the cursor's row isn't loaded.
+        """
+        opened = self._opened
+        member = self._split(self.cursor)[1]
+        if opened is not None and member is not None:
+            row = opened.members[member]
+            own = [(row.kind, row.id)] if row.matches else []
+            return tuple(dict.fromkeys([*own, *_stands_for(opened.row)]))
+        row = self.current
+        return _stands_for(row) if row is not None else ()
+
+    def alone(self) -> tuple[int, int] | None:
+        """The message on the cursor's row when that row is one message alone, not one of the
+        expanded conversation's: a search run again keeps it a row of its own, though a new
+        reply would gather it into its conversation's row, so that the cursor stays on it and
+        the reader keeps showing it (#404).
+
+        Returns:
+            The message, as ``(kind, id)``; None for a conversation's row, a message of the
+            expanded conversation, or a row not loaded.
+        """
+        if self._split(self.cursor)[1] is not None:
+            return None
+        row = self.current
+        return (row.kind, row.id) if row is not None and row.messages == 1 else None
+
+    def _anchor(self) -> tuple[int, int] | None:
+        """The cursor's own row among the list's, by its message: the expanded conversation's
+        row for one of its messages, whose message the list holds though it isn't a row of its
+        own; None while it isn't loaded."""
+        top = self._split(self.cursor)[0]
+        row = self.row_at(self._shown(top))
+        return (row.kind, row.id) if row is not None else None
+
+    def _place_cursor(self, row: Row | None, index: int, *, by_thread: bool = False) -> bool:
         """Put the cursor back on a row the pages hold now, or a message of the expanded
         conversation, else at its index, in sight.
 
@@ -518,6 +600,16 @@ class MessageList(ScrollView, can_focus=True, inherit_bindings=False):
         again, it is a new row, and a new message may have made another one its newest, which
         is then one of the messages below it. So the cursor stays on the conversation's row, as
         read again, wherever the read found it (#359).
+
+        Args:
+            row: The cursor's row as it was, or None.
+            index: Where the cursor was.
+            by_thread: Tell a conversation's row by its thread too, as a search's rows, read
+                whole, can (#404): a reply that came in may have made another hit its newest
+                and moved it, where its old row's message is now one of its others.
+
+        Returns:
+            Whether it found the row; False when it stays at the index, on another row.
         """
         found = None
         opened = self._opened
@@ -544,11 +636,22 @@ class MessageList(ScrollView, can_focus=True, inherit_bindings=False):
                     ),
                     None,
                 )
+            if found is None and by_thread:
+                found = next(
+                    (
+                        self._shown(number * PAGE_ROWS + offset)
+                        for number, rows in self._pages.items()
+                        for offset, each in enumerate(rows)
+                        if _same_thread(each, row)
+                    ),
+                    None,
+                )
         self.cursor = found if found is not None else max(0, min(index, self.rows - 1))
         if self.rows and self.cursor != index:
             top = self.cursor * ROW_HEIGHT
             width = max(1, self.scrollable_content_region.width)
             self.scroll_to_region(Region(0, top, width, ROW_HEIGHT), animate=False)
+        return found is not None
 
     def _fail(self, error: Exception) -> None:
         """Say in the list why it can't show rows."""
@@ -900,6 +1003,7 @@ class MessageList(ScrollView, can_focus=True, inherit_bindings=False):
         """
         if self._count.rows == 0:
             return
+        self._slid = False  # The cursor goes where it is sent: the reader comes to that row.
         self.cursor = max(0, min(index, self.rows - 1))
         top = self.cursor * ROW_HEIGHT
         self.scroll_to_region(
@@ -1080,15 +1184,19 @@ class MessageList(ScrollView, can_focus=True, inherit_bindings=False):
 
     def _announce(self) -> None:
         """Say which row the cursor is on, once it is loaded and has changed: another row, or
-        the same message read again with another state or flags, which it says it is (#318)."""
+        the same message read again with another state or flags, or the same conversation's row
+        read again, whatever hits it stands for, which it says it is (#318, #404); and whether
+        another row slid under the cursor as the list was read again, rather than the cursor
+        came to it (#404)."""
         row = self.current
         if row is None:
             return
         before = self._highlighted
+        slid, self._slid = self._slid, False
         if row != before:
             self._highlighted = row
-            again = before is not None and _same_message(row, before)
-            self.post_message(self.Highlighted(row, again=again))
+            again = before is not None and (_same_message(row, before) or _same_thread(row, before))
+            self.post_message(self.Highlighted(row, again=again, slid=slid and not again))
 
     def watch_scroll_y(self, old: float, new: float) -> None:
         """Ask for the pages the view scrolls to."""
@@ -1123,6 +1231,19 @@ def _same_message(row: Row, before: Row) -> bool:
         row.messages == 1
         and before.messages == 1
         and (row.kind, row.id) == (before.kind, before.id)
+    )
+
+
+def _same_thread(row: Row, before: Row) -> bool:
+    """Whether a row is the same conversation's row as another, as read before: both rows of more
+    than one message, of one thread, whatever hits each stands for, as a search run again gives
+    it once a reply has come in (#404). A list shows each conversation at one row, and no thread
+    id is given twice, in any account."""
+    return (
+        row.messages > 1
+        and before.messages > 1
+        and row.thread is not None
+        and row.thread == before.thread
     )
 
 
@@ -1164,6 +1285,15 @@ def _last_page(
     return listing.last_page(cache, source, scope, limit=max(1, count), conversations=conversations)
 
 
+def _stands_for(row: Row) -> tuple[tuple[int, int], ...]:
+    """The messages a row of the list stands for, as a read of the list again keeps them while
+    the cursor is on it (#404): a search's conversation's hits, else the row's own message, as
+    for a row a search keeps though it doesn't match (:attr:`Row.keys` has none then)."""
+    if row.hits:
+        return tuple((edge.kind, edge.id) for edge in row.hits)
+    return ((row.kind, row.id),)
+
+
 def _pages_again(
     cache: Any,
     source: Listed,
@@ -1172,18 +1302,25 @@ def _pages_again(
     conversations: bool = True,
     opened: int | None = None,
     selected: Sequence[tuple[int, int]] = (),
+    anchor: tuple[int, int] | None = None,
 ) -> tuple[
-    listing.Size, dict[int, list[Row]], tuple[int, Row, list[Row]] | None, set[tuple[int, int]]
+    listing.Size,
+    dict[int, list[Row]],
+    tuple[int, Row, list[Row]] | None,
+    set[tuple[int, int]],
+    bool,
 ]:
     """Count a folder and read some of its pages on the data thread, on one snapshot: each by
     keyset from the one before it when that one is full, else by its offset; the messages of the
-    expanded conversation, by its thread, when the pages still hold its row; and which selected
-    messages' rows are gone.
+    expanded conversation, by its thread, when the pages still hold its row; which selected
+    messages' rows are gone; and whether the folder still holds the message of the cursor's own
+    row, wherever its row is now (:func:`~mail_archive.core.listing.holds`, #404).
 
     Returns:
         The folder's size, the pages it still has, by number, the expanded conversation's row,
-        where it is among the list's own rows, and its messages, or None; and the selected
-        messages whose rows are gone (:func:`_gone`).
+        where it is among the list's own rows, and its messages, or None; the selected
+        messages whose rows are gone (:func:`_gone`); and whether the folder still holds the
+        cursor's row's message, False when none is given.
     """
     pages: dict[int, list[Row]] = {}
     members = None
@@ -1210,7 +1347,11 @@ def _pages_again(
             top, row = found[0]
             members = (top, row, listing.conversation_rows(cache, row.members))
         gone = _gone(cache, selected)
-    return size, pages, members, gone
+        seen = members is not None or any(  # Then the cursor finds its row: no need to ask.
+            (row.kind, row.id) == anchor for rows in pages.values() for row in rows
+        )
+        still = anchor is not None and (seen or listing.holds(cache, source, scope, anchor))
+    return size, pages, members, gone, still
 
 
 def _gone(cache: Any, keys: Sequence[tuple[int, int]]) -> set[tuple[int, int]]:

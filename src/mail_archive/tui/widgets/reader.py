@@ -392,22 +392,27 @@ class ReaderPane(VerticalScroll):
         """Whether the thread view shows, for a conversation's row."""
         return self.row is not None and self.row.messages > 1
 
-    def show_conversation(self, row: Row, folder: str | None = None) -> None:
+    def show_conversation(
+        self, row: Row, folder: str | None = None, *, again: bool = False
+    ) -> None:
         """Show a conversation's row while its messages are read: its banner, its subject and
         how many messages it holds. The same conversation read again, as after a refresh, keeps
         the messages opened already, and its current message; but one whose row stands for
         other hits, as another search's, or for every message rather than a search's hits,
-        opens afresh at the message its row stands for (#289).
+        opens afresh at the message its row stands for (#289), unless it is the same list's
+        row read again, as a search's once a reply has come in (#404).
 
         Args:
             row: The conversation's row in the list.
             folder: Where the row is, such as ``INBOX · Personal``, already safe to draw.
+            again: Whether it is the row the list showed last, read again: then the same
+                conversation keeps its current message whatever hits the row stands for now.
         """
         same = (
             self.in_conversation
             and self.row is not None
             and self.row.thread == row.thread
-            and self.row.hits == row.hits
+            and (again or self.row.hits == row.hits)
         )
         self.row = row
         self._details = None

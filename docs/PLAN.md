@@ -952,8 +952,17 @@ each folder in an account:
    app, is marked the next time the reader comes to it once a login has read the new password:
    `ctrl+r`'s at once, else the next automatic sync's, within `sync_minutes`, or sooner another
    login of the account that reads it, as opening mail only on the server, an archive or a write
-   does once the last read's half-minute is over. A read mark that finds the vault's lock held,
-   as a sync's step after its sweep holds it, waits for it, saying nothing (§5.7, #386).
+   does once the last read's half-minute is over. The same holds while the last read of the
+   account's password failed, as when the keychain is locked or has none for it, or the
+   `password_cmd` fails (#236): the app asks `RefusedLogins.last_read_failed()`, which reads
+   nothing and waits for no login either, and starts no read mark, so none reads the password
+   again or says it can't, and none turns `U` away (#407). Once a read of it works, the next
+   time the reader comes to the message marks it read: so a password put back outside the app
+   counts at once with `ctrl+r`, which has each login read it again, else once a login reads it
+   after the failed read's half-minute: the next automatic sync's, within `sync_minutes`, or
+   sooner the reader's, as it opens mail only on the server. A read mark that finds the vault's
+   lock held, as a sync's step after its sweep holds it, waits for it, saying nothing (§5.7,
+   #386).
 
    **One login in flight (#156).** Of an account's logins, one at a time goes to its server,
    whoever makes it: the watcher, a sweep, the reader, an archive or a write. Which waits is
@@ -1529,7 +1538,8 @@ message from a label folder only removes the label, so the mail stays in All Mai
   An archive opens a read-only connection of its own for its job. A write (#9) opens a writable
   connection of its own for the job that makes it and logs out at its end, so the connections
   that read can't write, and the TUI runs one write job at a time, so two writes never race on
-  one account. Its login goes through the same refused logins as the others', so not with a
+  one account: the read mark of a message opened while one runs is owed until it ends, then
+  made (§6.1, #407). Its login goes through the same refused logins as the others', so not with a
   password the server refused (§5.5, step 9, #238), and doesn't wait under the vault's lock
   for another login's answer (#320). The
   background connection belongs to the account's watcher (`core/live.py`, §5.5 step 9), on a
@@ -1824,7 +1834,9 @@ message from a label folder only removes the label, so the mail stays in All Mai
   that isn't a hit has its account from its own row (`_row_account()`), so the keys that act
   on the reader's message work on it as in a folder; its banner has no `e` hint. Run again, as
   after a sync, the search reads the expanded conversation's messages with its rows, and the
-  cursor stays on its row or message as in a folder (#359).
+  cursor stays on its row or message as in a folder (#359); and it keeps listed what the
+  cursor's row stands for, though it no longer matches, as once the read mark has made the
+  message the reader shows read (#404, the reader below).
   Its "me", in `from:me`, `to:me` and `is:needs-reply`, is the config's account addresses
   (`Config.addresses`, where #18 adds identities'), with each retired account's own address
   that `vault.db` recorded as `account remove` retired it (vault migration 0013, #223): the
@@ -1879,11 +1891,61 @@ message from a label folder only removes the label, so the mail stays in All Mai
   or a message the reader couldn't open opens again by itself (#155, #266). The list's own read
   of the row again, after `U`, `s`, `u`, a sync or another client's change, shows the message
   again but doesn't mark it again, so `U` on the message shown sticks, even before it has
-  opened, and `u` after a read mark leaves the message unread (#318). A read mark that finds
+  opened, and `u` after a read mark leaves the message unread (#318). No read mark sets off
+  another (#404). A search's or a view's rows can depend on `\Seen`, as `is:unread`'s and
+  `-is:read`'s do: run again as a read mark's job ends, the search no longer finds the message
+  the reader shows, so before #404 the next hit slid under the cursor, the reader came to it and
+  marked it read, and so on down the list, with no key pressed. So a search run again keeps
+  listed what the cursor's row stands for, as it was, while it is there, though the search no
+  longer finds it (`listing.found()`'s `kept`), until the cursor leaves it or the user runs the
+  search or the view again, as other mail clients keep an opened message in an unread search.
+  A message kept on a row of its own reads as not matching (`Row.matches`), drawn muted, so that
+  `x` and `e` refuse it, saying why, as they refuse a message of a search's conversation that
+  doesn't match (#289); the header counts what the search finds, which it isn't; `Esc` closes
+  the search, as ever, and a new search, or the view opened again, lists what it finds alone. A
+  conversation's row keeps the hits it stood for, so its thread view keeps its current message,
+  rather than open afresh at the next unread hit (`show_conversation()`'s rule), and `x` and `e`
+  take them all, each where `Found.kept_places` says it is, as the reader's folder does. A reply
+  that comes in meanwhile changes neither: a message alone on the cursor's row stays a row of its
+  own (`found()`'s `alone`), the reply on another, and the cursor finds a conversation's row by
+  its thread, which the reply may have made another hit's and moved; announced as the same row
+  read again (`Highlighted.again`), it keeps its thread view's current message whatever hits it
+  stands for now. A view's list
+  in Explorer keeps the cursor's message the same way (`Matching.kept`). Should the cursor move
+  while the search runs again, it runs once more, for the row it is on then. A message that left
+  the list's mail, as after `#`, `m` or a sync that finds it gone, isn't kept: the row that takes
+  its place is come to, with its one read mark, which, kept in turn, sets off no other. In a
+  folder, a read again that can't put the cursor back on its row, though the folder still holds
+  its message (`listing.holds()`), as when a new message takes the expanded conversation's row off
+  the pages read (#382), or makes another of a collapsed conversation's messages the one its row
+  shows, leaves the cursor on another row, as before; that row slid there
+  (`MessageList.Highlighted.slid`), so the reader shows it but doesn't come to it, and it isn't
+  marked read, nor a conversation's message, until the user comes to a row. A read mark that finds
   the vault's lock held waits, one for each message, and is sent once the vault is free, while
-  it is still wanted (§5.7, #386). An opening such a read cuts short before its read mark leaves
-  the mark to the next; so does a conversation's, cut short after its current message shows, as
-  while that is indexed. While the account's login is refused, no read mark starts
+  it is still wanted (§5.7, #386). One that a write already running keeps from starting, as the
+  TUI runs one write at a time, is owed, the list showing its message read, and is made once
+  that write has ended, as a mark the vault turned away is made late, while it is still wanted:
+  the reader still shows the message, `U` hasn't taken it back, and its job finds the message
+  unread in the header cache, where it first was (#407). One is owed at a time, the reader's
+  message's, so holding `j` piles up nothing; one for a message the reader has left is dropped,
+  the list showing it unread again. `U` on the message, shown read, takes it back, so isn't
+  turned away as a change running already: it drops the owed mark, the opening's still owed and
+  one waiting from the same row, and its own job starts once the write running ends, as another
+  read mark of the message may be pending, its job running or waiting from its other row, which
+  the UI thread can't tell without a read. That job reads the header cache: unread still, it
+  sends nothing and says so; read, as another mark of the message got there first, it takes
+  `\Seen` away; either way it posts `ReadMarkUnwanted`, so no mark of the message that waits for
+  the vault, from either row, follows `U`. `s` doesn't make it unwanted, as it sets no
+  `\Seen`, so `s` pressed as an unread message opens leaves it starred and read; a mark that
+  waits for the vault, which `s` on its message drops, is #386's, and an owed mark that, made, finds
+  the vault held becomes one. Made after the user's change to its message that kept it from
+  starting, as that `s`, it goes on the undo stack under the change's step
+  (`UndoStack.push(beneath=)`), so `u` right after takes the star back, then the mark; after a
+  change to another message, on top, as a mark made late for the vault goes. A `u` that changes
+  the message's `\Seen`, as the write running, leaves none owed. An opening such a read cuts short
+  before its read mark leaves the mark to the next; so does a conversation's, cut short after its
+  current message shows, as while that is indexed. While the account's login is refused, or the
+  last read of its password failed (#407), no read mark starts
   (§5.5, step 9), its foreground session logs in to nothing, and the reader says so, and which
   key tries again; once a login of the account works, what it showed as refused opens again by
   itself (§5.5, step 9, #125, #155). So does what it couldn't open as the password couldn't be

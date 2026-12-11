@@ -315,13 +315,17 @@ class UndoStack:
         """The newest write it holds, or None when it holds none."""
         return self._steps[-1] if self._steps else None
 
-    def push(self, step: Undoable) -> None:
+    def push(self, step: Undoable, *, beneath: int = 0) -> None:
         """Remember a write.
 
         Args:
             step: What was written.
+            beneath: How many of the newest writes it goes under, rather than on top: as the
+                TUI's read mark of a message, which a change of the user's to the message kept
+                from starting, goes under that change, so that ``u`` takes the change back
+                first, as the user expects (#407). 0 for the top, as for any write made in turn.
         """
-        self._steps.append(step)
+        self._steps.insert(len(self._steps) - min(max(0, beneath), len(self._steps)), step)
         del self._steps[: max(0, len(self._steps) - self.limit)]
 
     def pop(self) -> Undoable | None:
