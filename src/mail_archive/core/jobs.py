@@ -204,7 +204,7 @@ class ItemState(StrEnum):
     DONE once that is written down. Nothing writes FETCHED: fetched bytes are held in memory
     only, so a crash loses them, and the item, still PENDING, is fetched again. ``vault.db``'s
     triggers let an item reach DELETED only from VERIFIED, and only in an archive & delete job
-    (vault migration 0015).
+    (vault migration 0016).
     """
 
     PENDING = "pending"

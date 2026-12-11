@@ -1496,7 +1496,7 @@ def test_items_move_only_forward(vault_db: sqlite3.Connection) -> None:
     """vault.db's triggers refuse a step back, a finished item moving, and a finished job.
 
     The job is an archive & delete one, the only kind whose items may be verified and deleted
-    (vault migration 0015).
+    (vault migration 0016).
     """
     vault_db.execute(
         "INSERT INTO jobs (kind, account, params, created_at, updated_at) "

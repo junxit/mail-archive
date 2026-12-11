@@ -503,7 +503,7 @@ def test_trash_mode_needs_a_trash_folder(cache: sqlite3.Connection) -> None:
 
 def test_the_journal_lets_only_a_verified_item_be_deleted(vault_db: sqlite3.Connection) -> None:
     """vault.db's triggers: deleted only from verified, verified and deleted only in an archive
-    & delete job, and an item's message never changes (vault migration 0015)."""
+    & delete job, and an item's message never changes (vault migration 0016)."""
     for kind in ("archive", ARCHIVE_DELETE):
         vault_db.execute(
             "INSERT INTO jobs (kind, account, params, created_at, updated_at) "

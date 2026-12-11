@@ -1324,7 +1324,7 @@ Trash"; in expunge mode nothing marks the account, and the message's own vault r
 `server_gone_at` as the item goes `done`, so it reads only copy at once. On Gmail, deleting
 moves mail from All Mail to Trash whatever `server_delete` says. A server without MOVE or UIDPLUS,
 or for `expunge` without UIDPLUS, gets no job: the command says why before journaling, and
-`archive` still works. `vault.db`'s triggers (vault migration 0015) let an item reach `deleted`
+`archive` still works. `vault.db`'s triggers (vault migration 0016) let an item reach `deleted`
 only from `verified` and only in an archive & delete job, and never change the message an item
 names. `mail-archive jobs` lists the jobs, `jobs resume ID` carries one on and `jobs cancel ID`
 stops one for good. Hypothesis kills runs before and after each durable step against the fake
