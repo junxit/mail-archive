@@ -147,7 +147,7 @@ class MessageList(ScrollView, can_focus=True, inherit_bindings=False):
     DEFAULT_CSS = """
     MessageList { overflow-x: hidden; scrollbar-size-vertical: 1; background: transparent; }
     MessageList > .message-list--cursor { background: $accent 22%; }
-    MessageList:focus > .message-list--cursor { background: $accent 45%; }
+    MessageList:focus > .message-list--cursor { background: $accent 30%; }
     MessageList > .message-list--selected { background: $secondary 25%; }
     MessageList > .message-list--mark { color: $accent; text-style: bold; }
     MessageList > .message-list--server { color: $state-server; }
@@ -785,6 +785,31 @@ class MessageList(ScrollView, can_focus=True, inherit_bindings=False):
         super().notify_style_update()
         self._texts.clear()
 
+    def _shade(self, name: str) -> tuple[Style, Style]:
+        """The style of the cursor's row or a selected one, and of its muted text (#423).
+
+        Each row is drawn on its class's own shade: its share of ``$accent`` or ``$secondary``
+        laid over the list's background, as ``get_visual_style()`` gives it, with the muted
+        color worked out against that shade. Read as the classes' partial styles, which drop
+        the alpha, the shades came out in the full colors (#398). Textual caches each style by
+        the list's focus, which the cursor's shade changes with, and clears its cache when the
+        styles change, as with the theme; so they are looked up once a line, with no cache of
+        their own. The focused cursor's ``$accent 30%`` is where, in both themes, the text, the
+        muted text, the marks and the glyphs read on it at the owner's bars: 5:1, 4.5:1 and
+        3:1.
+
+        Args:
+            name: The row's class after ``message-list--``: ``cursor`` or ``selected``.
+
+        Returns:
+            The row's style, to add to the list's, and its muted text's.
+        """
+        row = f"message-list--{name}"
+        return (
+            self.get_visual_style(row).rich_style,
+            self.get_visual_style(row, "message-list--muted").rich_style,
+        )
+
     def _tag(self, row: Row) -> str:
         """What a conversation's row says after who wrote it, such as `` (5) ▸``; for a
         search's, how many of its messages match, `` (3 of 5) ▸`` (#289); empty for a row of
@@ -799,14 +824,11 @@ class MessageList(ScrollView, can_focus=True, inherit_bindings=False):
         """Draw one of a row's two lines: one of the list's own, or, set in, a message of the
         expanded conversation; one of a search's that doesn't match, muted (#289)."""
         chosen = self._chosen(row)
-        if index == self.cursor:
-            base = base + self._style("cursor")
-        elif chosen:
-            base = base + self._style("selected")
-        # The cursor's and the selection's backgrounds are drawn in their classes' full colors,
-        # on which the muted color worked out against the list's background barely reads: there
-        # it keeps the plain partial style's, which does (#398).
-        faint = self._style("muted") if index == self.cursor or chosen else self._text("muted")
+        if index == self.cursor or chosen:
+            on, faint = self._shade("cursor" if index == self.cursor else "selected")
+            base = base + on
+        else:
+            faint = self._text("muted")
         if row.matches is False:  # Told apart from the matches, which x and e take alone.
             base = base + faint
         glyphs = self.glyphs

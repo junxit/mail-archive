@@ -273,7 +273,7 @@ class ExplorerTree(ScrollView, can_focus=True, inherit_bindings=False):
     DEFAULT_CSS = """
     ExplorerTree { overflow-x: hidden; scrollbar-size-vertical: 1; background: transparent; }
     ExplorerTree > .explorer-tree--cursor { background: $accent 22%; }
-    ExplorerTree:focus > .explorer-tree--cursor { background: $accent 45%; }
+    ExplorerTree:focus > .explorer-tree--cursor { background: $accent 30%; }
     ExplorerTree > .explorer-tree--selected { background: $secondary 25%; }
     ExplorerTree > .explorer-tree--mark { color: $accent; text-style: bold; }
     ExplorerTree > .explorer-tree--muted { color: $text-muted; }
@@ -1021,6 +1021,26 @@ class ExplorerTree(ScrollView, can_focus=True, inherit_bindings=False):
         super().notify_style_update()
         self._texts.clear()
 
+    def _shade(self, name: str) -> tuple[Style, Style]:
+        """The style of the cursor's line or a selected one, and of its muted text (#423).
+
+        Each line is drawn on its class's own shade, laid over the tree's background, with the
+        muted color worked out against that shade, as ``get_visual_style()`` gives them, and
+        as the message list draws its rows (``MessageList._shade()`` says why, and why there
+        is no cache of their own).
+
+        Args:
+            name: The line's class after ``explorer-tree--``: ``cursor`` or ``selected``.
+
+        Returns:
+            The line's style, to add to the tree's, and its muted text's.
+        """
+        row = f"explorer-tree--{name}"
+        return (
+            self.get_visual_style(row).rich_style,
+            self.get_visual_style(row, "explorer-tree--muted").rich_style,
+        )
+
     def render_line(self, y: int) -> Strip:
         """Draw one line of the view.
 
@@ -1044,17 +1064,15 @@ class ExplorerTree(ScrollView, can_focus=True, inherit_bindings=False):
             return Strip.blank(width, base)
         depth, group = self._lines[line]
         chosen = group.path in self.selected
+        if line == self.cursor or chosen:
+            on, faint = self._shade("cursor" if line == self.cursor else "selected")
+            base = base + on
+        else:
+            faint = self._text("muted")
         if line == self.cursor:
-            base = base + self._style("cursor")
             mark = self.glyphs.cursor
         else:
-            if chosen:
-                base = base + self._style("selected")
             mark = self.glyphs.selected if chosen else " "
-        # The cursor's and the selection's backgrounds are drawn in their classes' full colors,
-        # on which the muted color worked out against the tree's background barely reads: there
-        # it keeps the plain partial style's, which does (#398).
-        faint = self._style("muted") if line == self.cursor or chosen else self._text("muted")
         fold = OPEN if group.path in self._expanded else CLOSED
         if group.path in self._loading and group.path not in self._expanded:
             fold = "…"

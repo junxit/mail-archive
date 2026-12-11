@@ -1,0 +1,5 @@
+- Fixed: the List's and Explorer's cursor and selected rows are drawn in their own shades, not the full accent, so their text, marks and glyphs read (#423)
+- Fixed: those rows' muted text takes the theme's muted color worked out against their own shade, not white (#423)
+- Changed: a focused cursor's shade comes down from 45% to 30% of the accent, where its text, muted text, marks and glyphs read in both themes (#423)
+- Added: Pilot tests check what those rows read at in both themes, focused and not, and after a change of focus or of theme (#423)
+- Changed: 33 snapshots made again, each differing from main's only in the colors of the cursor's and the selected rows (#423)
