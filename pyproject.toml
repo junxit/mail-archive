@@ -40,6 +40,7 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = [
+    "hypothesis==6.173.1",
     "pytest==9.2.0",
     "pytest-asyncio==1.5.0",
     "pytest-textual-snapshot==1.1.0",

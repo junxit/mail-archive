@@ -416,6 +416,14 @@ NO_UIDPLUS = (
     "plain EXPUNGE is never sent (D9)"
 )
 
+#: Why a server can't expunge mail by UID, for :meth:`WritableSession.expunge` and archive &
+#: delete's ``server_delete = "expunge"`` (#14). A session on such a server can still move mail
+#: to Trash, where it offers MOVE.
+NO_UID_EXPUNGE = (
+    "the server doesn't offer UIDPLUS, so mail can't be expunged by UID; a plain EXPUNGE is "
+    "never sent (D9), so set server_delete to \"trash\" to delete by moving to Trash"
+)
+
 
 @runtime_checkable
 class WritableSession(ImapSession, Protocol):
@@ -429,7 +437,8 @@ class WritableSession(ImapSession, Protocol):
     invariant 1). They refuse one that reaches them anyway (:func:`refuse_writable`).
 
     **What it offers, and nothing more:** a read-write :meth:`select`, :meth:`store_flags`,
-    :meth:`store_labels` on Gmail, :meth:`move` and :meth:`append`. Every write names UIDs, so
+    :meth:`store_labels` on Gmail, :meth:`move`, :meth:`expunge`, which only archive & delete
+    sends (#14), and :meth:`append`. Every write names UIDs, so
     another client's expunge can't shift it onto another message, and the app never sends a
     plain ``EXPUNGE`` (D9, invariant 2); the wire guard refuses one, and ``CLOSE``, which would
     expunge a folder as it closed.
@@ -440,8 +449,9 @@ class WritableSession(ImapSession, Protocol):
     open for writing raises :class:`ImapCommandError` without sending anything.
 
     **What the server has to offer.** :meth:`why_no_move` says whether :meth:`move` can work:
-    it needs MOVE, or UIDPLUS for the ``UID COPY`` fallback. :meth:`append` reports the new UID
-    only under UIDPLUS, and a ``STORE``'s MODSEQ only under CONDSTORE.
+    it needs MOVE, or UIDPLUS for the ``UID COPY`` fallback. :meth:`expunge` needs UIDPLUS,
+    whose ``UID EXPUNGE`` it sends. :meth:`append` reports the new UID only under UIDPLUS, and a
+    ``STORE``'s MODSEQ only under CONDSTORE.
     """
 
     def select(self, folder: str) -> SelectInfo:
@@ -536,6 +546,26 @@ class WritableSession(ImapSession, Protocol):
             ImapCommandError: If the server offers neither MOVE nor UIDPLUS
                 (:data:`NO_UIDPLUS`), no folder is open, the folder is read-only, the
                 destination doesn't exist, or the server refuses a command.
+            ValueError: If a UID is below 1.
+        """
+        ...
+
+    def expunge(self, uids: Iterable[int]) -> None:
+        """Remove messages of the open folder from the server for good, by UID alone (#14).
+
+        Sends ``UID STORE <set> +FLAGS.SILENT (\\Deleted)``, then ``UID EXPUNGE <set>`` of the
+        same UIDs (RFC 4315), so a message another client has flagged ``\\Deleted`` stays where
+        it is. Only archive & delete in ``server_delete = "expunge"`` mode sends it, once the
+        vault copy of each message is verified (D9, invariant 1). It reports nothing: a caller
+        that needs to know what went asks ``UID SEARCH`` afterwards.
+
+        Args:
+            uids: The UIDs, in any order. Repeats are removed once. None of them sends nothing.
+
+        Raises:
+            ImapCommandError: If the server doesn't offer UIDPLUS (:data:`NO_UID_EXPUNGE`), in
+                which case nothing is sent; no folder is open for writing; or the server
+                refuses a command.
             ValueError: If a UID is below 1.
         """
         ...

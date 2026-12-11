@@ -191,7 +191,7 @@ RULES = {
 EXCEPTIONS: dict[tuple[str, str, str, str], str] = {}
 
 #: The writes a read-only session must not have.
-WRITES = ("select", "store_flags", "store_labels", "move", "append", "why_no_move")
+WRITES = ("select", "store_flags", "store_labels", "move", "expunge", "append", "why_no_move")
 
 SCANNED = "core/sync.py"  # Any module of READ_ONLY.
 UNSCANNED = "cli.py"  # A module that isn't, whose starts of sync and archive are checked.

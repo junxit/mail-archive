@@ -67,6 +67,7 @@ from typing import Literal, NamedTuple, Self
 
 from mail_archive.core.imap import (
     HEADER_FIELDS,
+    NO_UID_EXPUNGE,
     NO_UIDPLUS,
     ImapCommandError,
     ImapConnectionError,
@@ -123,7 +124,7 @@ CAPABILITIES = frozenset(
 GMAIL_CAPABILITIES = CAPABILITIES | {"X-GM-EXT-1"}
 
 #: The session methods that :class:`CallLog` and the scripting methods match by name. The last
-#: five are a writable session's (#9).
+#: six are a writable session's (#9, #14).
 METHODS = frozenset(
     {
         "capabilities",
@@ -144,6 +145,7 @@ METHODS = frozenset(
         "store_flags",
         "store_labels",
         "move",
+        "expunge",
         "append",
     }
 )
@@ -2258,6 +2260,26 @@ class FakeWritableImapSession(FakeImapSession):
         expunge = Call(self.number, "move", "UID EXPUNGE", self._selected, moved)
         self._server._serve(self, expunge, lambda: self._server._uid_expunge(self, moved))
         return MoveResult("copy", moved, copied)
+
+    def expunge(self, uids: Iterable[int]) -> None:
+        """Remove messages for good, with ``UID STORE +FLAGS.SILENT (\\Deleted)`` then
+        ``UID EXPUNGE`` of those UIDs alone (#14).
+
+        Args:
+            uids: The UIDs.
+
+        Raises:
+            ImapCommandError: Without UIDPLUS, before anything is recorded, or if a command is
+                refused.
+        """
+        wanted = _uid_set(uids)
+        if "UIDPLUS" not in self._server.capabilities:
+            raise ImapCommandError(NO_UID_EXPUNGE)
+        if not wanted:
+            return
+        self._store(wanted, ("\\Deleted",), labels=False, add=True, method="expunge")
+        call = Call(self.number, "expunge", "UID EXPUNGE", self._selected, wanted)
+        self._server._serve(self, call, lambda: self._server._uid_expunge(self, wanted))
 
     def append(
         self,
