@@ -1824,7 +1824,9 @@ message from a label folder only removes the label, so the mail stays in All Mai
   that isn't a hit has its account from its own row (`_row_account()`), so the keys that act
   on the reader's message work on it as in a folder; its banner has no `e` hint. Run again, as
   after a sync, the search reads the expanded conversation's messages with its rows, and the
-  cursor stays on its row or message as in a folder (#359).
+  cursor stays on its row or message as in a folder (#359); and it keeps listed what the
+  cursor's row stands for, though it no longer matches, as once the read mark has made the
+  message the reader shows read (#404, the reader below).
   Its "me", in `from:me`, `to:me` and `is:needs-reply`, is the config's account addresses
   (`Config.addresses`, where #18 adds identities'), with each retired account's own address
   that `vault.db` recorded as `account remove` retired it (vault migration 0013, #223): the
@@ -1879,7 +1881,29 @@ message from a label folder only removes the label, so the mail stays in All Mai
   or a message the reader couldn't open opens again by itself (#155, #266). The list's own read
   of the row again, after `U`, `s`, `u`, a sync or another client's change, shows the message
   again but doesn't mark it again, so `U` on the message shown sticks, even before it has
-  opened, and `u` after a read mark leaves the message unread (#318). A read mark that finds
+  opened, and `u` after a read mark leaves the message unread (#318). No read mark sets off
+  another (#404). A search's or a view's rows can depend on `\Seen`, as `is:unread`'s and
+  `-is:read`'s do: run again as a read mark's job ends, the search no longer finds the message
+  the reader shows, so before #404 the next hit slid under the cursor, the reader came to it and
+  marked it read, and so on down the list, with no key pressed. So a search run again keeps
+  listed what the cursor's row stands for, as it was, while it is there, though the search no
+  longer finds it (`listing.found()`'s `kept`), until the cursor leaves it or the user runs the
+  search or the view again, as other mail clients keep an opened message in an unread search.
+  A message kept on a row of its own reads as not matching (`Row.matches`), drawn muted, so that
+  `x` and `e` refuse it, saying why, as they refuse a message of a search's conversation that
+  doesn't match (#289); the header counts what the search finds, which it isn't; `Esc` closes
+  the search, as ever, and a new search, or the view opened again, lists what it finds alone. A
+  conversation's row keeps the hits it stood for, so its thread view keeps its current message,
+  rather than open afresh at the next unread hit (`show_conversation()`'s rule). A view's list
+  in Explorer keeps the cursor's message the same way (`Matching.kept`). Should the cursor move
+  while the search runs again, it runs once more, for the row it is on then. A message that left
+  the list's mail, as after `#`, `m` or a sync that finds it gone, isn't kept: the row that takes
+  its place is come to, with its one read mark, which, kept in turn, sets off no other. In a
+  folder, a read again that can't put the cursor back on its row, though the folder still holds
+  its message (`listing.holds()`), as when a new message takes the expanded conversation's row off
+  the pages read (#382), leaves the cursor on another row, as before; that row slid there
+  (`MessageList.Highlighted.slid`), so the reader shows it but doesn't come to it, and it isn't
+  marked read, nor a conversation's message, until the user comes to a row. A read mark that finds
   the vault's lock held waits, one for each message, and is sent once the vault is free, while
   it is still wanted (§5.7, #386). An opening such a read cuts short before its read mark leaves
   the mark to the next; so does a conversation's, cut short after its current message shows, as

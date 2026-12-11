@@ -113,7 +113,15 @@ from typing import NamedTuple
 
 from mail_archive.core.conversations import VAULT_THREAD_TABLE, own_copies
 from mail_archive.core.db import read_transaction
-from mail_archive.core.search import Hit, Query, Restriction, parse_query, query_filter, search
+from mail_archive.core.search import (
+    Hit,
+    Query,
+    Restriction,
+    hits_of,
+    parse_query,
+    query_filter,
+    search,
+)
 from mail_archive.core.state import (
     SERVER_BACKED_UP,
     SERVER_IN_VAULT,
@@ -247,6 +255,10 @@ class Matching:
             each read starts.
         tz: The time zone of ``before:`` and ``after:`` days; None for the local one.
         within: Only these of its rows, such as an Explorer group's; None for all of them.
+        kept: Messages listed too, each as ``(kind, id)``, while their rows are there, though
+            the query no longer matches them, as the list keeps the message the reader shows
+            once its read mark has made it read (#404): each such row reads
+            :attr:`Row.matches` False. Still kept to :attr:`within`.
     """
 
     query: Query
@@ -255,6 +267,7 @@ class Matching:
     now: datetime | None = None
     tz: tzinfo | None = None
     within: Within | None = None
+    kept: tuple[tuple[int, int], ...] = ()
 
 
 #: What a list reads: a folder, folders listed as one, or a view's mail.
@@ -716,10 +729,12 @@ def _vault_side(
 
 def _matching_sides(matching: Matching, scope: Scope) -> list[_Side]:
     """The sides a view's mail reads in a scope (#163): the rows its search would find, by the
-    conditions search writes for them, and in the Vault scope every matching vault copy.
+    conditions search writes for them, and in the Vault scope every matching vault copy; with
+    the rows it keeps (:attr:`Matching.kept`) while they are there, though the query no longer
+    matches them (#404).
 
     Returns:
-        The sides, server first; none that the query rules out whole.
+        The sides, server first; none that the query rules out whole, but for a row it keeps.
     """
     found = query_filter(
         matching.query, retired=matching.retired, tz=matching.tz, me=matching.me, now=matching.now
@@ -728,15 +743,17 @@ def _matching_sides(matching: Matching, scope: Scope) -> list[_Side]:
     within = matching.within
     if within is not None:
         params.update(within.params)
+    server = _or_kept(found.server, matching, SERVER, params)
+    vault = _or_kept(found.vault, matching, VAULT, params)
     sides = []
-    if scope is not Scope.VAULT and found.server != "0":
-        where = [found.server, *([f"({within.server})"] if within is not None else [])]
+    if scope is not Scope.VAULT and server != "0":
+        where = [server, *([f"({within.server})"] if within is not None else [])]
         rows = "server_messages s JOIN folders f ON f.id = s.folder_id"
         sides.append(_Side(SERVER, rows, " AND ".join(where), params))
-    if scope is not Scope.SERVER and found.vault != "0":
-        where = [found.vault]
+    if scope is not Scope.SERVER and vault != "0":
+        where = [vault]
         if scope is Scope.ALL:  # Each message once: the cheaper term first, as a search's.
-            where = [found.off_server[0], found.vault, found.off_server[1]]
+            where = [found.off_server[0], vault, found.off_server[1]]
         if within is not None:
             where.append(f"({within.vault})")
         # A copy's body is joined only for a query that reads it: three probes a copy.
@@ -745,6 +762,101 @@ def _matching_sides(matching: Matching, scope: Scope) -> list[_Side]:
         shown = f"{VAULT_SCHEMA}.messages v {VAULT_SHOWN_JOINS}"
         sides.append(_Side(VAULT, rows, " AND ".join(where), params, shown=shown))
     return sides
+
+
+#: What a row a view's mail keeps (:attr:`Matching.kept`) must still meet, by its side: a server
+#: row present, as it isn't after a move or a delete; a vault copy whose file is there (#404).
+_KEPT = {
+    SERVER: (
+        "kept_server",
+        "s.present = 1 AND s.id IN (SELECT value FROM json_each(:kept_server))",
+    ),
+    VAULT: (
+        "kept_vault",
+        "v.missing_since IS NULL AND v.id IN (SELECT value FROM json_each(:kept_vault))",
+    ),
+}
+
+
+def _or_kept(condition: str, matching: Matching, kind: int, params: dict[str, object]) -> str:
+    """A side's condition, or that the row is one a view's mail keeps, while it is there
+    (#404).
+
+    Args:
+        condition: What the view's query lets through on the side; ``0`` for nothing.
+        matching: The view's mail.
+        kind: The side, :data:`SERVER` or :data:`VAULT`.
+        params: The side's parameters, which the kept rows' ids are added to.
+
+    Returns:
+        The condition.
+    """
+    ids = [row_id for each, row_id in matching.kept if each == kind]
+    if not ids:
+        return condition
+    name, kept = _KEPT[kind]
+    params[name] = json.dumps(ids)
+    return kept if condition == "0" else f"(({condition}) OR ({kept}))"
+
+
+def _matched(
+    cache: sqlite3.Connection, matching: Matching, scope: Scope, keys: Iterable[tuple[int, int]]
+) -> set[tuple[int, int]]:
+    """Which of some rows a view's query matches, in a scope, without the rows it keeps: those
+    of its kept rows that still match, as after ``U`` marked one unread again (#404).
+
+    Args:
+        cache: The header cache, with ``vault.db`` attached.
+        matching: The view's mail.
+        scope: Which of its rows.
+        keys: The rows, each as ``(kind, id)``.
+
+    Returns:
+        Those it matches.
+    """
+    wanted = list(keys)
+    found: set[tuple[int, int]] = set()
+    for side in _matching_sides(replace(matching, kept=()), scope):
+        ids = [row_id for kind, row_id in wanted if kind == side.kind]
+        if not ids:
+            continue
+        a = side.alias
+        statement = (
+            f"SELECT {a}.id FROM {side.rows} WHERE ({side.where}) "  # noqa: S608
+            f"AND {a}.id IN (SELECT value FROM json_each(:matched_ids))"
+        )
+        params = {**side.params, "matched_ids": json.dumps(ids)}
+        found.update((side.kind, row_id) for (row_id,) in cache.execute(statement, params))
+    return found
+
+
+def holds(cache: sqlite3.Connection, source: Listed, scope: Scope, key: tuple[int, int]) -> bool:
+    """Whether a list still holds a message in a scope, as its row or as one of a conversation's
+    a row of the list stands for: its row meets the list's conditions, whatever its
+    conversation's newest row there is (#404). A message a re-read of the pages in view didn't
+    find may then have moved, as when a new message took its conversation's row off them (#382),
+    rather than left, as after a move or a delete.
+
+    Args:
+        cache: The header cache, with ``vault.db`` attached.
+        source: The folder, a unified list of folders, or a view's mail.
+        scope: Which of its rows.
+        key: The message's row, as ``(kind, id)``.
+
+    Returns:
+        True when it does.
+    """
+    kind, row_id = key
+    for side in _listed_sides(source, scope, conversations=False):
+        if side.kind != kind:
+            continue
+        statement = (
+            f"SELECT 1 FROM {side.rows} WHERE ({side.where}) "  # noqa: S608
+            f"AND {side.alias}.id = :held_id LIMIT 1"
+        )
+        if cache.execute(statement, {**side.params, "held_id": row_id}).fetchone() is not None:
+            return True
+    return False
 
 
 def _sides(source: Source | Matching, scope: Scope, *, conversations: bool = False) -> list[_Side]:
@@ -1079,7 +1191,7 @@ def page(
             edges = _at(cache, sides, known, offset, limit)
         else:
             edges = _merge_after(cache, sides, after, limit)
-        return _shown(cache, _rows(cache, edges), source, conversations)
+        return _shown(cache, _rows(cache, edges), source, scope, conversations)
 
 
 def last_page(
@@ -1105,16 +1217,25 @@ def last_page(
     sides = _listed_sides(source, scope, conversations)
     with read_transaction(cache):
         found = _rows(cache, _merge_before(cache, sides, None, limit))
-        return _shown(cache, found, source, conversations)
+        return _shown(cache, found, source, scope, conversations)
 
 
 def _shown(
-    cache: sqlite3.Connection, found: list[Row], source: Listed, conversations: bool
+    cache: sqlite3.Connection, found: list[Row], source: Listed, scope: Scope, conversations: bool
 ) -> list[Row]:
     """Give a page's rows what the list shows of them besides: a folder's, their
-    conversations; a view's mail's, the folder each is in, as a search's hits say theirs."""
+    conversations; a view's mail's, the folder each is in, as a search's hits say theirs, and of
+    each row it keeps that its query no longer matches, that it doesn't match (#404)."""
     if isinstance(source, Matching):
-        return _placed(cache, found)
+        placed = _placed(cache, found)
+        kept = {(row.kind, row.id) for row in placed} & set(source.kept)
+        if not kept:
+            return placed
+        matched = _matched(cache, source, scope, kept)
+        return [
+            replace(row, matches=False) if (row.kind, row.id) in kept - matched else row
+            for row in placed
+        ]
     return _with_conversations(cache, found, source) if conversations else found
 
 
@@ -1828,6 +1949,7 @@ def found(
     now: datetime | None = None,
     source: Listed | None = None,
     conversations: bool = False,
+    kept: Sequence[tuple[int, int]] = (),
 ) -> Found:
     """Run a search (:func:`~mail_archive.core.search.search`), and read its hits as the list's
     rows, on one snapshot. A saved view (#12) runs this way too.
@@ -1837,6 +1959,16 @@ def found(
     them: a conversation of more than one message with more than one hit shows once, at its
     newest hit, and stands for its hits alone (:attr:`Row.hits`), its thread view showing the
     whole conversation (:attr:`Row.members`); any other hit is its own row, as without.
+
+    ``kept`` are messages the list shows under its cursor, which a search run again keeps
+    listed as they were, though it no longer finds them, as once the read mark has made the
+    message the reader shows read (#404): each still there is read as a hit would be, in its
+    place in the search's order, and gathered with its conversation's hits, so that a
+    conversation's row stands for the same hits as before. None of them counts: they are no
+    hit's :attr:`Found.places`, nor of :attr:`Found.conversations` but where a hit is too. One
+    on a row of its own says :attr:`Row.matches` False, so that ``x`` and ``e`` never take it,
+    and its folder (:attr:`Row.place`), as a hit's place says one's. One gone, as after a move
+    or a delete, isn't kept.
 
     Args:
         cache: The header cache, with ``vault.db`` attached.
@@ -1853,6 +1985,8 @@ def found(
             what a view finds (#163), whose query's terms must match too, kept to its
             ``within``. None for every folder's.
         conversations: Gather the hits into their conversations; else a row for each.
+        kept: Messages to keep listed though the search no longer finds them, each as
+            ``(kind, id)``, as the list keeps the one under its cursor (#404); none by default.
 
     Returns:
         The rows, newest first, with where each hit is.
@@ -1864,8 +1998,8 @@ def found(
     if isinstance(source, Matching):
         query = _also(source.query, query)
         if source.within is not None:
-            kept = source.within
-            within = Restriction(kept.server, kept.vault, dict(kept.params))
+            restricted = source.within
+            within = Restriction(restricted.server, restricted.vault, dict(restricted.params))
     elif source is not None:
         within = restriction(source)
     gone = frozenset(retired)  # Read twice: by the search, and by its gathering.
@@ -1881,16 +2015,51 @@ def found(
             now=now,
             within=within,
         )
-        edges = [_edge(hit) for hit in results.hits]
-        places = {
-            (edge.kind, edge.id): (hit.account, hit.folder)
-            for edge, hit in zip(edges, results.hits, strict=True)
-        }
-        rows = _rows(cache, edges)
+        places = {_hit_key(hit): (hit.account, hit.folder) for hit in results.hits}
+        missing = [key for key in dict.fromkeys(kept) if key not in places]
+        held = {_hit_key(hit): hit for hit in hits_of(cache, missing)} if missing else {}
+        hits = sorted([*results.hits, *held.values()], key=_search_order) if held else results.hits
+        rows = _rows(cache, [_edge(hit) for hit in hits])
         if not conversations:
-            return Found(rows, places, results.more)
-        together = gathered(cache, results.hits, retired=gone)  # On the search's snapshot.
-        return Found(_gathered_rows(rows, together), places, results.more, len(together))
+            return Found(_kept_alone(rows, held), places, results.more)
+        together = gathered(cache, hits, retired=gone)  # On the search's snapshot.
+        counted = sum(any(_hit_key(hit) in places for hit in each.hits) for each in together)
+        shown = _kept_alone(_gathered_rows(rows, together), held)
+        return Found(shown, places, results.more, counted)
+
+
+def _hit_key(hit: Hit) -> tuple[int, int]:
+    """A search's hit, as the list names its row: ``(kind, id)``."""
+    return (SERVER if hit.kind == "server" else VAULT, hit.id)
+
+
+def _search_order(hit: Hit) -> tuple[bool, int, int, int]:
+    """Where a hit comes in a search's order (:func:`~mail_archive.core.search.search`): newest
+    first, undated last, a server row before a vault copy as new, then by row."""
+    kind, row_id = _hit_key(hit)
+    return (hit.internal_date is None, -(hit.internal_date or 0), kind, row_id)
+
+
+def _kept_alone(rows: list[Row], held: dict[tuple[int, int], Hit]) -> list[Row]:
+    """Tell each kept message on a row of its own from a hit (#404): it doesn't match, so that
+    ``x`` and ``e`` never take it (:attr:`Row.keys`), and it says its folder, as no hit's place
+    does.
+
+    Args:
+        rows: The rows, as a search's are shown.
+        held: The kept messages the search no longer finds, by ``(kind, id)``.
+
+    Returns:
+        The rows.
+    """
+    if not held:
+        return rows
+    return [
+        replace(row, matches=False, place=held[row.kind, row.id].folder)
+        if not row.hits and (row.kind, row.id) in held
+        else row
+        for row in rows
+    ]
 
 
 def _gathered_rows(rows: list[Row], together: Sequence[Gathered]) -> list[Row]:

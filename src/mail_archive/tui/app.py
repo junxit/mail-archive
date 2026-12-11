@@ -495,6 +495,10 @@ class MailArchiveApp(App[None]):
         # it makes its read mark, or U says how it reads; the same message read again, as the
         # list's row of it after U, shows without one.
         self._unmarked: tuple[int, int] | None = None
+        # Whether the reader came to the row it shows, rather than the row slid under the
+        # cursor as the list was read again (#404): a conversation's then marks none of its
+        # messages read until the reader comes to a row.
+        self._came = True
         # The thread view's message last shown, unread, as (kind, id) and what it opened to,
         # until the opening that showed it makes its read mark, if it is the current one, or U
         # says how it reads: the next opening makes it, if a read of the conversation again cut
@@ -1164,12 +1168,15 @@ class MailArchiveApp(App[None]):
 
         A message the reader comes to, unread, is marked read as it opens (D21), once: the same
         message that the list reads again, as after ``U``, shows again without being marked
-        (#318)."""
+        (#318); and a row that slid under the cursor as the list was read again, in place of
+        one the list still holds, shows without being marked, as the user didn't come to it
+        (#404)."""
         reader = self.query_one(ReaderPane)
         row = event.row
         if not event.again:  # The reader comes to it: the read mark is owed if it is unread.
             self._unmarked = None
-            if row is not None and row.messages == 1 and row.unread:
+            self._came = not event.slid
+            if row is not None and row.messages == 1 and row.unread and self._came:
                 self._unmarked = (row.kind, row.id)
         if row is None or row.messages == 1:  # The thread view goes, and what it owed with it.
             self._unmarked_in_thread = None
@@ -1347,7 +1354,8 @@ class MailArchiveApp(App[None]):
             reader.show_message(row, member, result)
             self._open_again_if_over(result, reading.news)
             where = reading.where
-            if isinstance(result, Loaded) and wanted() and member.unread:  # Owed (#318).
+            # Owed (#318), if the reader came to the conversation, rather than it slid (#404).
+            if isinstance(result, Loaded) and wanted() and member.unread and self._came:
                 self._unmarked_in_thread = ((member.kind, member.id), result)
             if isinstance(result, Loaded) and not where.indexed and wanted():
                 try:
@@ -3082,15 +3090,23 @@ class MailArchiveApp(App[None]):
     async def _read_search(self, search: _Search, keep: bool) -> None:
         """Read what a search finds, gathered into conversations (#289), and show it in the
         list; run again, with the conversation whose messages the list shows, if it shows
-        one's."""
+        one's.
+
+        Run again, it keeps listed what the cursor's row stands for, as it was, though the
+        search no longer finds it, as once the read mark has made the message the reader shows
+        read: so the reader keeps its message, and no other hit slides under the cursor, for
+        the reader to come to and mark read, and so on down the list (#404). A message that has
+        left, as after a delete, isn't kept, and the row that takes its place is come to. Should
+        the cursor move while the search runs, it runs again, for the row it is on then."""
         messages = self.query_one(MessageList)
         me, now = self._me(), self._now()
         inside = search.inside[0] if search.inside is not None else None
         shown = messages.opened if keep else None
         opened = shown.thread if shown is not None else None
+        kept = messages.held() if keep else ()
         try:
             found, members = await self.data.call(
-                _found, search.query, self._tz, me, now, self._retired(), inside, opened
+                _found, search.query, self._tz, me, now, self._retired(), inside, opened, kept
             )
         except Exception as error:  # Shown in the list and a notification, never a traceback.
             if self._search is search:
@@ -3099,6 +3115,9 @@ class MailArchiveApp(App[None]):
                 self.notify(why, severity="error", markup=False)
             return
         if self._search is not search:
+            return
+        if keep and messages.held() != kept:  # The cursor moved meanwhile: keep its row now.
+            self._run_search(search, keep=True)
             return
         search.found = found
         messages.show_rows(found.rows, note="No messages match.", keep=keep, opened=members)
@@ -3946,12 +3965,15 @@ def _found(
     retired: frozenset[str],
     inside: Listed | None = None,
     opened: int | None = None,
+    kept: Sequence[tuple[int, int]] = (),
 ) -> tuple[Found, tuple[Row, list[Row]] | None]:
     """Run a search on the data thread, for the list: :func:`mail_archive.core.listing.found`,
     its hits gathered into their conversations (#289), inside a folder, All Inboxes or a view,
     or an Explorer group of one (#11, #163), when one is given. On the same snapshot, the
     messages of the conversation whose messages the list shows, by its thread, while the search
-    still gathers it, so that they stay shown as the search runs again.
+    still gathers it, so that they stay shown as the search runs again. ``kept`` are the
+    messages the cursor's row stands for, which it keeps listed, though it no longer finds
+    them, while they are there (#404).
 
     Returns:
         What it found; and that conversation's row among them, with its messages, or None.
@@ -3967,6 +3989,7 @@ def _found(
             now=now,
             source=inside,
             conversations=True,
+            kept=kept,
         )
         if opened is None:
             return found, None

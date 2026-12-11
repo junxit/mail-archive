@@ -1826,6 +1826,22 @@ def search(
     return SearchResults(hits, more=len(found) > limit)
 
 
+def hits_of(cache: sqlite3.Connection, keys: Sequence[tuple[int, int]]) -> list[Hit]:
+    """Read some messages as a search's hits, in that order, with their states, whether or not
+    a query finds them: as a list keeps showing the message the reader shows, though a search
+    run again no longer finds it (#404).
+
+    Args:
+        cache: The header cache, with ``vault.db`` attached.
+        keys: The messages, each as ``(kind, id)``: 0 for a header cache row, 1 for a vault row.
+
+    Returns:
+        The hits. One whose row is gone is left out: a server row no longer present, as after a
+        move or a delete, or a vault copy no longer in the vault.
+    """
+    return _hits(cache, [kind for kind, _ in keys], [row_id for _, row_id in keys])
+
+
 def _together(query: Query) -> list[TextTerm]:
     """Pick the text terms the indexes look up together: those that must match, long enough.
 

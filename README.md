@@ -401,7 +401,16 @@ The TUI:
 - **Opening a message marks it read** on the server, as other mail clients do: once each time
   you come to it unread, so `U` on the message you're reading, even before it has opened, leaves
   it as `U` says until you move away and back, and `u` right after opening one takes that mark
-  back for good. While another job or command is using the vault, as a sync does for a moment
+  back for good. In a search or a view of unread mail, as `is:unread` or `-is:read` finds it, the
+  message you're reading stays listed under the cursor once it is read, drawn muted as one that
+  no longer matches, until you move off it or run the search again: so the next unread message
+  doesn't slide under the cursor to be marked read in turn. The header counts what the search
+  finds, without it, and `x` and `e` pass it over, as they pass over a conversation's message
+  that doesn't match; a conversation you're reading keeps the matches it had. A message you
+  delete or move goes, and the one that takes its place is marked as you come to it. In a folder,
+  when new mail takes the conversation under the cursor out of the rows the list reads again, the
+  cursor lands on another message, which shows but isn't marked until you come to it.
+  While another job or command is using the vault, as a sync does for a moment
   after it has looked through an account, or an archive does while it runs, the mark waits,
   saying nothing: one for each message you come to, 20 at most, each sent once the vault is
   free, the oldest first. Meanwhile `U` on a message whose mark waits, while the list shows it
