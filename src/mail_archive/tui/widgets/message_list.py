@@ -460,10 +460,13 @@ class MessageList(ScrollView, can_focus=True, inherit_bindings=False):
         are in.
 
         A view's mail keeps the message under the cursor listed, though its query no longer
-        matches it, as once the read mark has made it read, while it is there (#404). Where the
-        read can't put the cursor back on its row though the list still holds its message, as
-        when a new message took the expanded conversation's row off the pages read (#382), the
-        row the cursor lands on slid there: the reader shows it, but doesn't come to it (#404).
+        matches it, as once the read mark has made it read, while it is there (#404). In a
+        folder's list, or All Inboxes', where the read can't put the cursor back on its row
+        though the list still holds its message, as when a new message took the expanded
+        conversation's row off the pages read (#382), the row the cursor lands on slid there:
+        the reader shows it, but doesn't come to it (#404). Not in a view's, where a hit the
+        user didn't come to is never shown unmarked: one that slides under the cursor there, as
+        its row moved off the pages read, is come to, as ever.
 
         Args:
             source: The folder as it is now, such as with a vault folder of its own since its
@@ -473,7 +476,8 @@ class MessageList(ScrollView, can_focus=True, inherit_bindings=False):
             self.source = source
         if self.source is None:
             return
-        if isinstance(self.source, Matching):  # Rows chosen by the query: keep the cursor's.
+        matching = isinstance(self.source, Matching)
+        if matching:  # Rows chosen by the query: keep the cursor's (#404).
             self.source = replace(self.source, kept=self.held())
         self._generation += 1
         self.workers.cancel_group(self, "list")
@@ -482,7 +486,7 @@ class MessageList(ScrollView, can_focus=True, inherit_bindings=False):
         generation = self._generation
         numbers = sorted({*self._visible_pages(), self._split(self.cursor)[0] // PAGE_ROWS})
         opened = self._opened.row.thread if self._opened is not None else None
-        anchor = self._anchor()
+        anchor = None if matching else self._anchor()  # A folder's alone slides (#404).
         self.run_worker(
             later(self._read_again, self.source, self.scope, numbers, opened, anchor, generation),
             group="list",
