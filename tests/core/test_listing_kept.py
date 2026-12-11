@@ -94,6 +94,8 @@ def test_found_keeps_a_message_it_no_longer_finds_in_its_place_uncounted(
     )
     row = next(row for row in kept.rows if (row.kind, row.id) == key)
     assert (row.matches, row.keys, row.place, row.unread) == (False, (), folder, False)
+    assert kept.kept_places == {key: before.places[key]} and key not in kept.places
+    assert kept.place_of(key) == before.places[key] and plain.place_of(key) is None
     assert all(each.matches is None for each in kept.rows if (each.kind, each.id) != key)
     found_one = listing.found(cache, "is:unread", limit=400, conversations=conversations)
     assert keys(found_one.rows) == keys(plain.rows)  # Asked for nothing kept, nothing is.
@@ -110,6 +112,35 @@ def test_found_keeps_nothing_for_a_message_it_still_finds(cache: sqlite3.Connect
     kept = listing.found(cache, "is:unread", limit=400, conversations=True, kept=[key, key])
     assert keys(kept.rows) == keys(before.rows) and kept.matches == before.matches
     assert all(row.matches is None for row in kept.rows)
+
+
+@pytest.mark.parametrize("which", ["newest", "oldest"])
+def test_found_keeps_a_message_alone_apart_from_its_conversations_other_hits(
+    cache: sqlite3.Connection, which: str
+) -> None:
+    """found(alone=) keeps a message the search would gather into its conversation's row on a
+    row of its own, as the list keeps the message alone under its cursor once a reply has come
+    in (#404): the conversation's other hits gather without it, the rows in the search's order;
+    nothing is counted twice, and a message alone already is left as it is."""
+    before = listing.found(cache, "in:inbox", limit=400, conversations=True)
+    row = next(each for each in before.rows if len(each.hits) >= 2)
+    edge = row.hits[0] if which == "newest" else row.hits[-1]
+    alone = (edge.kind, edge.id)
+    apart = listing.found(cache, "in:inbox", limit=400, conversations=True, alone=alone)
+    assert (apart.matches, apart.conversations) == (before.matches, before.conversations)
+    assert len(apart.rows) == len(before.rows) + 1
+    own = next(each for each in apart.rows if (each.kind, each.id) == alone)
+    assert own.hits == () and own.messages == 1 and own.matches is None
+    rest = tuple(each for each in row.hits if (each.kind, each.id) != alone)
+    others = [each for each in apart.rows if set(each.keys) & {(e.kind, e.id) for e in rest}]
+    assert len(others) == 1 and set(others[0].keys) == {(e.kind, e.id) for e in rest}
+    dates = [(each.internal_date is None, -(each.internal_date or 0)) for each in apart.rows]
+    assert dates == sorted(dates)  # Newest first, each row at its newest hit.
+    single = next(each for each in before.rows if not each.hits)
+    unchanged = listing.found(
+        cache, "in:inbox", limit=400, conversations=True, alone=(single.kind, single.id)
+    )
+    assert keys(unchanged.rows) == keys(before.rows)
 
 
 def test_hits_of_reads_messages_as_a_searchs_hits_and_leaves_out_those_gone(

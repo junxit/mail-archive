@@ -1904,14 +1904,21 @@ message from a label folder only removes the label, so the mail stays in All Mai
   doesn't match (#289); the header counts what the search finds, which it isn't; `Esc` closes
   the search, as ever, and a new search, or the view opened again, lists what it finds alone. A
   conversation's row keeps the hits it stood for, so its thread view keeps its current message,
-  rather than open afresh at the next unread hit (`show_conversation()`'s rule). A view's list
+  rather than open afresh at the next unread hit (`show_conversation()`'s rule), and `x` and `e`
+  take them all, each where `Found.kept_places` says it is, as the reader's folder does. A reply
+  that comes in meanwhile changes neither: a message alone on the cursor's row stays a row of its
+  own (`found()`'s `alone`), the reply on another, and the cursor finds a conversation's row by
+  its thread, which the reply may have made another hit's and moved; announced as the same row
+  read again (`Highlighted.again`), it keeps its thread view's current message whatever hits it
+  stands for now. A view's list
   in Explorer keeps the cursor's message the same way (`Matching.kept`). Should the cursor move
   while the search runs again, it runs once more, for the row it is on then. A message that left
   the list's mail, as after `#`, `m` or a sync that finds it gone, isn't kept: the row that takes
   its place is come to, with its one read mark, which, kept in turn, sets off no other. In a
   folder, a read again that can't put the cursor back on its row, though the folder still holds
   its message (`listing.holds()`), as when a new message takes the expanded conversation's row off
-  the pages read (#382), leaves the cursor on another row, as before; that row slid there
+  the pages read (#382), or makes another of a collapsed conversation's messages the one its row
+  shows, leaves the cursor on another row, as before; that row slid there
   (`MessageList.Highlighted.slid`), so the reader shows it but doesn't come to it, and it isn't
   marked read, nor a conversation's message, until the user comes to a row. A read mark that finds
   the vault's lock held waits, one for each message, and is sent once the vault is free, while

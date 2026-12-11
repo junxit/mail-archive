@@ -406,9 +406,13 @@ The TUI:
   no longer matches, until you move off it or run the search again: so the next unread message
   doesn't slide under the cursor to be marked read in turn. The header counts what the search
   finds, without it, and `x` and `e` pass it over, as they pass over a conversation's message
-  that doesn't match; a conversation you're reading keeps the matches it had. A message you
-  delete or move goes, and the one that takes its place is marked as you come to it. In a folder,
-  when new mail takes the conversation under the cursor out of the rows the list reads again, the
+  that doesn't match; a conversation you're reading keeps the matches it had, which `x` and `e`
+  take. A reply that comes in meanwhile leaves you where you are: the conversation's row moves
+  with the cursor on it, and the message you're reading stays current; a message alone stays a
+  row of its own, the reply on another. A message you delete or move goes, and the one that
+  takes its place is marked as you come to it. In a folder, when new mail moves the conversation
+  under the cursor so that the list can't put the cursor back on its row, as when it goes out of
+  the rows the list reads again, or another of its messages becomes the one its row shows, the
   cursor lands on another message, which shows but isn't marked until you come to it.
   While another change of yours to the server is still running, as a star whose login is slow,
   the mark of the message you come to waits for it, shown read, and is sent once that change

@@ -106,7 +106,7 @@ import json
 import re
 import sqlite3
 from collections.abc import Iterable, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime, tzinfo
 from enum import StrEnum
 from typing import NamedTuple
@@ -1923,12 +1923,28 @@ class Found:
         more: Whether more messages match than these.
         conversations: How many conversations hold the hits, once gathered (#289), as
             ``mail-archive search`` prints them; 0 when they weren't.
+        kept_places: Each kept message's account and folder, by its kind and id (#404), as
+            :attr:`places` gives a hit's, so that what acts on a message finds where it is: a
+            kept message is no hit. Folder names are untrusted text (D20).
     """
 
     rows: list[Row]
     places: dict[tuple[int, int], tuple[str, str]]
     more: bool
     conversations: int = 0
+    kept_places: dict[tuple[int, int], tuple[str, str]] = field(default_factory=dict)
+
+    def place_of(self, key: tuple[int, int]) -> tuple[str, str] | None:
+        """Where a message the rows hold is: a hit's place, else a kept message's (#404).
+
+        Args:
+            key: The message, as ``(kind, id)``.
+
+        Returns:
+            Its account and folder; None for a message of a conversation that the search
+            neither finds nor keeps, which its own row says.
+        """
+        return self.places.get(key) or self.kept_places.get(key)
 
     @property
     def matches(self) -> int:
@@ -1950,6 +1966,7 @@ def found(
     source: Listed | None = None,
     conversations: bool = False,
     kept: Sequence[tuple[int, int]] = (),
+    alone: tuple[int, int] | None = None,
 ) -> Found:
     """Run a search (:func:`~mail_archive.core.search.search`), and read its hits as the list's
     rows, on one snapshot. A saved view (#12) runs this way too.
@@ -1965,10 +1982,17 @@ def found(
     message the reader shows read (#404): each still there is read as a hit would be, in its
     place in the search's order, and gathered with its conversation's hits, so that a
     conversation's row stands for the same hits as before. None of them counts: they are no
-    hit's :attr:`Found.places`, nor of :attr:`Found.conversations` but where a hit is too. One
-    on a row of its own says :attr:`Row.matches` False, so that ``x`` and ``e`` never take it,
-    and its folder (:attr:`Row.place`), as a hit's place says one's. One gone, as after a move
-    or a delete, isn't kept.
+    hit's :attr:`Found.places`, but in :attr:`Found.kept_places`, nor of
+    :attr:`Found.conversations` but where a hit is too. One on a row of its own says
+    :attr:`Row.matches` False, so that ``x`` and ``e`` never take it, and its folder
+    (:attr:`Row.place`), as a hit's place says one's. One gone, as after a move or a delete,
+    isn't kept.
+
+    ``alone`` is the message on the cursor's row when that row is one message alone: it stays a
+    row of its own, though new hits of its conversation, as a reply that has just come in, would
+    gather it into a conversation's row, so that the reader keeps the message it shows rather
+    than a conversation's newest hit, which it would come to and mark read (#404). Those hits
+    gather on a row without it; :attr:`Found.conversations` counts the conversation once.
 
     Args:
         cache: The header cache, with ``vault.db`` attached.
@@ -1987,6 +2011,8 @@ def found(
         conversations: Gather the hits into their conversations; else a row for each.
         kept: Messages to keep listed though the search no longer finds them, each as
             ``(kind, id)``, as the list keeps the one under its cursor (#404); none by default.
+        alone: A message to keep on a row of its own, as ``(kind, id)``, as the list keeps the
+            one alone under its cursor (#404); None for none.
 
     Returns:
         The rows, newest first, with where each hit is.
@@ -2020,12 +2046,40 @@ def found(
         held = {_hit_key(hit): hit for hit in hits_of(cache, missing)} if missing else {}
         hits = sorted([*results.hits, *held.values()], key=_search_order) if held else results.hits
         rows = _rows(cache, [_edge(hit) for hit in hits])
+        kept_places = {key: (hit.account, hit.folder) for key, hit in held.items()}
         if not conversations:
-            return Found(_kept_alone(rows, held), places, results.more)
+            return Found(_kept_alone(rows, held), places, results.more, 0, kept_places)
         together = gathered(cache, hits, retired=gone)  # On the search's snapshot.
         counted = sum(any(_hit_key(hit) in places for hit in each.hits) for each in together)
+        if alone is not None:
+            together = _apart(together, alone, hits)
         shown = _kept_alone(_gathered_rows(rows, together), held)
-        return Found(shown, places, results.more, counted)
+        return Found(shown, places, results.more, counted, kept_places)
+
+
+def _apart(together: list[Gathered], alone: tuple[int, int], hits: Sequence[Hit]) -> list[Gathered]:
+    """Take one message out of the conversation the search gathers it into, onto a row of its
+    own, and leave that conversation's other hits gathered without it, each row where its newest
+    hit is in the search's order (#404).
+
+    Args:
+        together: The hits, gathered (:func:`gathered`).
+        alone: The message, as ``(kind, id)``.
+        hits: The hits, in the search's order.
+
+    Returns:
+        The hits, gathered so.
+    """
+    split: list[Gathered] = []
+    for each in together:
+        mine = tuple(hit for hit in each.hits if _hit_key(hit) == alone)
+        if not mine or len(mine) == len(each.hits):
+            split.append(each)
+            continue
+        split.append(Gathered(mine))  # As a hit of no conversation: a row of its own.
+        split.append(replace(each, hits=tuple(hit for hit in each.hits if hit not in mine)))
+    order = {_hit_key(hit): number for number, hit in enumerate(hits)}
+    return sorted(split, key=lambda each: order[_hit_key(each.hits[0])])
 
 
 def _hit_key(hit: Hit) -> tuple[int, int]:

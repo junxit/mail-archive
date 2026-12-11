@@ -1138,11 +1138,12 @@ class MailArchiveApp(App[None]):
             logger.warning("the scope switch couldn't be kept: %s", type(error).__name__)
 
     def _row_folder(self, row: Row | None = None) -> tuple[str, str] | None:
-        """Which account and folder a message is in: a search's hit's own folder, or the one a
-        row says it is in, as a conversation's message and a view's row in Explorer do (#163);
-        else the open folder; None when nothing says, as for All Inboxes with no row."""
+        """Which account and folder a message is in: a search's hit's own folder, or a message's
+        it keeps listed (#404), or the one a row says it is in, as a conversation's message and
+        a view's row in Explorer do (#163); else the open folder; None when nothing says, as for
+        All Inboxes with no row."""
         found = self._search.found if self._search is not None else None
-        place = found.places.get((row.kind, row.id)) if found and row else None
+        place = found.place_of((row.kind, row.id)) if found and row else None
         opened = self.folder
         if place is not None:
             return place
@@ -1241,7 +1242,7 @@ class MailArchiveApp(App[None]):
         if row is None or row.messages == 1:  # The thread view goes, and what it owed with it.
             self._unmarked_in_thread = None
         if event.row is not None and event.row.messages > 1:
-            reader.show_conversation(event.row, self._folder_label(event.row))
+            reader.show_conversation(event.row, self._folder_label(event.row), again=event.again)
             self._drop_owed_mark_left()
             self.run_worker(
                 later(self._open_conversation, event.row),
@@ -2779,13 +2780,13 @@ class MailArchiveApp(App[None]):
         return [ArchiveRequest(account, label, short, folder=folder.name)]
 
     def _row_account(self, kind: int, row_id: int, row: Row | None = None) -> str | None:
-        """The account of a row the list shows: a search's hit's, else the row's own, as All
-        Inboxes' rows each say, else the open folder's. During a search, a message of a
-        conversation that isn't a hit, as the thread view shows (#289), is its row's, which
-        says it; None when that isn't given."""
+        """The account of a row the list shows: a search's hit's, or a message's it keeps listed
+        (#404), else the row's own, as All Inboxes' rows each say, else the open folder's.
+        During a search, a message of a conversation that isn't a hit, as the thread view shows
+        (#289), is its row's, which says it; None when that isn't given."""
         found = self._search.found if self._search is not None else None
         if found is not None:
-            place = found.places.get((kind, row_id))
+            place = found.place_of((kind, row_id))
             if place is None:  # Not a hit: a conversation's message that doesn't match.
                 return row.account if row is not None else None
             return place[0]
@@ -3315,18 +3316,32 @@ class MailArchiveApp(App[None]):
         Run again, it keeps listed what the cursor's row stands for, as it was, though the
         search no longer finds it, as once the read mark has made the message the reader shows
         read: so the reader keeps its message, and no other hit slides under the cursor, for
-        the reader to come to and mark read, and so on down the list (#404). A message that has
-        left, as after a delete, isn't kept, and the row that takes its place is come to. Should
-        the cursor move while the search runs, it runs again, for the row it is on then."""
+        the reader to come to and mark read, and so on down the list (#404). A message alone on
+        the cursor's row stays alone, though a reply that came in would gather it into its
+        conversation's row; and the cursor finds a conversation's row by its thread, which a
+        reply may have made another hit's and moved, the thread view keeping its message. A
+        message that has left, as after a delete, isn't kept, and the row that takes its place
+        is come to. Should the cursor move while the search runs, it runs again, for the row it
+        is on then."""
         messages = self.query_one(MessageList)
         me, now = self._me(), self._now()
         inside = search.inside[0] if search.inside is not None else None
         shown = messages.opened if keep else None
         opened = shown.thread if shown is not None else None
         kept = messages.held() if keep else ()
+        alone = messages.alone() if keep else None
         try:
             found, members = await self.data.call(
-                _found, search.query, self._tz, me, now, self._retired(), inside, opened, kept
+                _found,
+                search.query,
+                self._tz,
+                me,
+                now,
+                self._retired(),
+                inside,
+                opened,
+                kept,
+                alone,
             )
         except Exception as error:  # Shown in the list and a notification, never a traceback.
             if self._search is search:
@@ -4186,6 +4201,7 @@ def _found(
     inside: Listed | None = None,
     opened: int | None = None,
     kept: Sequence[tuple[int, int]] = (),
+    alone: tuple[int, int] | None = None,
 ) -> tuple[Found, tuple[Row, list[Row]] | None]:
     """Run a search on the data thread, for the list: :func:`mail_archive.core.listing.found`,
     its hits gathered into their conversations (#289), inside a folder, All Inboxes or a view,
@@ -4193,7 +4209,8 @@ def _found(
     messages of the conversation whose messages the list shows, by its thread, while the search
     still gathers it, so that they stay shown as the search runs again. ``kept`` are the
     messages the cursor's row stands for, which it keeps listed, though it no longer finds
-    them, while they are there (#404).
+    them, while they are there; ``alone``, the message alone on the cursor's row, which it keeps
+    a row of its own (#404).
 
     Returns:
         What it found; and that conversation's row among them, with its messages, or None.
@@ -4210,6 +4227,7 @@ def _found(
             source=inside,
             conversations=True,
             kept=kept,
+            alone=alone,
         )
         if opened is None:
             return found, None

@@ -31,6 +31,7 @@ from mail_archive.core.listing import Row
 from mail_archive.core.state import attach_vault
 from mail_archive.core.sync import sync_account
 from mail_archive.core.vault import MARKER, open_vault
+from mail_archive.demo.fake_server import FakeImapServer
 from mail_archive.demo.mailbox import DemoMailbox
 from mail_archive.tui import writing
 from mail_archive.tui.app import SEARCH_LIMIT, MailArchiveApp
@@ -53,7 +54,7 @@ from tests.tui.test_conversations import (
 )
 from tests.tui.test_explorer import shown
 from tests.tui.test_search_conversations import saved_view
-from tests.tui.test_writes import done, until
+from tests.tui.test_writes import done, to_folder, until
 
 #: A list row's message, by its kind and id.
 type Key = tuple[int, int]
@@ -311,6 +312,99 @@ async def test_an_unread_searchs_conversation_marks_only_the_message_its_thread_
         assert row is not None and row.thread == reader.row.thread  # type: ignore[union-attr]
 
 
+async def test_x_and_e_take_a_kept_conversations_hits_and_the_reader_names_their_folder(
+    tmp_path: Path,
+) -> None:
+    """An is:unread search typed in Sent finds the made conversation's unread messages, all in
+    INBOX, and its thread view marks the newest read, kept among the row's hits. x selects every
+    hit the row stands for, the kept one too, and e archives the same, none left out as of no
+    account; and the reader says the row is in INBOX, where its messages are, not in Sent, where
+    the search was typed (#404, review)."""
+    server = garden_server(length=8)
+    backends = made_backends(tmp_path / "kept", server)
+    app = marking_app(backends)
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot, seconds=30)
+        await done(pilot, app)
+        await to_folder(pilot, app, "work", "Sent")
+        await no_key(pilot, app)
+        await pilot.press("l")
+        await pilot.press("slash", *"is:unread", "enter")
+        await no_key(pilot, app)
+        messages = app.query_one(MessageList)
+        row = messages.current
+        search = app._search
+        assert row is not None and row.messages > 1 and search is not None
+        assert search.found is not None and (row.kind, row.id) not in search.found.places
+        hits = sorted(edge.id for edge in row.hits)
+        requests = app._archive_requests()
+        assert not isinstance(requests, str)
+        assert [(each.account.id, each.ids) for each in requests] == [("work", tuple(hits))]
+        assert app._folder_label(row) == "INBOX · Work"
+        messages.toggle_selection()
+        assert sorted(row_id for _, row_id in messages.selected) == hits
+
+
+def reader_shows(app: MailArchiveApp) -> Key | None:
+    """The message the reader shows: the thread view's current one, else the one shown."""
+    reader = app.query_one(ReaderPane)
+    row = reader.current if reader.in_conversation else reader.row
+    return None if row is None else (row.kind, row.id)
+
+
+@pytest.mark.parametrize(
+    "shape", ["a conversation below", "a message at the top", "a conversation at the top"]
+)
+async def test_a_reply_to_the_conversation_under_the_cursor_marks_nothing(
+    tmp_path: Path, shape: str
+) -> None:
+    """In an is:unread search, with mark_read_on_open on, the reader shows a hit that its read
+    mark has made read, kept listed under the cursor: a conversation's row, below newer hits or
+    the search's first, or a message alone, the first. A reply in that conversation comes in,
+    synced by another connection, and the search runs again, with no key pressed. The reply
+    makes the conversation the newest, and its row a new one: the cursor stays with it, and the
+    reader keeps the message it shows, rather than come to the reply, or to the row that slid
+    into the cursor's place, and mark that read. No UID STORE (#404, review)."""
+    server = FakeImapServer()
+    server.add_folder("Sent", special_use="\\Sent")
+    for part in range(2):  # The conversation, unread.
+        server.add_message("INBOX", bake_sale(part), internal_date=START + timedelta(minutes=part))
+    newer = {"a conversation below": 3, "a message at the top": 0, "a conversation at the top": 1}
+    for number in range(newer[shape]):  # Newer notes: the folder's first is marked at the start.
+        when = START + timedelta(hours=1 + number)
+        server.add_message("INBOX", single(20 + number), internal_date=when)
+    for number in range(3):  # Older notes.
+        when = START - timedelta(days=1 + number)
+        server.add_message("INBOX", single(30 + number), internal_date=when)
+    backends = made_backends(tmp_path / "reply", server)
+    app = marking_app(backends)
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot, seconds=30)
+        await done(pilot, app)
+        await pilot.press("slash", *"is:unread", "enter")
+        await no_key(pilot, app)
+        messages = app.query_one(MessageList)
+        if shape == "a conversation below":
+            rows = rows_of(app)
+            messages.move_to(next(n for n, row in enumerate(rows) if row and row.messages > 1))
+            await no_key(pilot, app)
+        row = messages.current
+        assert row is not None and (row.messages > 1) is (shape != "a message at the top")
+        showing = reader_shows(app)
+        assert showing is not None
+        server.calls.clear()
+        server.add_message("INBOX", bake_sale(2), internal_date=START + timedelta(hours=10))
+        with closing(connect(backends.data_dir / CACHE_FILE, CACHE)) as cache:
+            with server.connect() as session:
+                assert sync_account(session, cache, "work").swept
+        app.refresh_mail()
+        await no_key(pilot, app)
+        assert garden_stores(server) == []
+        assert reader_shows(app) == showing
+        current = messages.current
+        assert current is not None and current.thread == row.thread
+
+
 async def test_an_unread_view_in_explorer_marks_only_the_message_shown(demo: DemoMailbox) -> None:
     """A saved view of is:unread, shown in Explorer, lists a month's unread mail: the reader
     comes to one of its messages, and marks it read; with no key, nothing else is marked, as
@@ -359,7 +453,8 @@ NOTES = 200
 
 
 def bake_sale(part: int) -> bytes:
-    """A message of a conversation of two, apart from the made one."""
+    """A message of a conversation apart from the made one: its first, then each a reply to the
+    one before."""
     lines = [
         f"Date: Tue, 01 Sep 2026 0{part}:00:00 +0000",
         "From: Lena Park <lena@example.com>",
@@ -368,7 +463,8 @@ def bake_sale(part: int) -> bytes:
         f"Message-ID: <bake-sale-{part}@example.com>",
     ]
     if part:
-        lines += ["References: <bake-sale-0@example.com>", "In-Reply-To: <bake-sale-0@example.com>"]
+        earlier = " ".join(f"<bake-sale-{number}@example.com>" for number in range(part))
+        lines += [f"References: {earlier}", f"In-Reply-To: <bake-sale-{part - 1}@example.com>"]
     lines += ["MIME-Version: 1.0", "Content-Type: text/plain; charset=utf-8", "", "Cakes.", ""]
     return crlf("\n".join(lines))
 
