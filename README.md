@@ -379,12 +379,12 @@ The TUI:
     Gmail, so nothing can be moved to it there, and the note says so. A label named with
     spaces, quotes or letters outside ASCII moves like any other; one whose name holds a
     control character or a line break can't be sent to Gmail, so nothing is moved to or from
-    it, and the note says so. A label move is
-    written down only for mail the server reports it changed; for mail it reports no change
-    for, as when another client deleted or relabeled it since the last sync, the note says the
-    server changed nothing, and the list catches up at the next sync. Whether Gmail reports
-    these changes hasn't been tried: if it doesn't, every label move says so, though Gmail has
-    made it. A move into or out of Starred shows there after the next sync.
+    it, and the note says so. Gmail's reply to a label change doesn't say which messages it
+    changed, so a `UID FETCH` of their labels and flags follows to check, as for `U` and `s`,
+    and a label move is written down for the mail it shows moved, with the labels it shows. For
+    mail it shows no change for, as when another client deleted or relabeled it since the last
+    sync, the note says the server changed nothing, and the list catches up at the next sync.
+    A move into or out of Starred shows there after the next sync.
   - **`#`** deletes the message: it moves to the folder the server marks as Trash, which the
     server empties in its own time. Nothing is expunged. It asks first, and the question says
     whether your vault has a copy: a delete is your own choice, and needs none. Each delete is
@@ -392,10 +392,11 @@ The TUI:
     for mail that was fetched to be read but never archived, a copy of its bytes waits in
     `.bin/` for `bin_retention_days`.
   - **`u`** undoes the last of these changes, newest first: the flag goes back, the move goes
-    back, and deleted mail comes back from Trash by the UID the server gave it. A flag the
-    server shows no change to, as when another client deleted the message or put the flag back
-    itself, is left as it is, and the note says so. The list is kept while the TUI runs, so
-    undo doesn't reach back past a restart, and a delete stays written down either way.
+    back, and deleted mail comes back from Trash by the UID the server gave it. A flag, or a
+    Gmail label move, the server shows no change to, as when another client deleted the
+    message or put it back itself, is left as it is, and the note says so. The list is kept
+    while the TUI runs, so undo doesn't reach back past a restart, and a delete stays written
+    down either way.
   - **A server that can't move mail** gets none: moving and deleting need the server's MOVE, or
     UIDPLUS for the `UID COPY` fallback. Without both, `m` and `#` say so and change nothing;
     mail-archive never sends a plain `EXPUNGE`, which would remove every message you had

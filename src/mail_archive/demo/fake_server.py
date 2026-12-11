@@ -40,7 +40,8 @@ and ``X-GM-LABELS``.
 **Capabilities.** ``FakeImapServer(without={"CONDSTORE"})`` is a server without CONDSTORE, and
 the same works for MOVE, UIDPLUS and the rest of :data:`CAPABILITIES`.
 ``FakeImapServer(silent_fetch=False)`` keeps CONDSTORE but answers a ``.SILENT`` store with no
-untagged ``FETCH``, as RFC 7162 allows and no real server is known to do (#203).
+untagged ``FETCH``, as RFC 7162 allows (#203) and Gmail does, for stores of labels and of flags
+alike (the owner's check, #311).
 
 **Two Message-ID fields.** RFC 5322 allows one, but nothing stops a sender writing two, and
 servers differ on which one ``ENVELOPE`` reports. This one's reports the first, and
@@ -586,9 +587,9 @@ class FakeImapServer:
                 draws an untagged ``FETCH`` with the MODSEQ of each message it changed, as
                 Dovecot's does and RFC 7162's Example 14 shows. False stands for a server that
                 sends none, which RFC 7162 allows, since its MUST is a store with
-                ``UNCHANGEDSINCE``'s (section 3.1.3): the server #203 guards against. No real
-                server is known to answer so; what Gmail sends is unobserved. The store still
-                changes the mail, and a fetch shows it.
+                ``UNCHANGEDSINCE``'s (section 3.1.3): the server #203 and #311 guard against,
+                which Gmail is, for stores of labels and of flags alike (the owner's check of
+                2026-12-11). The store still changes the mail, and a fetch shows it.
 
         Raises:
             ValueError: If the delimiter isn't one character, or Gmail's; if ``without`` names

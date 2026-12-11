@@ -5,7 +5,9 @@ CONDSTORE each store's reply names, with a MODSEQ, the messages it changed, and 
 nothing to change on a message names none (RFC 7162, section 3.1.11), which the fake server
 does too. ``writes._confirmed`` reads each reply; these tests hold the move and its undo to that
 rule, case by case, and check that no answer, whole or partial, makes a vault copy read as only
-copy while the server has the mail (D9, invariant 3).
+copy while the server has the mail (D9, invariant 3). Gmail sends no such reply under
+``.SILENT``, so a fetch after the stores reads what no reply named (#311); the fake stands for
+that Gmail with ``silent_fetch=False``.
 
 ``m`` from All Mail itself, where a search's hit is listed, adds the target view's label and
 takes none away, so no ``UID MOVE`` ever takes mail out of All Mail to put it in a view (#233).
@@ -285,6 +287,11 @@ def gmail(tmp_path: Path) -> Iterator[Gmail]:
 #: Where a Gmail message lives, rather than is labeled with (D2).
 LOCATIONS = {ALL_MAIL, TRASH.name, SPAM.name}
 
+#: A server that names, with a MODSEQ, each message a ``.SILENT`` store changed, as the fake
+#: does by default and Dovecot does, and one that sends no untagged FETCH for it, as Gmail
+#: doesn't for a store of labels or flags (#311).
+SILENT = pytest.mark.parametrize("silent_fetch", [True, False], ids=["a MODSEQ reply", "no reply"])
+
 
 @pytest.fixture
 def moves(gmail: Gmail, monkeypatch: pytest.MonkeyPatch) -> list[tuple[str | None, str]]:
@@ -344,22 +351,27 @@ def test_undo_reads_its_stores_by_the_same_rule_and_writes_the_labels_back(gmail
 # --- No store named it --------------------------------------------------------------------------
 
 
+@SILENT
 @pytest.mark.parametrize("since", ["deleted", "moved already"])
 def test_a_label_move_no_store_names_the_message_for_writes_nothing_down(
-    gmail: Gmail, since: str
+    gmail: Gmail, since: str, silent_fetch: bool
 ) -> None:
     """Since the sync, another client deleted the message, or moved it to Receipts itself. A
     store names the messages it changed, and one with nothing to change on a message names
-    none, so the two replies read alike: neither store named it. Either way the list is out of
-    date, so the move is refused, says so, and writes nothing: the row keeps the labels it had,
-    and the sweep isn't dirtied."""
+    none, so the two replies read alike: neither store named it. Nor does the fetch that
+    follows show it moved, whether or not the server names what a store changed (#311): it
+    shows no message under the UID, or one unchanged since the move's SELECT. Either way the
+    list is out of date, so the move is refused, says so, and writes nothing: the row keeps the
+    labels it had, and the sweep isn't dirtied."""
+    gmail.server.silent_fetch = silent_fetch
     if since == "deleted":
         gmail.server.expunge(ALL_MAIL, [1])  # As Gmail does: to Trash.
     else:
         gmail.relabel(1, ["Receipts"])
     with pytest.raises(WriteRefused, match="changed nothing.*sync, then try again"):
         gmail.move()
-    assert gmail.server.calls.count("UID STORE") == 2  # Both were sent, and both answers read.
+    assert gmail.server.calls.count("UID STORE") == 2  # Both were sent, and both answers read,
+    assert on_the_wire(gmail)[-1] == "UID FETCH"  # and so was the fetch's.
     assert gmail.row(1) == (True, {"\\Inbox"}, frozenset())
     assert gmail.sweep() == (1, 0)
 
@@ -518,11 +530,16 @@ def test_a_label_webmail_adds_before_a_stars_store_reaches_the_next_sync(gmail: 
 # --- Undo it refuses ----------------------------------------------------------------------------
 
 
+@SILENT
 @pytest.mark.parametrize("since", ["deleted", "moved back"])
-def test_an_undo_none_of_whose_stores_name_the_message_is_refused(gmail: Gmail, since: str) -> None:
+def test_an_undo_none_of_whose_stores_name_the_message_is_refused(
+    gmail: Gmail, since: str, silent_fetch: bool
+) -> None:
     """Since the move, another client deleted the message, or moved it back to INBOX itself, so
-    neither of the undo's stores names it. The undo is refused and says why, the row stays as
-    the move left it, and the step is left as it was, on the stack it was read from."""
+    neither of the undo's stores names it, nor does the fetch after them show it put back since
+    the undo's SELECT (#311). The undo is refused and says why, the row stays as the move left
+    it, and the step is left as it was, on the stack it was read from."""
+    gmail.server.silent_fetch = silent_fetch
     done = gmail.move()
     stack = UndoStack()
     stack.push(done.undo)
@@ -534,6 +551,7 @@ def test_an_undo_none_of_whose_stores_name_the_message_is_refused(gmail: Gmail, 
     assert step is not None
     with pytest.raises(WriteRefused, match="changed nothing.*sync to see where it is"):
         undo(gmail.writer, gmail.cache, step)
+    assert on_the_wire(gmail)[-1] == "UID FETCH"
     assert gmail.row(1) == (True, {"Receipts"}, frozenset())
     assert (len(stack), stack.last) == (1, done.undo)
     assert step.undoable
@@ -780,6 +798,221 @@ def test_u_s_and_their_undo_follow_a_gmail_that_names_nothing_under_silent(gmail
     assert gmail.places() == [IN_VAULT, IN_VAULT]
 
 
+# --- Label moves, on a Gmail that sends no FETCH for a .SILENT store (#311) ---------------------
+
+#: Another label of the user's, as its view.
+TRAVEL = MoveFolder("Travel", label="Travel")
+
+#: The label moves of #311's criteria, each from a message with these labels and flags, which
+#: the last sync saw: where it goes and where from, how many stores each way, and the labels
+#: and flags the move leaves it with.
+LABEL_MOVES = pytest.mark.parametrize(
+    ("labels", "flags", "target", "source", "stores", "moved"),
+    [
+        (["\\Inbox"], [], RECEIPTS, INBOX, 2, ({"Receipts"}, set())),
+        (["Receipts"], [], TRAVEL, RECEIPTS, 2, ({"Travel"}, set())),
+        (["\\Inbox"], [], RECEIPTS, ALL, 1, ({"\\Inbox", "Receipts"}, set())),
+        (["\\Inbox"], [], STARRED, INBOX, 2, (set(), {"\\Flagged"})),
+        (["\\Inbox"], ["\\Flagged"], RECEIPTS, STARRED, 2, ({"\\Inbox", "Receipts"}, set())),
+        (["\\Inbox"], [], STARRED, ALL, 1, ({"\\Inbox"}, {"\\Flagged"})),
+    ],
+    ids=[
+        "INBOX to a label",
+        "a label to another",
+        "All Mail to a label",
+        "into Starred",
+        "out of Starred",
+        "All Mail into Starred",
+    ],
+)
+
+#: What the log says of each fetch that stands in for a label move's replies, for the owner.
+FETCHED = "a label move's stores didn't name 1 of its messages; a fetch showed 1 of those moved"
+
+
+def cached_highest_modseq(gmail: Gmail) -> int | None:
+    """All Mail's HIGHESTMODSEQ in the header cache, which only a sync moves (#306)."""
+    (found,) = gmail.cache.execute(
+        "SELECT highest_modseq FROM folders WHERE name = ?", (ALL_MAIL,)
+    ).fetchone()
+    return found
+
+
+def the_next_sync(gmail: Gmail) -> int:
+    """Sync, and say how many of All Mail's rows the sync rewrote: none where the cache holds
+    what the server has."""
+    with gmail.server.connect() as reader:
+        synced = sync_account(reader, gmail.cache, ACCOUNT)
+    (found,) = [folder for folder in synced.folders if folder.folder == ALL_MAIL]
+    return found.changed
+
+
+@SILENT
+@LABEL_MOVES
+def test_m_and_u_on_gmail_stand_on_a_fetch_where_no_store_names_the_message(
+    gmail: Gmail,
+    caplog: pytest.LogCaptureFixture,
+    labels: list[str],
+    flags: list[str],
+    target: MoveFolder,
+    source: MoveFolder,
+    stores: int,
+    moved: tuple[set[str], set[str]],
+    silent_fetch: bool,
+) -> None:
+    """The owner's check of 2026-12-11 found Gmail sends no untagged FETCH for a .SILENT store
+    of labels or flags, so each label move said the server changed nothing though Gmail made
+    it. Now, where no store names the message, a fetch of its labels, flags and MODSEQ follows:
+    it shows the move made since the move's SELECT, so the move stands, the note says so, and
+    the row takes the labels the fetch shows; u is read the same way and puts the message back.
+    The log says each fetch, for the owner's check, and the next sync finds nothing to change.
+    Where the stores name the message, as Dovecot's and the fake's own do, nothing is fetched.
+    No MODSEQ moves the cache's HIGHESTMODSEQ, and nothing reads as only copy (#311)."""
+    gmail.relabel(1, labels)
+    if flags:
+        gmail.server.set_flags(ALL_MAIL, 1, flags)
+    gmail.sync()
+    highest = cached_highest_modseq(gmail)
+    gmail.server.silent_fetch = silent_fetch
+    if source is ALL:
+        words, back = f"Labeled it {target.name}", f"Took the {target.name} label off it."
+    else:
+        words, back = f"Moved it to {target.name}", f"Moved it back to {source.name}."
+    fetch = [] if silent_fetch else ["UID FETCH"]
+    gmail.server.calls.clear()
+    with caplog.at_level("INFO", logger="mail_archive.core.writes"):
+        done = gmail.move(target, source=source)
+        assert on_the_wire(gmail) == ["SELECT", *["UID STORE"] * stores, *fetch]
+        assert (done.uids, done.undo.words) == ((1,), words)
+        found = gmail.on_server(1)
+        assert found is not None
+        assert (found.gm_labels, found.flags) == moved
+        # The row's labels are the server's; a flag, as Starred's, is the next sync's to write.
+        assert gmail.row(1) == (True, moved[0], set(flags))
+        gmail.server.calls.clear()
+        assert undo(gmail.writer, gmail.cache, done.undo) == back
+        assert on_the_wire(gmail) == ["SELECT", *["UID STORE"] * stores, *fetch]
+    assert caplog.messages.count(FETCHED) == (0 if silent_fetch else 2)
+    found = gmail.on_server(1)
+    assert found is not None
+    assert (found.gm_labels, found.flags) == (set(labels), set(flags))
+    assert gmail.row(1) == (True, set(labels), set(flags))
+    assert cached_highest_modseq(gmail) == highest
+    assert the_next_sync(gmail) == 0
+    assert gmail.places() == [IN_VAULT, IN_VAULT]
+
+
+def test_the_row_takes_the_labels_the_fetch_shows(gmail: Gmail) -> None:
+    """Webmail labeled the message Travel since the last sync, so its row lacks the label. The
+    fetch that confirms m from INBOX to Receipts shows the server's labels, Travel and all, and
+    those are what the row takes, rather than the row's with the move made. Webmail labels it
+    Work too before u, whose own fetch shows that as well, so the row takes it with the rest.
+    u takes away only what m changed (#311)."""
+    gmail.server.silent_fetch = False
+    gmail.relabel(1, ["\\Inbox", "Travel"])
+    done = gmail.move()
+    assert gmail.row(1) == (True, {"Receipts", "Travel"}, frozenset())
+    gmail.relabel(1, ["Receipts", "Travel", "Work"])
+    assert undo(gmail.writer, gmail.cache, done.undo) == "Moved it back to INBOX."
+    assert gmail.labels(1) == {"\\Inbox", "Travel", "Work"}
+    assert gmail.row(1) == (True, {"\\Inbox", "Travel", "Work"}, frozenset())
+
+
+def test_only_the_messages_a_fetch_shows_moved_are_written_down(gmail: Gmail) -> None:
+    """Of two messages, another client deleted one since the sync, so the fetch shows only the
+    other moved: only it is written down, counted and undone, and the deleted one's row stays as
+    it was, for the next sync to settle (#311)."""
+    gmail.server.silent_fetch = False
+    gmail.server.expunge(ALL_MAIL, [2])
+    done = gmail.move(RECEIPTS, 1, 2)
+    assert (done.uids, done.undo.words) == ((1,), "Moved it to Receipts")
+    assert [reversal.uid for reversal in done.undo.reversals] == [1]
+    assert gmail.row(1) == (True, {"Receipts"}, frozenset())
+    assert gmail.row(2) == (True, {"\\Inbox"}, frozenset())
+    undo(gmail.writer, gmail.cache, done.undo)
+    assert gmail.labels(1) == {"\\Inbox"}
+    assert gmail.labels(2) is None  # In Trash, untouched.
+
+
+@pytest.mark.parametrize(
+    ("way", "since"),
+    [("the move", ["\\Inbox"]), ("the move", ["\\Inbox", "Receipts"]), ("its undo", ["Receipts"])],
+    ids=["the move", "the move, INBOX's label put back", "its undo"],
+)
+def test_a_change_another_client_takes_back_before_the_fetch_is_refused(
+    gmail: Gmail, way: str, since: list[str]
+) -> None:
+    """The stores went through, and another client put the labels back before the fetch, all of
+    them or INBOX's alone. The fetch shows a new MODSEQ, but not the move, or the undo, made, so
+    nothing is written down for it: m is refused and the row keeps its labels, or u is refused
+    and the row stays as m left it (#311)."""
+    gmail.server.silent_fetch = False
+    if way == "the move":
+        gmail.server.before("fetch_flags", lambda: gmail.relabel(1, since))
+        with pytest.raises(WriteRefused, match="changed nothing.*sync, then try again"):
+            gmail.move()
+        assert gmail.row(1) == (True, {"\\Inbox"}, frozenset())
+    else:
+        done = gmail.move()
+        gmail.server.before("fetch_flags", lambda: gmail.relabel(1, since))
+        with pytest.raises(WriteRefused, match="changed nothing.*sync to see where it is"):
+            undo(gmail.writer, gmail.cache, done.undo)
+        assert gmail.row(1) == (True, {"Receipts"}, frozenset())
+
+
+@pytest.mark.parametrize(
+    "error", [ImapCommandError, ImapConnectionError], ids=["refused", "connection dropped"]
+)
+def test_a_label_move_whose_fetch_fails_is_left_for_the_next_sync(
+    gmail: Gmail, error: type[Exception]
+) -> None:
+    """The stores went through, but the fetch that checks them failed, so nothing shows what
+    they changed: nothing is written down, the refusal says the move may be on the server, and
+    the next sync brings it (#311)."""
+    gmail.server.silent_fetch = False
+    gmail.server.fail("fetch_flags", error=error)
+    with pytest.raises(WriteRefused, match="the fetch that checks what it changed failed"):
+        gmail.move()
+    assert gmail.row(1) == (True, {"\\Inbox"}, frozenset())
+    gmail.sync()
+    assert gmail.row(1) == (True, {"Receipts"}, frozenset())
+
+
+def test_an_undo_whose_fetch_fails_is_left_for_the_next_sync(gmail: Gmail) -> None:
+    """The undo's stores went through, but the fetch that checks them failed: nothing is written
+    down, the row stays as the move left it, the refusal says the undo may be on the server,
+    and the next sync brings it (#311)."""
+    gmail.server.silent_fetch = False
+    done = gmail.move()
+    gmail.server.fail("fetch_flags", error=ImapCommandError)
+    with pytest.raises(WriteRefused, match="the fetch that checks what it changed failed"):
+        undo(gmail.writer, gmail.cache, done.undo)
+    assert gmail.row(1) == (True, {"Receipts"}, frozenset())
+    gmail.sync()
+    assert gmail.row(1) == (True, {"\\Inbox"}, frozenset())
+
+
+@pytest.mark.parametrize(
+    ("target", "source"), [(RECEIPTS, INBOX), (STARRED, ALL)], ids=["a label", "Starred"]
+)
+def test_a_fetch_that_shows_no_labels_confirms_nothing(
+    gmail: Gmail, monkeypatch: pytest.MonkeyPatch, target: MoveFolder, source: MoveFolder
+) -> None:
+    """A fetch row without labels, as for a message whose X-GM-LABELS the adapter couldn't read,
+    has no labels for the row to take, so the move is refused and nothing is written down: even
+    into Starred from All Mail, whose one store is of a flag (#311)."""
+    gmail.server.silent_fetch = False
+    real = gmail.writer.fetch_flags
+
+    def fetch_flags(uids: Iterable[int]) -> list[FlagRow]:
+        return [replace(row, gm_labels=None) for row in real(uids)]
+
+    monkeypatch.setattr(gmail.writer, "fetch_flags", fetch_flags)
+    with pytest.raises(WriteRefused, match="changed nothing"):
+        gmail.move(target, source=source)
+    assert gmail.row(1) == (True, {"\\Inbox"}, frozenset())
+
+
 # --- From All Mail itself (#233) ----------------------------------------------------------------
 
 
@@ -951,13 +1184,15 @@ def test_m_from_all_mail_leaves_out_a_message_the_list_shows_in_the_view_already
 
 def test_a_label_the_server_has_behind_the_lists_back_is_refused(gmail: Gmail) -> None:
     """Webmail labeled the message Receipts since the sync, so the list can't know: the store
-    goes out, names nothing under CONDSTORE, and the move is refused as #176's label moves
-    are, with nothing written down and nothing to undo."""
+    goes out and names nothing under CONDSTORE. The fetch that follows shows the label, but
+    with the MODSEQ webmail's change gave the message before the move's SELECT, so the store
+    changed nothing, and the move is refused as #176's label moves are, with nothing written
+    down and nothing to undo (#311)."""
     gmail.relabel(1, ["\\Inbox", "Receipts"])
     gmail.server.calls.clear()
     with pytest.raises(WriteRefused, match="changed nothing.*sync, then try again"):
         gmail.move(RECEIPTS, source=ALL)
-    assert on_the_wire(gmail) == ["SELECT", "UID STORE"]
+    assert on_the_wire(gmail) == ["SELECT", "UID STORE", "UID FETCH"]
     assert gmail.row(1) == (True, {"\\Inbox"}, frozenset())
     assert gmail.labels(1) == {"\\Inbox", "Receipts"}
 
@@ -1339,6 +1574,25 @@ def _moved_into_starred_starred_already_and_back(gmail: Gmail) -> None:
     undo(gmail.writer, gmail.cache, gmail.move(STARRED).undo)
 
 
+def _fetch_fails(gmail: Gmail) -> None:
+    """Have the next fetch fail, where one follows a store: under CONDSTORE, on a server that
+    names nothing. Armed elsewhere, nothing would take it but the sync after the scenario."""
+    if "CONDSTORE" in gmail.server.capabilities:
+        gmail.server.silent_fetch = False
+        gmail.server.fail("fetch_flags", error=ImapCommandError)
+
+
+def _moved_with_its_fetch_failing(gmail: Gmail) -> None:
+    _fetch_fails(gmail)
+    gmail.move()
+
+
+def _moved_and_undone_with_its_fetch_failing(gmail: Gmail) -> None:
+    done = gmail.move()
+    _fetch_fails(gmail)
+    undo(gmail.writer, gmail.cache, done.undo)
+
+
 SCENARIOS: dict[str, Callable[[Gmail], None]] = {
     "moved": _moved,
     "moved and undone": _moved_and_undone,
@@ -1359,19 +1613,27 @@ SCENARIOS: dict[str, Callable[[Gmail], None]] = {
     "refused for a label that can't be sent": _refused_for_a_label_that_cant_be_sent,
     "to a label it has already and back": _moved_to_a_label_it_has_already_and_back,
     "into Starred, starred already, and back": _moved_into_starred_starred_already_and_back,
+    "its fetch failing": _moved_with_its_fetch_failing,
+    "undone, its fetch failing": _moved_and_undone_with_its_fetch_failing,
 }
 
 
-@pytest.mark.parametrize("condstore", [True, False], ids=["CONDSTORE", "no CONDSTORE"])
+@pytest.mark.parametrize(
+    ("condstore", "silent_fetch"),
+    [(True, True), (False, True), (True, False)],
+    ids=["CONDSTORE", "no CONDSTORE", "CONDSTORE, no reply"],
+)
 @pytest.mark.parametrize("scenario", sorted(SCENARIOS))
 def test_no_answer_makes_a_vault_copy_read_as_only_copy(
-    tmp_path: Path, scenario: str, condstore: bool
+    tmp_path: Path, scenario: str, condstore: bool, silent_fetch: bool
 ) -> None:
-    """Whatever the stores answer, whole or partial, and whatever undo then does, the message is
-    still on the server, in All Mail or in Trash, so its vault copy never reads as only copy:
-    not after the write, and not after the sweep that follows it (D9, invariant 3)."""
+    """Whatever the stores answer, whole or partial, or none at all as from Gmail, whatever the
+    fetch after them shows (#311), and whatever undo then does, the message is still on the
+    server, in All Mail or in Trash, so its vault copy never reads as only copy: not after the
+    write, and not after the sweep that follows it (D9, invariant 3)."""
     without = frozenset() if condstore else frozenset({"CONDSTORE"})
     with gmail_account(tmp_path, without=without) as gmail:
+        gmail.server.silent_fetch = silent_fetch
         with contextlib.suppress(WriteRefused):
             SCENARIOS[scenario](gmail)
         assert Place.ONLY_COPY not in {state.place for state in gmail.places()}

@@ -2,3 +2,8 @@
 - Changed: such a message has only the label of the view it leaves taken away, and `u` puts back only that; its note still says it moved (#311)
 - Changed: undoing a Gmail label move reverses a store only for the messages it was sent for, with or without CONDSTORE (#311)
 - Changed: README.md and docs/PLAN.md §5.6 say which stores a Gmail label move sends a message that has the target's label already (#311)
+- Fixed: on Gmail, `m` to or from a label or Starred, and its `u`, no longer say the server changed nothing when Gmail made the change (#311)
+- Changed: a Gmail label move and its undo fetch the labels and flags of the messages no store's reply named, and stand where it shows them moved (#311)
+- Changed: a message that fetch confirms takes the labels it shows, and its undo reverses every store sent for it; one it doesn't is refused (#311)
+- Added: each such fetch logs one INFO line of counts, as a flag change's does, so the log shows what Gmail answers a `.SILENT` store (#311)
+- Changed: README.md, docs/PLAN.md §5.6 and the fake server's docs say Gmail sends nothing under `.SILENT`, and what confirms a label move (#311)

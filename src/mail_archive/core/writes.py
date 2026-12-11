@@ -21,10 +21,11 @@ message the user didn't name (D9, invariant 2).
 - :func:`move_messages` moves mail to another folder. On Gmail a folder other than All Mail,
   Trash or Spam is a view over a label, so a move between two of those is a label change
   (``±X-GM-LABELS``) rather than a move (D2), written down for the messages its stores named,
-  by the same rule (:func:`_confirmed`). One from All Mail itself, where a search's hit is
-  listed, only adds the target view's label, so no ``UID MOVE`` ever takes mail out of All Mail
-  to put it in a view, and no undo does either (#233). Anything touching Trash or Spam is a
-  real ``UID MOVE``.
+  or a ``UID FETCH`` after them shows moved since its ``SELECT``, since Gmail names none, by
+  the same rule (:func:`_confirmed`, :func:`_relabeled_since`, #311). One from All Mail
+  itself, where a search's hit is listed, only adds the target view's label, so no ``UID
+  MOVE`` ever takes mail out of All Mail to put it in a view, and no undo does either (#233).
+  Anything touching Trash or Spam is a real ``UID MOVE``.
 - :func:`plain_delete` is `#`: the user's explicit choice, which needs no vault copy (D9,
   invariant 1). It moves the mail to the Trash folder SPECIAL-USE names, records it in the
   deleted-mail bin (``vault.db``'s ``deleted_mail``, vault migration 0009) with the Trash UID
@@ -79,7 +80,7 @@ from mail_archive.core.imap import (
     check_label,
 )
 from mail_archive.core.listing import SERVER, VAULT
-from mail_archive.core.models import AppendResult, SelectInfo, normalize_flags
+from mail_archive.core.models import AppendResult, FlagRow, SelectInfo, normalize_flags
 from mail_archive.core.state import VAULT_SCHEMA
 from mail_archive.core.vault import (
     MAILDIR,
@@ -233,7 +234,8 @@ class Reversal:
         deleted_row: The ``deleted_mail`` row to mark undone, or None.
         bin_entry: The vault bin entry holding the deleted bytes, or None.
         relabeled: Whether it puts back a Gmail label move (D2). Its stores must then name the
-            message, as the move's had to (:func:`_confirmed`), and it writes the row's labels
+            message, or a fetch after them show it put back, as the move's had to
+            (:func:`_confirmed`, :func:`_relabeled_since`), and it writes the row's labels
             rather than its flags.
     """
 
@@ -372,9 +374,10 @@ class Moved:
     Attributes:
         uids: The UIDs the messages had **where they were**, for the ones the server said it
             moved, ascending. On a server that can name them, that is the UIDs its ``COPYUID``
-            maps *from*, or for a Gmail label change the ones a store named a MODSEQ for, which
-            can be fewer than were asked (:func:`_confirmed`); the UIDs they got where they
-            went are :attr:`new_uids`' values. So this is the set to match a caller's own
+            maps *from*, or for a Gmail label change the ones a store named a MODSEQ for, or a
+            fetch after the stores showed moved, which can be fewer than were asked
+            (:func:`_confirmed`, :func:`_relabeled_since`); the UIDs they got where they went
+            are :attr:`new_uids`' values. So this is the set to match a caller's own
             :class:`ServerCopy` list against, as :func:`plain_delete` does.
         target: Where they went.
         how: ``"move"`` for a ``UID MOVE``, ``"copy"`` for the fallback, ``"labels"`` for a
@@ -564,10 +567,11 @@ def delete_warning(in_vault: bool) -> str:
 # --- Flags --------------------------------------------------------------------------------------
 
 #: Why a Gmail label move didn't happen: under CONDSTORE the server reported no mod-sequence
-#: for the message. It answers that way for a UID that no longer names one, and for one whose
-#: labels are not what the list thinks, so there was nothing to change; either way what the
-#: list says about it is out of date, and writing down what the list worked out would record a
-#: change the server never took.
+#: for the message, neither in a store's reply nor, with the move made, in the fetch after them
+#: (:func:`_relabeled_since`, #311). It answers that way for a UID that no longer names one, and
+#: for one whose labels are not what the list thinks, so there was nothing to change; either
+#: way what the list says about it is out of date, and writing down what the list worked out
+#: would record a change the server never took.
 _NOTHING_STORED = (
     "the server changed nothing: its CONDSTORE reported no new mod-sequence for it, so this "
     "message isn't as the list says any more; sync, then try again."
@@ -585,9 +589,10 @@ _NOT_CHANGED = (
     "sync, then try again."
 )
 
-#: Why a flag change, or its undo, wasn't written down when the fetch that checks it failed
-#: (:func:`_changed_since`). The server took the store, so the change may well be there; the
-#: next sync shows it. ``{error}`` is the server's or the connection's, untrusted text (D20).
+#: Why a flag change, a Gmail label move, or the undo of either, wasn't written down when the
+#: fetch that checks it failed (:func:`_changed_since`, :func:`_relabeled_since`). The server
+#: took the store, so the change may well be there; the next sync shows it. ``{error}`` is the
+#: server's or the connection's, untrusted text (D20).
 _UNCHECKED = (
     "the server took the command, but the fetch that checks what it changed failed: {error}; "
     "sync to see whether it changed."
@@ -1204,7 +1209,8 @@ def move_messages(
             move mail, it renumbered the folder since the rows were read, it refused the
             write, or it took the command and moved nothing, as it answers for a UID that no
             longer names a message: a ``COPYUID`` naming none of them, or on Gmail, under
-            CONDSTORE, label stores naming none (:func:`_confirmed`).
+            CONDSTORE, label stores naming none and a fetch after them showing none moved
+            (:func:`_confirmed`, :func:`_relabeled_since`), or that fetch failed.
     """
     folder, uids = _one_folder(copies)
     here = source if source is not None else copies[0].source
@@ -1231,10 +1237,16 @@ def move_messages(
         # A label no session can send refuses the whole move before anything is sent, even
         # the SELECT, rather than once the stores before its own have gone out (#232).
         _sendable((labels, value) for labels, value, _ in _label_stores(here, target))
-    _open(session, folder, copies[0].uidvalidity)
+    opened = _open(session, folder, copies[0].uidvalidity)
     if by_label:
         return _move_by_label(
-            session, cache, copies, here, target, owed="CONDSTORE" in capabilities
+            session,
+            cache,
+            copies,
+            here,
+            target,
+            owed="CONDSTORE" in capabilities,
+            before=opened.highest_modseq,
         )
     account = copies[0].account
     try:
@@ -1326,7 +1338,8 @@ def _confirmed(named: Collection[int], *, owed: bool) -> set[int] | None:
     move          ``COPYUID``                                  UIDPLUS
     flag change   the untagged ``FETCH``'s MODSEQ, or a newer  CONDSTORE
                   MODSEQ a fetch after it shows
-    label move    each store's untagged ``FETCH`` MODSEQ       CONDSTORE
+    label move    each store's untagged ``FETCH`` MODSEQ, or   CONDSTORE
+                  a newer MODSEQ a fetch after them shows
     ============  ==========================================  ===========
 
     Three cases, the same for all three:
@@ -1334,7 +1347,8 @@ def _confirmed(named: Collection[int], *, owed: bool) -> set[int] | None:
     - **Some UIDs named.** Taken as complete: a server that reports at all reports for
       everything the write took (RFC 4315 section 3; RFC 7162 section 3.1.4, whose Example 14
       shows the ``FETCH`` even under ``.SILENT``; for a flag change, a fetch of every UID the
-      store's reply left out, :func:`_changed_since`). So a UID missing from it didn't take.
+      store's reply left out, :func:`_changed_since`, and for a label move, of every UID no
+      store's reply named, :func:`_relabeled_since`). So a UID missing from it didn't take.
     - **None named, and the capability is advertised.** The write took nothing, by the same
       rule. The caller refuses, and writes nothing down.
     - **None named, and it isn't advertised.** Nothing was owed, so the silence says nothing:
@@ -1357,22 +1371,29 @@ def _confirmed(named: Collection[int], *, owed: bool) -> set[int] | None:
       there already, or the one it takes away wasn't. Undo reverses only the stores that named
       it, since reversing the others would take away a label the message had before the move,
       or add one it never had.
-    - **None did.** It is gone, or labeled as the move would leave it already, and the replies
-      can't tell which; either way the list is out of date. Nothing is written down for it, and
-      undo has nothing for it. When that is every message, the move is refused.
+    - **None did, and a fetch after them shows it moved.** A ``.SILENT`` store owes no untagged
+      ``FETCH``, and Gmail sends none (the owner's check, #311), so the messages no store named
+      are fetched (:func:`_relabeled_since`). One the fetch shows with every store sent for it
+      made, and changed since the move's ``SELECT``, moved: its row takes the labels the fetch
+      shows, and undo reverses every store sent for it, since the fetch can't say which of
+      them changed it (:func:`_took`).
+    - **None did, and the fetch doesn't show it moved.** It is gone, or labeled as the move
+      would leave it already, or changed back since; either way the list is out of date.
+      Nothing is written down for it, and undo has nothing for it. When that is every message,
+      the move is refused. A fetch that fails refuses the move too, saying it may be on the
+      server.
 
-    The undo reads its own stores the same way: one that names nothing is refused, and its row
-    is left as the move left it. Without CONDSTORE nothing is named or owed, so every store took
-    every message it was sent for, as the server's word has it.
+    The undo reads its own stores the same way: one that names nothing, and whose fetch doesn't
+    show it put back, is refused, and its row is left as the move left it. Without CONDSTORE
+    nothing is named or owed, and nothing is fetched, so every store took every message it was
+    sent for, as the server's word has it.
 
-    A label move rests on the server sending the untagged ``FETCH`` for what a ``.SILENT``
-    store changed, as Dovecot does and RFC 7162's Example 14 shows; the RFCs require it only of
-    a store with ``UNCHANGEDSINCE`` (section 3.1.3), and Gmail's answer is unobserved. A server
-    that sends none makes every message read as **None did**: the move or undo happens on the
-    server, is refused all the same, and the list trails the server until the next sync. One
-    that sends it for flag stores and not label stores confirms a move into Starred by its flag
-    store alone, so its undo takes ``\\Flagged`` away but doesn't put ``\\Inbox`` back. A flag
-    change, and its undo, don't rest on it: what the store's reply leaves out is fetched (#203).
+    Where the stores' replies name each message, as Dovecot's name what a store changed and RFC
+    7162's Example 14 shows, nothing is fetched, so a server that reports costs no extra round
+    trip. A server that named some stores and not others, as one naming flag stores and not
+    label stores would, reads as **Some did and some didn't**: a move into Starred would be
+    confirmed by its flag store alone, and its undo take ``\\Flagged`` away but not put
+    ``\\Inbox`` back. Gmail names neither.
 
     Args:
         named: The UIDs the server's per-message reply named.
@@ -1430,6 +1451,7 @@ def _move_by_label(
     target: MoveFolder,
     *,
     owed: bool,
+    before: int | None,
 ) -> Moved:
     """Move Gmail mail between two label views, or label mail in All Mail with a view's label,
     and write down what the server confirmed (D2).
@@ -1441,19 +1463,24 @@ def _move_by_label(
     only the target's goes on: the mail stays in every view it was in, the words say it was
     labeled rather than moved, and undo takes that one label off.
 
-    Each store's reply is read by :func:`_confirmed`, as its table has it for a label move. A
-    message a store named moved: its row takes its new labels, so it leaves the list of the
-    view it was in and joins the other's at once. The row stays present, since the message
-    never left All Mail, where it lives and keeps its UID; so its vault copy keeps reading as
-    the server's, and no ``dirty`` mark is owed (D9, invariant 3). Taking the row out of the
-    list instead would keep it out after the next sweep too, which searches All Mail again
-    only when mail arrives or leaves, and its vault copy would then read as only copy.
+    Each store's reply is read by :func:`_confirmed`, as its table has it for a label move, and
+    under CONDSTORE the messages no store's reply named are fetched (:func:`_relabeled_since`,
+    #311), since Gmail names none. A message a store named, or the fetch shows moved, moved:
+    its row takes its new labels, so it leaves the list of the view it was in and joins the
+    other's at once. From a reply the labels are the row's with the move made; from the fetch,
+    the labels it shows, which may hold another client's changes too. The row stays present,
+    since the message never left All Mail, where it lives and keeps its UID; so its vault copy
+    keeps reading as the server's, and no ``dirty`` mark is owed (D9, invariant 3). Taking the
+    row out of the list instead would keep it out after the next sweep too, which searches All
+    Mail again only when mail arrives or leaves, and its vault copy would then read as only
+    copy.
 
     A flag, as Starred's, isn't written: the next sync finds it as a change and renames the
     vault file to match (D2), where a flag written now would read to it as no change at all.
     It finds it because no write moves the folder's cached HIGHESTMODSEQ, which only a sync
     does, so its ``CHANGEDSINCE`` starts below every change it hasn't read, a flag change made
-    in between included (:func:`_write_flags`, #306).
+    in between included (:func:`_write_flags`, #306). The fetch's MODSEQs never go into it
+    either.
 
     Args:
         session: The session, with the folder the rows are synced from open for writing.
@@ -1462,17 +1489,32 @@ def _move_by_label(
         here: The view they are listed in, or All Mail itself, as a location (#233).
         target: The view they go to.
         owed: Whether the server advertises CONDSTORE, which owes each store's MODSEQs.
+        before: The folder's HIGHESTMODSEQ as the move's own ``SELECT`` reported it, or None
+            when it reported none, which leaves nothing to fetch by.
 
     Returns:
-        What it did, over the messages a store named, and how to undo it.
+        What it did, over the messages a store named or the fetch showed moved, and how to
+        undo it.
 
     Raises:
         WriteRefused: If the server refused a store, or, under CONDSTORE, no store named any
-            of the messages. Nothing was written down.
+            of the messages and the fetch after them showed none moved, or that fetch failed.
+            Nothing was written down.
     """
-    folder, _ = _one_folder(copies)
+    folder, uids = _one_folder(copies)
     stores = _relabel(session, copies, here, target)
-    confirmed = _confirmed(frozenset(uid for store in stores for uid in store.named), owed=owed)
+    named = frozenset(uid for store in stores for uid in store.named)
+    try:
+        shown = (
+            _relabeled_since(
+                session, [uid for uid in uids if uid not in named], stores, before=before
+            )
+            if owed
+            else {}
+        )
+    except ImapError as error:
+        raise WriteRefused(_UNCHECKED.format(error=error)) from None
+    confirmed = _confirmed(named | shown.keys(), owed=owed)
     moved = list(copies) if confirmed is None else [c for c in copies if c.uid in confirmed]
     if not moved:
         raise WriteRefused(_NOTHING_STORED)
@@ -1480,11 +1522,17 @@ def _move_by_label(
     removed = frozenset({here.label} if here.label else ())
     with transaction(cache):
         for copy in moved:
-            _change_labels(cache, copy.row, add=added, remove=removed)
+            if copy.uid in shown:
+                # A fetch shows the server's own labels, so those are written, as a flag change
+                # writes the flags its fetch shows (#203).
+                _set_labels(cache, copy.row, shown[copy.uid])
+            else:
+                _change_labels(cache, copy.row, add=added, remove=removed)
     account = copies[0].account
     # What each store took is worked out once for the move: worked out for each message, as a
     # new set of every UID the store named, it took time growing with the move's square (#231).
-    took = [(store, _confirmed(store.named, owed=owed)) for store in stores]
+    fetched = frozenset(shown)
+    took = [(store, _took(store, fetched, owed=owed)) for store in stores]
     # The labels were stored in the folder the rows are synced from, All Mail, where a Gmail
     # message lives and keeps its UID (D2); the label views have UIDs of their own, which no
     # reply named, so the undo works here.
@@ -1534,6 +1582,127 @@ def _move_by_label(
             reversals=reversals,
         ),
     )
+
+
+def _took(store: _LabelStore, fetched: frozenset[int], *, owed: bool) -> set[int] | None:
+    """Work out which messages one of a Gmail label move's stores took, for its undo.
+
+    Its reply is read by :func:`_confirmed`. A message no store's reply named, which the fetch
+    after them shows moved (:func:`_relabeled_since`, #311), counts as taken by every store
+    sent for it: the fetch shows each one's change made, but can't say which of them made it,
+    and which found it made already. As the list has it, each did make it, since a store is
+    sent only where the message's row lacks what it adds (:func:`_relabel`, #268), and the
+    message is listed in the view whose label, or flag, the other takes away. Where the list is
+    out of date, as when webmail gave the message the target's label since the last sync, a
+    store that changed nothing counts all the same, and undo takes that label away.
+
+    Args:
+        store: The store.
+        fetched: The messages the fetch showed moved, none of which any store's reply named.
+        owed: Whether the server advertises CONDSTORE.
+
+    Returns:
+        The UIDs it took, or None when nothing tells, as without CONDSTORE.
+    """
+    took = _confirmed(store.named, owed=owed)
+    if took is None or not fetched:
+        return took
+    return took | (store.sent & fetched)
+
+
+def _relabeled_since(
+    session: WritableSession,
+    uids: Sequence[int],
+    stores: Sequence[_LabelStore],
+    *,
+    before: int | None,
+) -> dict[int, frozenset[str]]:
+    """Fetch the messages no store of a Gmail label move, or of its undo, named, and keep those
+    it shows moved (#311).
+
+    A ``.SILENT`` store owes no untagged ``FETCH`` (:func:`change_flags`), and Gmail sends none
+    for a store of labels or of flags: on the owner's account, ``m`` into a label and into
+    Starred, and their ``u``, each said the server changed nothing while Gmail's web view
+    showed the change made (2026-12-11). So the messages no store's reply named are read as a
+    flag change's are (:func:`_changed_since`, #203), with ``UID FETCH (FLAGS MODSEQ
+    X-GM-LABELS)``, which is answered for every message the folder holds. A message it shows
+    with every store sent for it made, the label or flag each added there and the one each
+    took away gone, and with a MODSEQ above the HIGHESTMODSEQ the write's own ``SELECT``
+    reported, changed after that ``SELECT``, and is taken as moved by this write.
+
+    That takes in more than the stores changed, as for a flag change. The MODSEQ says that
+    something changed the message after the ``SELECT``, not what: another client's change to
+    its labels or flags raises it as well. So a store with nothing to change on a message, as
+    when the list is out of date about it, counts whenever anything touched the message between
+    the ``SELECT`` and the fetch, and the fetch can't say which of a message's stores changed
+    it (:func:`_took`). Nothing reads as only copy either way: a label move never clears
+    ``present``.
+
+    Any other message is left out:
+
+    - one the fetch doesn't show: All Mail holds no message under that UID any more;
+    - one it shows with a MODSEQ no higher: nothing has touched it since the ``SELECT``, so the
+      stores had nothing to change on it, its labels being as the move would leave them
+      already, and left its MODSEQ alone (RFC 7162 section 3.1.11);
+    - one it shows without a store's change: the server didn't keep it, or another client
+      changed the labels again since;
+    - one whose labels it can't read, which the adapter leaves out of the fetch, or shows
+      without them.
+
+    A folder whose ``SELECT`` reported no HIGHESTMODSEQ leaves nothing to compare with, so
+    nothing is fetched, and the stores' replies alone decide, as for a flag change.
+
+    Each fetch is logged with its counts alone, so the log shows which answer Gmail gives.
+
+    Args:
+        session: The session, with All Mail open for writing, on a server with CONDSTORE.
+        uids: The UIDs no store's reply named.
+        stores: The stores sent, each with the UIDs it was sent for.
+        before: The folder's HIGHESTMODSEQ as the ``SELECT`` before the stores reported it, or
+            None when it reported none.
+
+    Returns:
+        Each UID the fetch shows moved, with the labels it shows.
+
+    Raises:
+        ImapError: If the fetch fails.
+    """
+    if not uids or before is None:
+        return {}
+    shown: dict[int, frozenset[str]] = {}
+    for row in session.fetch_flags(uids):
+        sent = [store for store in stores if row.uid in store.sent]
+        if (
+            row.modseq is not None
+            and row.modseq > before
+            and row.gm_labels is not None
+            and sent
+            and all(_shows(store, row) for store in sent)
+        ):
+            shown[row.uid] = row.gm_labels
+    logger.info(
+        "a label move's stores didn't name %d of its messages; a fetch showed %d of those moved",
+        len(uids),
+        len(shown),
+    )
+    return shown
+
+
+def _shows(store: _LabelStore, row: FlagRow) -> bool:
+    """Say whether a fetched message shows a label move's store made.
+
+    Args:
+        store: The store.
+        row: The message, as the fetch shows it.
+
+    Returns:
+        Whether what the store adds is there, or what it takes away is gone; False when the
+        fetch shows no labels.
+    """
+    held = row.gm_labels if store.labels else row.flags
+    if held is None:
+        return False
+    return store.values <= held if store.add else not store.values & held
 
 
 def _not_in_view(copies: Sequence[ServerCopy], view: MoveFolder) -> list[ServerCopy]:
@@ -1706,9 +1875,9 @@ def _undoing(
     had before the move, or add one it never had.
 
     Args:
-        stores: The stores the move sent, from :func:`_relabel`, each with the UIDs
-            :func:`_confirmed` reads its reply as taking, or None when it can't tell: worked
-            out once for the whole move, not for each message (#231).
+        stores: The stores the move sent, from :func:`_relabel`, each with the UIDs it took,
+            as :func:`_took` reads its reply and the fetch after it, or None when it can't
+            tell: worked out once for the whole move, not for each message (#231).
         uid: The message's UID.
 
     Returns:
@@ -1753,10 +1922,25 @@ def _change_labels(
         return
     if not isinstance(held, list):
         return
-    now = ({str(label) for label in held} | add) - remove
+    _set_labels(cache, row, ({str(label) for label in held} | add) - remove)
+
+
+def _set_labels(cache: sqlite3.Connection, row: int, labels: Iterable[str]) -> None:
+    """Write Gmail labels into one header cache row, in the caller's transaction.
+
+    They are written the way sync writes them, sorted, in compact JSON, so the next sync reads
+    the server's same labels as no change. A fetch that confirms a label move, or its undo,
+    shows the server's own labels (:func:`_relabeled_since`), which are written as they are,
+    even into a row whose labels were never read.
+
+    Args:
+        cache: The header cache.
+        row: The ``server_messages`` row.
+        labels: The labels.
+    """
     cache.execute(
         "UPDATE server_messages SET labels = ? WHERE id = ?",
-        (json.dumps(sorted(now), ensure_ascii=False, separators=(",", ":")), row),
+        (json.dumps(sorted(labels), ensure_ascii=False, separators=(",", ":")), row),
     )
 
 
@@ -2346,8 +2530,9 @@ def _reverse(
         WriteRefused: If putting the mail back would move it out of Gmail's All Mail into a
             view (:func:`_into_a_view`), the folder was renumbered, the server refused, it took
             the move back and moved nothing, as it answers once the message it names is gone,
-            or, under CONDSTORE, none of a Gmail label move's undo stores named the message, or
-            a flag change's undo shows no change to it, or the fetch that shows it failed.
+            or, under CONDSTORE, neither a Gmail label move's undo stores nor the fetch after
+            them show it put back, or a flag change's undo shows no change to it, or the fetch
+            that shows it failed.
     """
     if reversal.move_to is not None and _into_a_view(session, cache, reversal):
         raise WriteRefused(
@@ -2356,29 +2541,44 @@ def _reverse(
         )
     opened = _open(session, reversal.folder, reversal.uidvalidity)
     moved_to: tuple[int, int] | None = None
-    named: set[int] = set()
-    one = [reversal.uid]
+    one = (reversal.uid,)
+    stores: list[_LabelStore] = []
     try:
         # What goes on goes on first, so a label move's mail is never in neither view on its
         # way back, as on its way (:func:`_relabel`).
-        if reversal.add_labels:
-            named.update(session.store_labels(one, reversal.add_labels, add=True).modseqs)
-        if reversal.add_flags:
-            named.update(session.store_flags(one, reversal.add_flags, add=True).modseqs)
-        if reversal.remove_labels:
-            named.update(session.store_labels(one, reversal.remove_labels, add=False).modseqs)
-        if reversal.remove_flags:
-            named.update(session.store_flags(one, reversal.remove_flags, add=False).modseqs)
+        for labels, values, add in (
+            (True, reversal.add_labels, True),
+            (False, reversal.add_flags, True),
+            (True, reversal.remove_labels, False),
+            (False, reversal.remove_flags, False),
+        ):
+            if values:
+                store = session.store_labels if labels else session.store_flags
+                reply = store(one, values, add=add)
+                stores.append(
+                    _LabelStore(labels, values, add, frozenset(one), frozenset(reply.modseqs))
+                )
         if reversal.move_to is not None:
             moved_to = _put_back(session, reversal.uid, reversal.move_to)
     except ImapError as error:
         raise WriteRefused(f"the server refused to put it back: {error}") from None
+    named = {uid for store in stores for uid in store.named}
     owed = "CONDSTORE" in session.capabilities()
     shown: dict[int, frozenset[str]] = {}
-    # A label move's undo is read as the move was (:func:`_confirmed`): the message is there,
-    # and put back, only if one of its stores named it.
+    relabeled: dict[int, frozenset[str]] = {}
     if reversal.relabeled:
-        confirmed = _confirmed(named, owed=owed)
+        # A label move's undo is read as the move was (:func:`_move_by_label`): by its stores'
+        # replies, or else by a fetch that shows it put back since the undo's own SELECT (#311).
+        unnamed = [uid for uid in one if uid not in named]
+        try:
+            relabeled = (
+                _relabeled_since(session, unnamed, stores, before=opened.highest_modseq)
+                if owed
+                else {}
+            )
+        except ImapError as error:
+            raise WriteRefused(_UNCHECKED.format(error=error)) from None
+        confirmed = _confirmed(named | relabeled.keys(), owed=owed)
         if confirmed is not None and reversal.uid not in confirmed:
             raise WriteRefused(_NOT_PUT_BACK)
     elif reversal.add_flags or reversal.remove_flags:
@@ -2403,7 +2603,14 @@ def _reverse(
         if confirmed is not None and reversal.uid not in confirmed:
             raise WriteRefused(_FLAGS_NOT_PUT_BACK)
     _undo_records(
-        cache, reversal, vault, vault_db, now, moved_to=moved_to, shown=shown.get(reversal.uid)
+        cache,
+        reversal,
+        vault,
+        vault_db,
+        now,
+        moved_to=moved_to,
+        shown=shown.get(reversal.uid),
+        labels=relabeled.get(reversal.uid),
     )
 
 
@@ -2440,7 +2647,8 @@ def _into_a_view(session: WritableSession, cache: sqlite3.Connection, reversal: 
 
 
 #: Why the undo of a Gmail label move didn't happen: under CONDSTORE none of its stores reported
-#: a mod-sequence for the message, so it is gone, or another client has put its labels back
+#: a mod-sequence for the message, nor did the fetch after them with it put back
+#: (:func:`_relabeled_since`, #311), so it is gone, or another client has put its labels back
 #: already. Either way nothing changed, so the row is left as the move left it.
 _NOT_PUT_BACK = (
     "the server changed nothing: its CONDSTORE reported no new mod-sequence for it, so this "
@@ -2501,13 +2709,15 @@ def _undo_records(
     *,
     moved_to: tuple[int, int] | None = None,
     shown: frozenset[str] | None = None,
+    labels: frozenset[str] | None = None,
 ) -> None:
     """Bring the cache, the vault's names and the deleted-mail bin back in step after an undo.
 
     The flags go into the cache as a flag change writes them, so the list shows the undo at
     once, and the vault file is renamed to the flags that are now the server's. A Gmail label
     move's undo writes the row's labels back instead, and leaves a flag to the next sync, as
-    the move did (:func:`_move_by_label`).
+    the move did (:func:`_move_by_label`): the labels a fetch after its stores showed, where
+    one confirmed it, else the row's with the reversal made.
 
     Args:
         cache: The header cache.
@@ -2520,6 +2730,9 @@ def _undo_records(
         shown: The message's flags as a fetch after the undo's store showed them
             (:func:`_changed_since`), which are written as they are; None to write the cache's
             flags with the reversal made.
+        labels: For a Gmail label move's undo, the message's labels as a fetch after its
+            stores showed them (:func:`_relabeled_since`), which are written as they are; None
+            to write the row's labels with the reversal made.
     """
     if reversal.relabeled:
         flags = None
@@ -2534,7 +2747,9 @@ def _undo_records(
                     "UPDATE server_messages SET flags = ? WHERE id = ?",
                     (_flags_json(flags), reversal.cache_row),
                 )
-            if reversal.relabeled:
+            if reversal.relabeled and labels is not None:
+                _set_labels(cache, reversal.cache_row, labels)
+            elif reversal.relabeled:
                 _change_labels(
                     cache,
                     reversal.cache_row,
