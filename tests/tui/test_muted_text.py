@@ -8,9 +8,9 @@ own: a share of the color that reads there. Read as the class's partial style, b
 plain white in either theme: nearly invisible on the light background, and brighter than the
 text on the dark one (#389).
 
-The cursor's and the selection's rows are drawn on backgrounds in their classes' full colors,
-which #398 keeps as they are: their muted text keeps the color it had, which reads there, where
-the one worked out against the widget's background wouldn't.
+The cursor's and the selection's rows are drawn on their classes' own shades, and their muted
+text in the muted color worked out against those, not against the widget's background (#423):
+tests/tui/test_row_shades.py.
 """
 
 import threading
@@ -19,7 +19,6 @@ from typing import Any
 import pytest
 from rich.color import Color
 from rich.segment import Segment
-from rich.style import Style
 from textual.widget import Widget
 
 from mail_archive.core.listing import Row
@@ -207,37 +206,3 @@ async def test_a_theme_picked_draws_the_muted_text_in_its_own_colors_at_once(
         light_list = worked_out(messages, "message-list--muted")
         assert light_list != dark_list
         assert {color_of(segment) for segment in lists_muted_text(messages)} == {light_list}
-
-
-@pytest.mark.parametrize("theme", THEMES)
-async def test_the_cursors_and_the_selections_rows_are_drawn_as_they_were(
-    demo_mailbox: DemoMailbox, theme: str
-) -> None:
-    """In each theme, the cursor's and a selected row's backgrounds are drawn in the full colors
-    their classes' partial styles give, as before, and so is their muted text: the muted color
-    worked out against the list's background barely reads on them. Explorer's cursor's line
-    too."""
-    app = app_on(demo_mailbox, theme=theme)
-    async with app.run_test(size=SIZE) as pilot:
-        await settle(pilot)
-        messages = app.query_one(MessageList)
-
-        def partial(name: str) -> Style:
-            return messages.get_component_rich_style(f"message-list--{name}", partial=True)
-
-        await pilot.press("x", "down")  # The first row selected, the cursor on the second.
-        await settle(pilot)
-        assert messages.cursor == 1 and messages.selected
-        for index, name in ((0, "selected"), (1, "cursor")):
-            date = drawn(messages, index * ROW_HEIGHT)[-1]
-            assert date.style is not None
-            assert date.style.bgcolor == partial(name).bgcolor
-            assert date.style.color == partial("muted").color
-        await pilot.press("v")
-        await settle(pilot)
-        tree = app.query_one(ExplorerTree)
-        counts = drawn(tree, tree.cursor)[-1]
-        assert "email" in counts.text and counts.style is not None
-        own = tree.get_component_rich_style
-        assert counts.style.bgcolor == own("explorer-tree--cursor", partial=True).bgcolor
-        assert counts.style.color == own("explorer-tree--muted", partial=True).color

@@ -2179,6 +2179,13 @@ Bulk operations is two steps: pick the range, then review it. Delete actions nee
 - **Themes.** Dark and light Textual themes with semantic colors of our own choosing: accent
   (violet), server (blue), vault (green), only copy (amber) and danger (red). The light theme's
   are the same hues, darker, to read at 5:1 or better on its background.
+- **The cursor's and the selection's rows.** In the list and Explorer, the cursor's row is
+  drawn on `$accent 30%` while its pane has the focus and on `$accent 22%` while it hasn't, and
+  a selected row on `$secondary 25%`, each share laid over the pane's background. On them, in
+  both themes, the text reads at 5:1 or better; the muted text, worked out against the row's
+  shade, at 4.5:1 or better and dimmer than the text; and the marks (`▶`, `✓`) and the state,
+  backup and star glyphs at 3:1 or better, WCAG 2.2's bar for graphics (#423). An account's own
+  color comes from its config, and is the user's choice.
 - **Glyph sets.** `unicode` is the default. `nerd` is for patched fonts. `ascii` (`S V L .`) is for
   terminals that draw ambiguous-width glyphs badly.
 - **Kept in the config.** The settings screen switches the theme and the glyph set at once; a

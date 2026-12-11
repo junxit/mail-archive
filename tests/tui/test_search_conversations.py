@@ -350,6 +350,10 @@ async def test_right_shows_every_message_and_x_and_e_never_take_one_that_doesnt_
 
         messages.move_to(1)
         await settle(pilot)
+        cursor = "message-list--cursor"  # On the cursor's row, against its shade (#423).
+        on_cursor = messages.get_visual_style(cursor, "message-list--muted").rich_style
+        assert drawn(messages, 1, "Dana Ortiz").color == on_cursor.color
+        assert on_cursor.color != messages.get_visual_style(cursor).rich_style.color
         await pilot.press("x")
         await settle(pilot)
         assert messages.selected == set()
@@ -361,6 +365,8 @@ async def test_right_shows_every_message_and_x_and_e_never_take_one_that_doesnt_
 
         messages.move_to(3)
         await settle(pilot)
+        text = messages.get_visual_style(cursor).rich_style.color  # A match: in the text's color.
+        assert drawn(messages, 3, "Tobias Klein").color == text
         match = messages.current
         assert match is not None and match.matches
         await pilot.press("x")
