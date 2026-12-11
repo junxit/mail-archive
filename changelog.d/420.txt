@@ -1,0 +1,5 @@
+- Fixed: a rename for flags that a sync, a watcher or `mail-archive sync` finds the vault busy for is owed, not dropped, and made once it is free (#420)
+- Added: cache migration 0014, `owed_renames`, so owed renames outlast a quit and the next run's first sync makes them (#420)
+- Changed: a sync's renames take the flags the header cache holds as they are made, so none puts back flags older than a write's (#420)
+- Changed: each TUI job makes the owed renames as it ends, and a watcher looks for them after every folder sync, changes or none (#420)
+- Changed: docs/PLAN.md (§5.3, §5.5 steps 8a and 9, §5.7, §6.1), the README's sync section and the roadmap describe owed renames (#420)

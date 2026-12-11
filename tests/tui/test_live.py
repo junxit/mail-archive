@@ -2,7 +2,8 @@
 dropped connection too, a stalled server never stalls the screen, and the periodic sync and the
 sweep after mail leaves run on their own, for an account added while the app runs too (#30).
 A flag changed behind the TUI's back, or left to the next sync by a move into Starred, renames
-the vault file once the watcher has read it, unless another command holds the vault (#400).
+the vault file once the watcher has read it (#400); while another command holds the vault, the
+rename is owed, and a later sync, a job's end or the next run makes it (#420).
 An account whose login was refused is passed over until ctrl+r or a new password, and the
 watchers' threads are their own, so that jobs and opening mail always have one (#112). A login
 mail-archive can't send, as the server offers no way to, is said to be the server's
@@ -41,7 +42,7 @@ from textual.pilot import Pilot
 from mail_archive import cli
 from mail_archive.backends import Backends
 from mail_archive.config import Account, add_account, make_account, remove_account
-from mail_archive.core import imap_adapter
+from mail_archive.core import imap_adapter, writes
 from mail_archive.core.db import CACHE, CACHE_FILE, connect
 from mail_archive.core.imap import (
     ImapCommandError,
@@ -86,7 +87,7 @@ from mail_archive.tui.widgets.message_list import MessageList
 from mail_archive.tui.widgets.reader import ReaderPane
 from mail_archive.tui.widgets.status_bar import StatusBar
 from mail_archive.tui.work import Job
-from tests.conftest import DEMO_SEED
+from tests.conftest import DEMO_SEED, DEMO_SIZE
 from tests.core.test_logins import Clock, candidates, watched
 from tests.messages import note
 from tests.scripted_imap import CAPABILITIES, NON_ASCII_PASSWORD, PASSWORD, ScriptedServer
@@ -434,6 +435,26 @@ def taken(held: ExitStack, demo: DemoMailbox, account: str) -> bool:
     return True
 
 
+def owed(demo: DemoMailbox) -> list[int]:
+    """The header cache rows whose messages' vault files owe a rename for their flags (#420)."""
+    with closing(connect(demo.backends.data_dir / CACHE_FILE, CACHE)) as cache:
+        return [row for (row,) in cache.execute("SELECT message FROM owed_renames ORDER BY 1")]
+
+
+def renames_on_the_ui_thread(monkeypatch: pytest.MonkeyPatch) -> list[bool]:
+    """Watch every rename of a vault file for its flags, a write's and a sync's alike, and say
+    for each, in order, whether it ran on the UI thread, the test's main one (D6)."""
+    on_ui: list[bool] = []
+    rename = writes.rename_for_flags
+
+    def renaming(*args: object, **options: object) -> object:
+        on_ui.append(threading.current_thread() is threading.main_thread())
+        return rename(*args, **options)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(writes, "rename_for_flags", renaming)
+    return on_ui
+
+
 async def test_a_flag_set_behind_the_tuis_back_renames_the_file_once_the_watcher_reads_it(
     demo: DemoMailbox,
 ) -> None:
@@ -466,7 +487,7 @@ async def test_m_into_starred_on_gmail_puts_f_in_the_name_and_u_takes_it_out(
     the vault file's name takes an F, with no sweep; u takes the flag off, and the watcher's
     next sync takes the F out (D2, #400). Another sync holds the account while u runs, so the
     watcher reads the undo's flag once the undo has let the vault go: read while it holds it,
-    the name would wait for a later flag change, as a test below shows."""
+    the rename would be owed, and made as the undo's job ends, as a test below shows (#420)."""
     listed = gmail_copies(demo)
     server = demo.servers[GMAIL]
     app = live_app(demo)
@@ -500,8 +521,9 @@ async def test_with_the_read_mark_on_m_into_starred_renames_before_the_next_rows
     which holds the vault's lock, then comes after the watcher's rename (#400). Here the fetch
     waits until the name has its F and the move has ended, so the order is fixed, not timed.
     The other order, a next row that opens from its vault file at once, whose read mark holds
-    the vault as the watcher reads the flag, drops the rename, until #420 makes it later. Every
-    other message is read, so that the rows opened on the way there set off no read mark."""
+    the vault as the watcher reads the flag, owes the rename, which the read mark's job makes
+    as it ends (#420), as the next test shows. Every other message is read, so that the rows
+    opened on the way there set off no read mark."""
     server = demo.servers[GMAIL]
     with server.connect() as session:
         session.examine(ALL_MAIL)
@@ -558,16 +580,103 @@ async def test_with_the_read_mark_on_m_into_starred_renames_before_the_next_rows
         assert letters(demo, row) == flag_letters(flags)  # Named for the server's flags (D2).
 
 
-async def test_while_another_command_holds_the_vault_the_watchers_sync_leaves_the_name(
+async def test_m_into_starred_as_the_next_rows_read_mark_holds_the_vault_renames_at_its_end(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#417's review case (#420): with the read mark on (D21), m of an archived message from
+    INBOX into Starred on Gmail, as the reader opens the next row, archived and unread, from
+    its vault file. That row's read mark holds the vault's lock while the watcher's sync of All
+    Mail reads the \\Flagged the move left to it, so the watcher's rename is owed, not dropped;
+    the read mark's job makes it as it ends, and the file is named for the server's flags,
+    \\Flagged included, with no key pressed. The order is held, not timed: the watcher's fetch
+    of the change waits until the read mark holds the vault, and the read mark's write waits
+    until the rename is owed. No rename runs on the UI thread (D6), and the bytes don't change.
+    Every other message is read, so that the rows opened on the way there set off no read
+    mark. The demo is the bigger one, whose Gmail INBOX has two archived rows in a row."""
+    demo = DemoMailbox(tmp_path / "demo", size=DEMO_SIZE, seed=DEMO_SEED)
+    demo.build()
+    server = demo.servers[GMAIL]
+    with server.connect() as session:
+        session.examine(ALL_MAIL)
+        found = session.fetch_flags(session.search_all_uids())
+    for one in found:
+        server.set_flags(ALL_MAIL, one.uid, one.flags | {"\\Seen"})
+    listed = gmail_copies(demo)
+    on_ui = renames_on_the_ui_thread(monkeypatch)
+    app = live_app(demo, mark_read=True)
+    async with app.run_test(size=SIZE, notifications=True) as pilot:
+        await started(pilot, app)
+        await to_folder(pilot, app, GMAIL, "INBOX")
+        await pilot.press("l")
+        await settle(pilot)
+        messages = app.query_one(MessageList)
+        pairs = [
+            (here, after)
+            for index in range(messages.rows - 1)
+            if (here := messages.row_at(index)) is not None
+            and (after := messages.row_at(index + 1)) is not None
+            and here.kind == after.kind == SERVER
+            and here.messages == after.messages == 1
+            and here.id in listed
+            and after.id in listed  # Archived: the reader opens it from its vault file.
+        ]
+        assert pairs, "no archived row of INBOX is followed by another"
+        moved, following = pairs[0]
+        await cursor_on(pilot, app, lambda r: r.kind == SERVER and r.id == moved.id)
+        row = listed[moved.id]
+        name, sha256 = vault_file(demo, row)
+        assert "F" not in letters(demo, row)
+        # Another client marks the next row unread, so that opening it marks it read again.
+        unread = gmail_flags(demo, following.id) - {"\\Seen"}
+        server.set_flags(ALL_MAIL, gmail_uid(demo, following.id), unread)
+        await until(lambda: shown_unread(messages, following.id), "the next row shown unread")
+        await settle(pilot)
+        held = threading.Event()
+        as_the_mark_went_on: list[tuple[list[int], str]] = []
+        change = writes.change_flags
+
+        def marking(*args: object, **options: object) -> object:  # Under the vault's lock.
+            if not held.is_set():
+                held.set()
+                deadline = time.monotonic() + 30  # At most: it is owed at once, on a free runner.
+                while not owed(demo) and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                as_the_mark_went_on.append((owed(demo), letters(demo, row)))
+            return change(*args, **options)  # type: ignore[arg-type]
+
+        def while_the_mark_holds_the_vault() -> None:  # On the watcher's thread.
+            held.wait(30)
+
+        monkeypatch.setattr(writes, "change_flags", marking)
+        server.before("fetch_changed_since", while_the_mark_holds_the_vault, folder=ALL_MAIL)
+        await m_to(pilot, app, "Starred")
+        await until(lambda: "\\Seen" in gmail_flags(demo, following.id), "the read mark", 30)
+        await done(pilot, app)
+        ((owing, letters_then),) = as_the_mark_went_on
+        assert owing and "F" not in letters_then  # Owed while the read mark held the vault.
+        await until(lambda: "F" in letters(demo, row), "the F in the name")
+        flags = gmail_flags(demo, moved.id)
+        assert "\\Flagged" in flags
+        assert letters(demo, row) == flag_letters(flags)  # Named for the server's flags (D2).
+        await until(lambda: owed(demo) == [], "the owed rename let go")  # Just after it.
+    now, digest = vault_file(demo, row)
+    assert now != name and digest == sha256
+    assert [sha256_file(each) for each in (demo.vault_root / MAILDIR).rglob(now)] == [sha256]
+    assert on_ui and not any(on_ui)
+
+
+async def test_while_another_command_holds_the_vault_the_watchers_rename_is_owed_till_a_sync(
     demo: DemoMailbox, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """While another command holds the vault's lock, as an archive does for its whole run, the
     watcher's sync of a flag change still ends, and reports it, and the watcher waits in IDLE
-    again, with nothing waiting for the lock. The file keeps its name, as the log says, and
-    waits for a later flag change of the message, which renames it once the vault is free (D2,
-    #400)."""
-    row, uid, name, _ = archived(demo, "work", "INBOX")[0]
+    again, with nothing waiting for the lock. The file keeps its name, and the rename is owed,
+    as the log says (D2, #400). Once the vault is free, nothing has waited for it, so the name
+    stays until a sync finds it free: the watcher's next, of new mail with no flag change,
+    makes it, to the flags the cache holds (#420)."""
+    row, uid, name, sha256 = archived(demo, "work", "INBOX")[0]
     server = demo.servers["work"]
+    on_ui = renames_on_the_ui_thread(monkeypatch)
     app = live_app(demo)
     assert app.live is not None
     synced: list[FolderSynced] = []
@@ -590,14 +699,49 @@ async def test_while_another_command_holds_the_vault_the_watchers_sync_leaves_th
             await until(lambda: server.calls.count("idle") > idles, "the IDLE after it")
             assert [one.changed for one in synced[-1].result.folders] == [1]
             assert vault_file(demo, row)[0] == name
+            assert len(owed(demo)) == 1
         logged = [one.getMessage() for one in caplog.records if one.name == syncing.__name__]
         assert logged == [
-            "the vault is in use, so the names of work's vault files wait for a later flag change"
+            "the vault is in use, so renaming work's vault files for their flags waits for the "
+            "next sync or job that finds it free"
         ]
-        await pilot.pause(0.5)  # Free now, but no sync finds that change again.
+        await pilot.pause(0.5)  # Free now, but nothing waited for it, and no sync has run.
         assert vault_file(demo, row)[0] == name
-        server.set_flags("INBOX", uid, ["\\Seen", "\\Flagged", "\\Answered"])
-        await until(lambda: vault_file(demo, row)[0].endswith(":2,FRS.eml"), "the rename")
+        reported = len(synced)
+        server.add_message("INBOX", note(903))
+        await until(lambda: len(synced) > reported, "the next folder sync")
+        assert [one.changed for one in synced[-1].result.folders] == [0]
+        await until(lambda: vault_file(demo, row)[0] != name, "the owed rename")
+        await until(lambda: owed(demo) == [], "the owed rename let go")  # Just after it.
+    now, digest = vault_file(demo, row)
+    assert now == name.partition(":")[0] + ":2,FS.eml"
+    assert digest == sha256
+    assert on_ui and not any(on_ui)
+
+
+async def test_a_rename_owed_as_the_app_quits_is_made_by_the_next_run(demo: DemoMailbox) -> None:
+    """A rename that another command's hold on the vault turned away, and that is still owed as
+    the app quits, waits in the header cache: the next run makes it as it starts, to the flags
+    the cache holds, with no key pressed, and the bytes don't change (#420)."""
+    row, uid, name, sha256 = archived(demo, "work", "INBOX")[0]
+    server = demo.servers["work"]
+    with vault_lock(demo.backends.data_dir / LOCK_DIR, open_vault(demo.vault_root)):
+        app = live_app(demo)
+        async with app.run_test(size=SIZE) as pilot:
+            await started(pilot, app)
+            server.set_flags("INBOX", uid, ["\\Seen", "\\Answered"])
+            await until(lambda: bool(owed(demo)), "the rename owed")
+        # The app has quit, with the vault still held, so nothing could make it.
+    assert vault_file(demo, row)[0] == name
+    assert len(owed(demo)) == 1
+    app = live_app(demo)
+    async with app.run_test(size=SIZE) as pilot:
+        await started(pilot, app)
+        await until(lambda: vault_file(demo, row)[0] != name, "the owed rename")
+        await until(lambda: owed(demo) == [], "the owed rename let go")  # Just after it.
+    now, digest = vault_file(demo, row)
+    assert now == name.partition(":")[0] + ":2,RS.eml"
+    assert digest == sha256
 
 
 # --- A refused login (#112) ----------------------------------------------------------------------

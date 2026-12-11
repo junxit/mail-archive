@@ -1097,8 +1097,8 @@ tier:
     #402 (Later) change `core/writes.py` too, and land one at a time with #203, #231 and #232;
   - #306 changes `core/writes.py`'s `change_flags()`, which #308 (Later), #386 and #402 (Later) may
     change too, and #402 its `_changed_since()`;
-  - #400 and #402 (Later) both change what follows a sync's read of flag changes: a vault file's
-    name, or the flags a row keeps;
+  - #400, #402 (Later) and #420 all change what follows a sync's read of flag changes: a vault
+    file's name, the flags a row keeps, or the renames owed;
   - #268 (Later) is worth landing before #311, since it keeps a fetch-confirmed undo from taking off
     a label the message had, though #311 doesn't wait for it;
   - #306 is worth landing before #15, whose bulk writes widen the window it closes, though #15
@@ -1119,8 +1119,8 @@ tier:
     change too;
   - #157, #180, #223, #322 (Later) and #324 (Later) may each add a vault migration, which takes the
     next free number, so they land one at a time;
-  - #244 (Later), #265 and #402 (Later) may each add a cache migration, which takes the next free
-    number, so they land one at a time;
+  - #244 (Later), #265, #402 (Later) and #420 may each add a cache migration, which takes the next
+    free number, so they land one at a time (#420's is 0014);
   - #151, #152, #156, #236, #238, #239, #320, #342 (Later) and #346 all change how a login is made;
   - #271, #342 (Later), #346 and #410 (Later) all change `RefusedLogins` in `core/logins.py`: its
     `log_in()` or its `refuses()`;

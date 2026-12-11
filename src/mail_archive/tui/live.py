@@ -10,7 +10,8 @@
   sync reads, as one made in webmail, or the star a Gmail move into Starred leaves to the next
   sync, rename their vault files then, on the watcher's thread, before it lets the account's
   lock go, as the sync job renames a sweep's (:func:`~mail_archive.tui.syncing.rename_for_watcher`,
-  D2, #400); while another command holds the vault they are dropped, as the sync job's are. What
+  D2, #400); while another command holds the vault they are owed, as the sync job's are, and
+  each folder sync after makes those owed once it finds the vault free (#420). What
   a watcher reports comes to the app as a :class:`LiveChanged` message, and a folder sync that
   changed mail refreshes the screen through the app's refresh path (#29) at once, rather than
   at the next poll.

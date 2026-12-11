@@ -23,12 +23,13 @@ the sweep's one per folder (D15).
 **Flags into the vault's names (#400).** The watcher is often the first to read a flag change in
 its folder: one made in webmail, or on Gmail the ``\\Flagged`` that a move into Starred leaves to
 the next sync. Once a sync has written a change into the cache, no later sync finds it changed,
-so the vault file of the copy is renamed for it then, or waits for a later change of the
-message's flags. A caller that hands the watcher ``flags_changed`` is told, after each folder
-sync, of the flag changes the sync read, while the watcher still holds the account's sync lock,
-as the TUI's sync job renames those a sweep reads before it lets the lock go (D2, docs/PLAN.md
-§5.5 step 8a): so no later sync, which can read a newer change of the same message, renames
-first. The TUI renames the files with it; this module doesn't know the vault.
+so the vault file of the copy is renamed for it then, or the rename is owed until the vault is
+free (#420). A caller that hands the watcher ``flags_changed`` is told, after each folder sync,
+of the flag changes the sync read, none included, while the watcher still holds the account's
+sync lock, as the TUI's sync job renames those a sweep reads before it lets the lock go (D2,
+docs/PLAN.md §5.5 step 8a). A folder sync that read none tells it too, since the caller may owe
+renames from before, which a sync that finds the vault free makes. The TUI renames the files
+with it; this module doesn't know the vault.
 
 **Timing.** An ``IDLE`` is re-issued every :data:`IDLE_SECONDS`, 29 minutes, as RFC 2177 asks,
 since a server may log out a client that has been idle for 30. A connection that drops, or can't
@@ -157,8 +158,8 @@ UNAVAILABLE_BACKOFF = 30.0
 #: UIDVALIDITY, the message's UID, and its flags now.
 type FlagChange = tuple[str, int, int, frozenset[str]]
 
-#: Told by a watcher of the flag changes one of its folder syncs read, in the order sync told
-#: them, with the account's sync lock still held (#400).
+#: Told by a watcher of the flag changes each of its folder syncs read, in the order sync told
+#: them, none included, with the account's sync lock still held (#400, #420).
 type FlagChanges = Callable[[Sequence[FlagChange]], object]
 
 logger = logging.getLogger(__name__)
@@ -333,11 +334,12 @@ class AccountWatcher:
                 read, once the sync has ended, while the watcher still holds the account's sync
                 lock and before it reports :class:`FolderSynced` (#400): each message whose
                 flags the sync changed, in the order sync told them. A sync that changed none
-                tells it nothing. The TUI renames their vault files with it, as its sync job
-                renames those a sweep reads (D2). Like every argument here, it must reach no
-                write to a server (D9, invariant 7). An error it raises is the folder sync's, so
-                one that isn't a server's ends the watching, saying why. None asks sync for
-                nothing, which costs nothing.
+                tells it so, with none, since the caller may owe renames from before (#420).
+                The TUI renames their vault files with it, as its sync job renames those a
+                sweep reads (D2). Like every argument here, it must reach no write to a server
+                (D9, invariant 7). An error it raises is the folder sync's, so one that isn't a
+                server's ends the watching, saying why. None asks sync for nothing, which costs
+                nothing.
             idle_seconds: How long one ``IDLE`` lasts.
             retry_seconds: How soon a folder sync that a lock kept out tries again.
             first_backoff: The first wait before reconnecting.
@@ -700,7 +702,8 @@ class AccountWatcher:
 
     def _sync(self, session: ImapSession, cache: sqlite3.Connection, folder: str) -> bool:
         """Sync the watched folder, unless another sync holds the account's lock; and, still
-        holding it, tell ``flags_changed`` of the flag changes the sync read (#400).
+        holding it, tell ``flags_changed`` of the flag changes the sync read, none included
+        (#400, #420).
 
         Args:
             session: The session.
@@ -718,9 +721,9 @@ class AccountWatcher:
                 result = sync_account(
                     session, cache, self.account, folder=folder, flags_changed=noted
                 )
-                if changes and self._flags_changed is not None:
-                    # Before the lock goes, as the sync job renames: no later sync, which can
-                    # read a newer change of these messages, renames for it first (#400).
+                if self._flags_changed is not None:
+                    # Before the lock goes, as the sync job renames (#400); with no changes too,
+                    # so that the renames a busy vault left owed are made once it is free (#420).
                     self._flags_changed(changes)
         except SyncAlreadyRunning:
             logger.info("another sync of %s is running; watching yields to it", self.account)

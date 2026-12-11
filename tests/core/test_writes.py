@@ -41,6 +41,7 @@ from mail_archive.core.vault import (
     BIN,
     MAILDIR,
     Vault,
+    VaultGone,
     doctor,
     open_vault,
     parse_file_name,
@@ -59,6 +60,7 @@ from mail_archive.core.writes import (
     delete_warning,
     flags_for_vault,
     move_messages,
+    owe_renames,
     plain_delete,
     server_copy,
     undo,
@@ -896,6 +898,247 @@ def test_a_sync_rename_of_a_message_without_a_file_does_nothing(
 ) -> None:
     """Mail that isn't archived has no name to write flags into."""
     assert flags_for_vault(vault, vault_db, cache, ACCOUNT, [("INBOX", 1, 1, {"\\Seen"})]) == ()
+
+
+# --- Renames owed (#420) ------------------------------------------------------------------------
+
+
+def changes_read(
+    server: FakeImapServer, cache: sqlite3.Connection
+) -> list[tuple[str, int, int, frozenset[str]]]:
+    """Sync, renaming nothing, and say which messages' flags the sync changed, as the sync job
+    and the watchers hear it."""
+    changes: list[tuple[str, int, int, frozenset[str]]] = []
+    with server.connect() as reader:
+        sync_account(reader, cache, ACCOUNT, flags_changed=lambda *change: changes.append(change))
+    return changes
+
+
+def owed(cache: sqlite3.Connection) -> list[int]:
+    """The header cache rows whose messages' vault files owe a rename for their flags."""
+    return [row for (row,) in cache.execute("SELECT message FROM owed_renames ORDER BY 1")]
+
+
+def test_a_sync_renames_to_the_flags_the_cache_holds_not_those_it_read(
+    cache: sqlite3.Connection,
+    server: FakeImapServer,
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+    writer: FakeWritableImapSession,
+) -> None:
+    """A sync's rename takes the flags the header cache holds as it is made, not those the sync
+    read: a write of the app's own that changed them in between, under the vault's lock, keeps
+    its letters, rather than have the sync put back the older ones it read (#420)."""
+    archive(server, cache, vault, vault_db)
+    server.set_flags("INBOX", 1, ["\\Answered"])  # As in webmail.
+    changes = changes_read(server, cache)
+    assert changes == [("INBOX", 1700000001, 1, frozenset({"\\Answered"}))]
+    change_flags(writer, cache, copies(cache), add={"\\Seen"}, vault=vault, vault_db=vault_db)
+    assert letters(vault_db, 1) == "RS"
+    renamed = flags_for_vault(vault, vault_db, cache, ACCOUNT, changes)
+    assert [one.renamed for one in renamed] == [False]  # Named so already.
+    assert letters(vault_db, 1) == "RS"
+    assert owed(cache) == []
+
+
+def test_a_rename_owed_is_made_later_to_the_flags_the_cache_holds_then(
+    cache: sqlite3.Connection, server: FakeImapServer, vault: Vault, vault_db: sqlite3.Connection
+) -> None:
+    """While another command holds the vault, a sync's flag changes are owed and the file keeps
+    its name. The next holder of the vault's lock, with no change of its own, makes the rename,
+    to the flags the cache holds then, which a later sync, turned away too, changed again: so
+    no rename puts back flags older than the cache's. The bytes don't change (D2, #420)."""
+    archive(server, cache, vault, vault_db)
+    before = files(vault)
+    server.set_flags("INBOX", 1, ["\\Answered"])
+    owe_renames(cache, ACCOUNT, changes_read(server, cache))  # As the busy vault has it.
+    server.set_flags("INBOX", 1, ["\\Answered", "\\Flagged"])
+    owe_renames(cache, ACCOUNT, changes_read(server, cache))  # Owed already: no second row.
+    assert len(owed(cache)) == 1
+    assert files(vault) == before
+    renamed = flags_for_vault(vault, vault_db, cache, ACCOUNT, ())
+    assert [parse_file_name(one.now).letters for one in renamed] == ["FR"]  # type: ignore[union-attr]
+    assert owed(cache) == []
+    after = files(vault)
+    assert sorted(after.values()) == sorted(before.values())  # The same bytes, renamed.
+    assert renamed[0].now in after and renamed[0].was not in after
+    assert doctor(vault, vault_db).problems == 0
+
+
+def test_an_owed_rename_whose_flags_change_as_it_is_made_stays_owed(
+    cache: sqlite3.Connection,
+    server: FakeImapServer,
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A sync that writes newer flags into the cache while an owed rename is made, as one of
+    another account or process can, keeps the rename owed rather than let it go with the older
+    letters, so the holder's next pass names the file for the newer flags (#420)."""
+    archive(server, cache, vault, vault_db)
+    server.set_flags("INBOX", 1, ["\\Answered"])
+    owe_renames(cache, ACCOUNT, changes_read(server, cache))
+    rename = writes.rename_for_flags
+    named: list[str] = []
+
+    def meanwhile(*args: object, **options: object) -> object:
+        done = rename(*args, **options)  # type: ignore[arg-type]
+        named.append(letters(vault_db, 1))
+        if len(named) == 1:  # Another sync writes newer flags, and its rename is owed already.
+            server.set_flags("INBOX", 1, ["\\Answered", "\\Seen"])
+            owe_renames(cache, ACCOUNT, changes_read(server, cache))
+        return done
+
+    monkeypatch.setattr(writes, "rename_for_flags", meanwhile)
+    flags_for_vault(vault, vault_db, cache, ACCOUNT, ())
+    assert named == ["R", "RS"]
+    assert owed(cache) == []
+
+
+def test_flags_that_change_at_every_owed_rename_end_the_passes_with_it_owed(
+    cache: sqlite3.Connection,
+    server: FakeImapServer,
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Flags that change again as each pass makes their rename keep the holder of the vault's
+    lock no longer than its passes: the rename stays owed, for the next holder (#420)."""
+    archive(server, cache, vault, vault_db)
+    server.set_flags("INBOX", 1, ["\\Answered"])
+    owe_renames(cache, ACCOUNT, changes_read(server, cache))
+    rename = writes.rename_for_flags
+    flags = iter([["\\Seen"], ["\\Flagged"], ["\\Draft"], ["\\Answered"]])
+
+    def again(*args: object, **options: object) -> object:
+        done = rename(*args, **options)  # type: ignore[arg-type]
+        server.set_flags("INBOX", 1, next(flags))
+        changes_read(server, cache)
+        return done
+
+    monkeypatch.setattr(writes, "rename_for_flags", again)
+    assert len(flags_for_vault(vault, vault_db, cache, ACCOUNT, ())) == writes._PASSES
+    assert len(owed(cache)) == 1
+    monkeypatch.undo()
+    flags_for_vault(vault, vault_db, cache, ACCOUNT, ())
+    assert letters(vault_db, 1) == "D"
+    assert owed(cache) == []
+
+
+def test_an_owed_rename_never_replaces_a_file(
+    cache: sqlite3.Connection,
+    server: FakeImapServer,
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """An owed rename whose name another file has taken is logged and let go, as a sync's own
+    is: no file is replaced, and neither file's bytes change (D2, #420)."""
+    archive(server, cache, vault, vault_db)
+    server.set_flags("INBOX", 1, ["\\Seen"])
+    owe_renames(cache, ACCOUNT, changes_read(server, cache))
+    ((name, path),) = vault_db.execute(
+        "SELECT m.file_name, f.path FROM messages m JOIN folders f ON f.id = m.folder_id "
+        "WHERE f.name = 'INBOX' AND m.uid = 1"
+    ).fetchall()
+    cur = vault.root / MAILDIR / ACCOUNT / path / "cur"
+    parsed = parse_file_name(name)
+    assert parsed is not None
+    taken = cur / f"{parsed.base}:2,S.eml"
+    taken.write_bytes(b"another file")
+    held = (cur / name).read_bytes()
+    assert flags_for_vault(vault, vault_db, cache, ACCOUNT, ()) == ()
+    assert (cur / name).read_bytes() == held
+    assert taken.read_bytes() == b"another file"
+    assert "is taken" in caplog.text
+    assert owed(cache) == []
+
+
+def test_an_owed_rename_of_mail_the_server_no_longer_has_renames_nothing(
+    cache: sqlite3.Connection, server: FakeImapServer, vault: Vault, vault_db: sqlite3.Connection
+) -> None:
+    """Once the server copy has gone, only the user's own actions change a file's name, so a
+    rename still owed for it renames nothing, and is let go (D2, #420)."""
+    archive(server, cache, vault, vault_db)
+    before = files(vault)
+    server.set_flags("INBOX", 1, ["\\Seen"])
+    owe_renames(cache, ACCOUNT, changes_read(server, cache))
+    server.expunge("INBOX", [1])
+    sync(server, cache)
+    assert flags_for_vault(vault, vault_db, cache, ACCOUNT, ()) == ()
+    assert files(vault) == before
+    assert owed(cache) == []
+
+
+def test_an_owed_rename_of_another_copy_of_a_shared_file_renames_nothing(
+    cache: sqlite3.Connection, server: FakeImapServer, vault: Vault, vault_db: sqlite3.Connection
+) -> None:
+    """A file that holds the same bytes for several copies keeps the flags of the folder it was
+    first archived from, so a rename owed for another copy's flags renames nothing (D2, #420)."""
+    archive(server, cache, vault, vault_db)
+    before = files(vault)
+    server.add_message("Archive", note(1), internal_date=WHEN)
+    sync(server, cache)
+    archive(server, cache, vault, vault_db)
+    assert files(vault) == before  # No second file.
+    server.set_flags("Archive", 1, ["\\Seen"])
+    changes = changes_read(server, cache)
+    assert [change[0] for change in changes] == ["Archive"]
+    owe_renames(cache, ACCOUNT, changes)
+    assert flags_for_vault(vault, vault_db, cache, ACCOUNT, ()) == ()
+    assert files(vault) == before
+    assert owed(cache) == []
+
+
+def test_a_stop_between_owed_renames_leaves_the_rest_owed(
+    cache: sqlite3.Connection, server: FakeImapServer, vault: Vault, vault_db: sqlite3.Connection
+) -> None:
+    """Asked to stop, as the TUI's jobs are as it quits, the renames not made yet stay owed,
+    for the next holder of the vault's lock (#420)."""
+    archive(server, cache, vault, vault_db)
+    for uid in (1, 2, 3):
+        server.set_flags("INBOX", uid, ["\\Seen"])
+    owe_renames(cache, ACCOUNT, changes_read(server, cache))
+    asked = iter([False, True])
+    renamed = flags_for_vault(
+        vault, vault_db, cache, ACCOUNT, (), stopping=lambda: next(asked, True)
+    )
+    assert len(renamed) == 1
+    assert len(owed(cache)) == 2
+    assert len(flags_for_vault(vault, vault_db, cache, ACCOUNT, ())) == 2
+    assert [letters(vault_db, uid) for uid in (1, 2, 3)] == ["S", "S", "S"]
+    assert owed(cache) == []
+
+
+def test_a_vault_gone_as_owed_renames_are_made_keeps_the_rest_owed(
+    cache: sqlite3.Connection,
+    server: FakeImapServer,
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A vault whose drive goes away as owed renames are made stops them: those made are let go,
+    and the rest stay owed until the vault is back (#420)."""
+    archive(server, cache, vault, vault_db)
+    for uid in (1, 2, 3):
+        server.set_flags("INBOX", uid, ["\\Seen"])
+    owe_renames(cache, ACCOUNT, changes_read(server, cache))
+    rename = writes.rename_for_flags
+    calls = iter([rename])
+
+    def gone_after_one(*args: object, **options: object) -> object:
+        made = next(calls, None)
+        if made is None:
+            raise VaultGone("the vault's directory is gone")
+        return made(*args, **options)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(writes, "rename_for_flags", gone_after_one)
+    with pytest.raises(VaultGone):
+        flags_for_vault(vault, vault_db, cache, ACCOUNT, ())
+    assert len(owed(cache)) == 2
+    monkeypatch.undo()
+    assert len(flags_for_vault(vault, vault_db, cache, ACCOUNT, ())) == 2
+    assert owed(cache) == []
 
 
 # --- rename_for_flags itself --------------------------------------------------------------------

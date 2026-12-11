@@ -20,6 +20,7 @@ from pathlib import Path
 import pytest
 from textual.pilot import Pilot
 
+from mail_archive.core import writes
 from mail_archive.core.db import CACHE, CACHE_FILE, connect
 from mail_archive.core.imap import ImapCommandError
 from mail_archive.core.listing import SERVER as SERVER_ROW
@@ -27,8 +28,8 @@ from mail_archive.core.listing import Folder, Row
 from mail_archive.core.models import MoveResult
 from mail_archive.core.opening import Where, index_opened
 from mail_archive.core.state import MessageState, Place
-from mail_archive.core.sync import sync_account
-from mail_archive.core.vault import MAILDIR, open_vault, sha256_file
+from mail_archive.core.sync import LOCK_DIR, sync_account
+from mail_archive.core.vault import MAILDIR, open_vault, sha256_file, vault_lock
 from mail_archive.core.writes import NOT_IN_VAULT
 from mail_archive.demo.fake_server import FakeWritableImapSession
 from mail_archive.demo.mailbox import DemoMailbox
@@ -1038,11 +1039,14 @@ async def test_u_is_refused_for_a_message_only_the_vault_has(demo: DemoMailbox) 
         assert demo.servers[WORK].calls.count("UID STORE") == before
 
 
-async def test_a_sync_writes_webmail_flags_into_the_file_names(demo: DemoMailbox) -> None:
-    """A flag set on the server behind the TUI's back, as in webmail, renames the vault file of
-    the copy once ``ctrl+r`` has synced it, and its bytes don't change (D2, #9)."""
-    vault = open_vault(demo.vault_root)
-    with closing(vault.open_db()) as vault_db:
+def an_unread_copy_in_the_vault(demo: DemoMailbox) -> tuple[int, str, int, str, str]:
+    """A copy of work's INBOX mail in the vault, named unread, that the server still has: only
+    such a copy's name follows the server's flags (D2).
+
+    Returns:
+        Its row in ``vault.db``, its folder, its UID, its file's name and its sha256.
+    """
+    with closing(open_vault(demo.vault_root).open_db()) as vault_db:
         rows = vault_db.execute(
             "SELECT m.id, f.name, m.uid, m.file_name, m.sha256 FROM messages m "
             "JOIN folders f ON f.id = m.folder_id "
@@ -1050,11 +1054,33 @@ async def test_a_sync_writes_webmail_flags_into_the_file_names(demo: DemoMailbox
             "ORDER BY m.id",
             (WORK,),
         ).fetchall()
-    # A copy the server still has: only such a copy's name follows the server's flags (D2).
     held = set(server_uids(demo, "INBOX"))
     chosen = next(((r, f, u, n, h) for r, f, u, n, h in rows if f == "INBOX" and u in held), None)
     assert chosen is not None, "the demo's work vault has no archived INBOX mail on the server"
-    row, folder, uid, name, sha256 = chosen
+    return chosen
+
+
+def file_of(demo: DemoMailbox, row: int) -> tuple[str, str]:
+    """The name ``vault.db`` records for a vault row's file, and the sha256 of its bytes, after
+    checking that the file of that name on disk has those bytes."""
+    with closing(open_vault(demo.vault_root).open_db()) as vault_db:
+        ((name, digest),) = vault_db.execute(
+            "SELECT file_name, sha256 FROM messages WHERE id = ?", (row,)
+        ).fetchall()
+    assert [sha256_file(found) for found in (demo.vault_root / MAILDIR).rglob(name)] == [digest]
+    return name, digest
+
+
+def owed_renames(demo: DemoMailbox) -> int:
+    """How many vault files owe a rename for their flags (#420)."""
+    ((count,),) = cached(demo, "SELECT count(*) FROM owed_renames")
+    return count
+
+
+async def test_a_sync_writes_webmail_flags_into_the_file_names(demo: DemoMailbox) -> None:
+    """A flag set on the server behind the TUI's back, as in webmail, renames the vault file of
+    the copy once ``ctrl+r`` has synced it, and its bytes don't change (D2, #9)."""
+    row, folder, uid, name, sha256 = an_unread_copy_in_the_vault(demo)
     demo.servers[WORK].set_flags(folder, uid, ["\\Seen", "\\Answered"])
     app = app_on(demo)
     async with app.run_test(size=SIZE, notifications=True) as pilot:
@@ -1062,15 +1088,80 @@ async def test_a_sync_writes_webmail_flags_into_the_file_names(demo: DemoMailbox
         await pilot.press("ctrl+r")
         await until(pilot, lambda: "sync" not in app.jobs, "the sync")
         await settle(pilot)
-    with closing(vault.open_db()) as vault_db:
-        ((now, digest),) = vault_db.execute(
-            "SELECT file_name, sha256 FROM messages WHERE id = ?", (row,)
-        ).fetchall()
+    now, digest = file_of(demo, row)
     assert now != name
     assert now.endswith(":2,RS.eml")  # \\Answered and \\Seen, in Maildir's order.
     assert digest == sha256  # The bytes are the same bytes: only the name changed.
-    found = next((vault.root / MAILDIR).rglob(now))
-    assert sha256_file(found) == sha256
+
+
+async def owe_a_rename(pilot: Pilot[None], app: MailArchiveApp, demo: DemoMailbox) -> None:
+    """Sync with ``ctrl+r`` while another command holds the vault, as an archive does for its
+    whole run, so that the sync's rename is owed (#420); then let the vault go."""
+    with vault_lock(demo.backends.data_dir / LOCK_DIR, open_vault(demo.vault_root)):
+        await pilot.press("ctrl+r")
+        await until(pilot, lambda: "sync" not in app.jobs, "the sync")
+        await settle(pilot)
+        assert owed_renames(demo) == 1
+
+
+async def test_a_sync_that_finds_the_vault_held_owes_the_rename_and_the_next_sync_makes_it(
+    demo: DemoMailbox,
+) -> None:
+    """``ctrl+r``'s sync of a flag set in webmail, while another command holds the vault, leaves
+    the file's name, and owes its rename, rather than drop it. Once the vault is free, nothing
+    has waited for it, so the name stays until the next ``ctrl+r``, which reads no change but
+    makes the rename, to the flags the cache holds; the bytes don't change (D2, #420)."""
+    row, folder, uid, name, sha256 = an_unread_copy_in_the_vault(demo)
+    demo.servers[WORK].set_flags(folder, uid, ["\\Seen", "\\Answered"])
+    app = app_on(demo)
+    async with app.run_test(size=SIZE, notifications=True) as pilot:
+        await settle(pilot)
+        await owe_a_rename(pilot, app, demo)
+        assert file_of(demo, row) == (name, sha256)
+        await pilot.press("ctrl+r")
+        await until(pilot, lambda: "sync" not in app.jobs, "the next sync")
+        await settle(pilot)
+    assert file_of(demo, row) == (name.partition(":")[0] + ":2,RS.eml", sha256)
+    assert owed_renames(demo) == 0
+
+
+async def test_a_rename_a_sync_owes_is_made_as_the_next_job_ends(
+    demo: DemoMailbox, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With no live updates, and no sync after it, a rename that a sync owes is made as the next
+    job the app runs ends, here U's on another message, once the vault is free: a job that ends
+    may be the one that held the vault, as a write or an archive does. Every rename, U's own
+    and the one owed, runs on the job's thread, never the UI's (D6, #420)."""
+    row, folder, uid, name, sha256 = an_unread_copy_in_the_vault(demo)
+    demo.servers[WORK].set_flags(folder, uid, ["\\Seen", "\\Answered"])
+    on_ui: list[bool] = []
+    rename = writes.rename_for_flags
+
+    def renaming(*args: object, **options: object) -> object:
+        on_ui.append(threading.current_thread() is threading.main_thread())
+        return rename(*args, **options)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(writes, "rename_for_flags", renaming)
+    app = app_on(demo)
+    async with app.run_test(size=SIZE, notifications=True) as pilot:
+        await settle(pilot)
+        await owe_a_rename(pilot, app, demo)
+        assert file_of(demo, row) == (name, sha256)
+        await to_folder(pilot, app, WORK, "INBOX")
+        await pilot.press("l")
+        await settle(pilot)
+        other = await cursor_on(
+            pilot,
+            app,
+            lambda r: r.kind == SERVER_ROW and r.messages == 1 and uid_of(demo, r) != (folder, uid),
+        )
+        await pilot.press("U")
+        await done(pilot, app)
+        # U went through: read now if it was unread, and unread if it was read.
+        assert ("\\Seen" in server_flags(demo, *uid_of(demo, other))) == other.unread
+    assert file_of(demo, row) == (name.partition(":")[0] + ":2,RS.eml", sha256)
+    assert owed_renames(demo) == 0
+    assert on_ui and not any(on_ui)
 
 
 def test_an_account_without_trash_cant_delete(demo: DemoMailbox) -> None:

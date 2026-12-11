@@ -286,7 +286,8 @@ mail-archive/
 
 <data dir>/mail-archive/              ~/Library/Application Support on macOS, the XDG data dir on Linux
 ├── cache.db                          header cache, folder sync state, FTS5 indexes, threads, the
-│                                     TUI's state on this machine (ui_state, D19); safe to drop
+│                                     TUI's state on this machine (ui_state, D19), the renames
+│                                     vault files owe their flags (#420); safe to drop
 ├── bodies/                           On Demand cache: the reader's fetched mail, 500 MB by default,
 │                                     least recently used evicted first; never counted as a vault copy
 ├── locks/                            <account>.lock, so two syncs of one account never run at once;
@@ -764,22 +765,40 @@ each folder in an account:
 8a. **Flags into the vault's names (#9).** A caller that asks, `flags_changed`, is told which
    messages' flags the sync changed, before the next batch; the sync command, the TUI's sync
    job and each live-updates watcher (step 9, #400) then rename those copies' vault files, under
-   the vault's lock, so the names follow the server's flags (D2, §5.6). Each renames before it
-   lets the account's lock go, so no later sync, which can read a newer change of the same
-   message, renames first: a watcher on its own thread, through the hook the TUI hands it
+   the vault's lock, so the names follow the server's flags (D2, §5.6): each before it lets the
+   account's lock go, a watcher on its own thread, through the hook the TUI hands it
    (`rename_for_watcher()` in `tui/syncing.py`). It costs one extra read of the rows per batch
-   of flags, and nothing for a caller that doesn't ask. Once a sync has written a change into
-   the cache, no later sync finds it changed, so a rename it misses waits for a later flag
-   change of that message: while another command holds the vault, as an archive does for its
-   whole run and a write for its own, the renames are dropped, which the sync command says in a
-   warning and the TUI logs; `doctor` compares no name with its flags. The files' bytes, and
-   what `vault.db` records of them, stay as they were either way.
+   of flags, and nothing for a caller that doesn't ask. Each file takes the flags the header
+   cache holds for its message as it is renamed, read under the vault's lock, not the flags the
+   sync read (#420): a write of the app's own changes a message's cached flags and renames its
+   file under that lock too, so no rename puts back flags older than the cache's, whichever
+   comes first. Only the file of the copy's own folder and numbers is renamed (D2), only while
+   the server has the copy and its row holds flags, and never over another file.
+
+   **Renames owed (#420).** Once a sync has written a change into the cache, no later sync
+   finds it changed, so a rename that the vault's lock turns away, while another command holds
+   the vault, as an archive does for its whole run and a write for its own, is owed, not
+   dropped: its message's row is noted in `cache.db`'s `owed_renames` (migration 0014), which
+   the sync command says in a warning and the TUI logs. So are the changes a sync of the TUI's
+   had read when the app's quit stops it, and those a sync that has the lock is about to
+   rename, until it has. Nothing waits for the lock: whoever holds it next makes every rename
+   owed, of every account, each to the flags the cache holds then: a sync, the command's, the
+   TUI's sync job's or a watcher's, which looks after each folder sync, changes or none; or the
+   end of any of the TUI's jobs, on its thread, since it may be the one that held the vault, as
+   the read mark that opening a message sets (D21) does (`rename_owed()` in `tui/syncing.py`).
+   Each is let go once made, unless its row's flags changed since they were read, as when a
+   sync that the lock turned away meanwhile wrote them, which leaves it owed. One that can't be
+   made, as when its name is taken, is logged and let go; one whose server copy has gone, or
+   whose row holds no flags, renames nothing and is let go. The table is in `cache.db`, so owed
+   renames outlast a quit, and the next run's first sync makes them; a `cache.db` deleted takes
+   them with it, as it takes the rest of sync's state, and `doctor` compares no name with its
+   flags. The files' bytes, and what `vault.db` records of them, stay as they were either way.
 9. **Live updates.** While the TUI is open, `core/live.py` watches each account on its
    background connection (§5.7) with `IDLE` (RFC 2177), in INBOX, or in All Mail on Gmail, where
    INBOX is a view of it. When the server reports a change there (`EXISTS`, `EXPUNGE`,
    `VANISHED` or `FETCH`), even one it reported during an earlier command, the watcher syncs that
    folder alone, holding the account's lock, renames the vault files of the flag changes it read
-   before it lets the lock go (step 8a, #400), and waits again; it syncs the folder as it starts
+   before it lets the lock go (step 8a, #400, #420), then waits; it syncs the folder as it starts
    and after each reconnection, too, since `IDLE` never reports what the folder held when it was
    opened. After a sweep, it syncs the folder only if the `EXAMINE` that opens it again reports a
    UIDVALIDITY, UIDNEXT, EXISTS or HIGHESTMODSEQ other than the folder's row in the cache, so a
@@ -1560,7 +1579,9 @@ message from a label folder only removes the label, so the mail stays in All Mai
   the mark. It waits for the lock for a message with no vault file too: an archive under the
   lock may be writing that message's file, named for the flags its own fetch read, and a store
   without the lock could land after that fetch, leaving the name without `S`, which the next
-  sync, reading the write's own change back (#306), wouldn't put right (D2).
+  sync, reading the write's own change back (#306), wouldn't put right (D2). A sync whose
+  renames for flags find the lock held owes them, and whoever finds it free next makes them, on
+  its own thread, the end of the TUI's job that held it included (§5.5, step 8a, #420).
 - **The UI thread never touches the network or the disk.** Network and disk writes run in Textual
   thread workers, and the watchers' on their threads (above). The TUI's reads of SQLite run on a
   data thread of its own (`tui/data.py`, one thread worker with one connection), since an
@@ -1777,7 +1798,9 @@ message from a label folder only removes the label, so the mail stays in All Mai
   an archive stops its indexing for search too, after the batch in hand, and the next search
   indexes what was left. After a complete sweep, the TUI's sync marks renumbered folders,
   links archived mail by its bytes, then records what left the server, as the sync command
-  does (§5.5). #9's writes and #13's live updates are jobs too.
+  does (§5.5). #9's writes and #13's live updates are jobs too. As each job's body ends, on
+  its thread, it makes the renames of vault files that a busy vault left owed, if the vault is
+  free then (§5.5, step 8a, #420).
 - **Settings** (`,`) show the config file, the vault and the app data, and the accounts. The
   add-account screen has the presets and `account add`'s fields and defaults; its connection
   test, through the read-only session, logs in with the password typed and saves nothing. The

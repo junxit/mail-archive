@@ -1103,6 +1103,39 @@ def test_the_cache_vault_gmail_threads_migration_keeps_every_body_up_and_down(
     assert_consistent(blank)
 
 
+def test_the_owed_renames_migration_makes_a_table_whose_rows_go_with_their_messages(
+    blank: sqlite3.Connection,
+) -> None:
+    """The cache migration for renames owed (#420) makes owed_renames: at most one row for each
+    header cache row whose vault file owes a rename, which goes with that row. Its Down section
+    drops it, and the cache's rows stay both ways."""
+    migrations = load_migrations(CACHE)
+    number = numbered(CACHE, "owed_renames")
+    migrate(blank, migrations, number - 1)
+    blank.execute("INSERT INTO accounts (id, last_complete_sweep) VALUES ('work', 1)")
+    blank.execute(FOLDER, (1, "INBOX", 7))
+    blank.execute(HEADER_ROW, (10, 1, 1))
+    blank.execute(HEADER_ROW, (11, 1, 2))
+    rows = blank.execute("SELECT * FROM server_messages ORDER BY id").fetchall()
+
+    migrate(blank, migrations, number)
+
+    blank.execute("INSERT INTO owed_renames (message) VALUES (10), (11)")
+    for message in (10, 99):  # Owed already, and a row the cache doesn't have.
+        with pytest.raises(sqlite3.IntegrityError):
+            blank.execute("INSERT INTO owed_renames (message) VALUES (?)", (message,))
+    blank.execute("DELETE FROM server_messages WHERE id = 10")
+    assert blank.execute("SELECT message FROM owed_renames").fetchall() == [(11,)]
+    assert blank.execute("SELECT * FROM server_messages ORDER BY id").fetchall() == rows[1:]
+    assert_consistent(blank)
+
+    migrate(blank, migrations, number - 1)
+
+    assert "owed_renames" not in {name for kind, name, _ in schema(blank) if kind == "table"}
+    assert blank.execute("SELECT * FROM server_messages ORDER BY id").fetchall() == rows[1:]
+    assert_consistent(blank)
+
+
 def test_opening_again_changes_nothing(tmp_path: Path) -> None:
     """A migrated database is left alone, with no write lock taken."""
     connect(tmp_path / "cache.db", CACHE).close()

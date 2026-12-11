@@ -64,13 +64,13 @@ Typical usage example:
 import json
 import logging
 import sqlite3
-from collections.abc import Collection, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 
 from mail_archive.core import bin as vault_bin
 from mail_archive.core.body_cache import BodyCache
-from mail_archive.core.db import transaction
+from mail_archive.core.db import cache_transaction, transaction
 from mail_archive.core.imap import (
     ImapCommandError,
     ImapError,
@@ -87,6 +87,7 @@ from mail_archive.core.vault import (
     Renamed,
     Vault,
     VaultError,
+    VaultGone,
     encode_segment,
     find_vault_folder,
     flag_letters,
@@ -909,42 +910,247 @@ def flags_for_vault(
     cache: sqlite3.Connection,
     account: str,
     changes: Iterable[tuple[str, int, int, Iterable[str]]],
+    *,
+    stopping: Callable[[], bool] | None = None,
 ) -> tuple[Renamed, ...]:
-    """Rename vault files for flag changes a sync found, such as ones made in webmail (D2, #9).
+    """Rename vault files for flag changes a sync found, such as ones made in webmail (D2, #9),
+    and make every rename owed since the vault's lock turned one away (#420).
 
-    The caller holds the vault's lock. A file that can't be renamed is logged and left, as in
-    a write's own rename.
+    The caller holds the vault's lock, as the sync command, the TUI's sync job and each
+    live-updates watcher do once they have it, and as each of the TUI's jobs does as it ends.
+    The changes are noted as owed first (:func:`owe_renames`), so that one this doesn't get to
+    stays owed, then every owed rename is made (:func:`_make_owed`): each file takes the flags
+    the header cache holds for its message now, not the flags the sync read, so that no rename
+    puts back flags older than the cache's, such as those a write of the app's own changed
+    since, under the same lock. A file that can't be renamed is logged and left, as in a
+    write's own rename.
 
     Args:
         vault: The vault.
         vault_db: ``vault.db``.
         cache: The header cache, with ``vault.db`` attached, which says which copy has a file.
+        account: The account id of ``changes``.
+        changes: ``(folder, uidvalidity, uid, flags)`` for each message whose flags a sync
+            changed; the flags it read aren't used. Empty to make only the renames owed.
+        stopping: Says whether to stop between two renames, leaving the rest owed, as the TUI's
+            jobs do when asked to; None never stops.
+
+    Returns:
+        What was renamed, of every account.
+
+    Raises:
+        VaultGone: If the vault's directory or its marker is gone; the renames not made stay
+            owed.
+        sqlite3.Error: If the header cache can't be read or written.
+    """
+    owe_renames(cache, account, changes)
+    return _make_owed(vault, vault_db, cache, stopping)
+
+
+# --- Renames owed (#420) ------------------------------------------------------------------------
+
+#: How many renames are noted as owed, or let go of once made, in one transaction of the header
+#: cache, so that a big flag change, as webmail's "mark all read", holds its write lock no longer
+#: at a time than a batch of a sync's flags does.
+OWED_BATCH = 500
+
+#: How many times a holder of the vault's lock reads what is owed and makes it: the renames
+#: owed as it starts, then those owed by the syncs its hold turned away meanwhile, and so on.
+_PASSES = 3
+
+#: Every rename owed, by header cache row.
+_OWED = "SELECT message FROM owed_renames ORDER BY message"
+
+#: Notes that one message's vault file owes a rename for its flags, by its header cache row.
+_OWE = """INSERT INTO owed_renames (message)
+SELECT s.id FROM server_messages s JOIN folders f ON f.id = s.folder_id
+WHERE f.account = :account AND f.name = :folder AND s.uidvalidity = :uidvalidity
+    AND s.uid = :uid
+ON CONFLICT (message) DO NOTHING"""
+
+#: What an owed rename needs of its row: the account and the numbers the message's vault file
+#: was named for, its flags now, and whether they count: the server still has the message, and
+#: its row holds flags, as a minimal row doesn't (docs/PLAN.md §5.5, step 3).
+_OWED_ROW = """SELECT s.account, f.name, s.uidvalidity, s.uid, s.flags,
+    s.present = 1 AND s.unreadable_headers = 0
+FROM server_messages s JOIN folders f ON f.id = s.folder_id WHERE s.id = ?"""
+
+#: Lets an owed rename go once it is made, unless its row's flags changed since they were read:
+#: a sync that wrote newer ones meanwhile found the vault busy, and the rename is owed again.
+_MADE = """DELETE FROM owed_renames WHERE message = :message
+    AND (SELECT flags FROM server_messages WHERE id = :message) IS :flags"""
+
+
+def owe_renames(
+    cache: sqlite3.Connection,
+    account: str,
+    changes: Iterable[tuple[str, int, int, Iterable[str]]],
+) -> None:
+    """Note that the vault files of some messages owe a rename for their flags (D2, #420).
+
+    A sync notes the flag changes it read so when another command holds the vault's lock, which
+    it never waits for: once the cache holds a change, no later sync finds it changed, so the
+    rename would otherwise never be made. :func:`flags_for_vault` notes them too, before it
+    makes them, so that one it doesn't get to, as the TUI quits, stays owed. Whoever holds the
+    lock next makes them, to the flags the cache holds then. A message the cache has no row of,
+    or owes a rename already, adds nothing. Only ``cache.db`` is locked, a batch at a time.
+
+    Args:
+        cache: The header cache, ``vault.db`` attached or not.
         account: The account id.
-        changes: ``(folder, uidvalidity, uid, flags)`` for each message whose flags changed.
+        changes: ``(folder, uidvalidity, uid, flags)`` for each message whose flags a sync
+            changed; the flags aren't used.
+
+    Raises:
+        sqlite3.Error: If the header cache can't be written.
+    """
+    values = [
+        {"account": account, "folder": folder, "uidvalidity": uidvalidity, "uid": uid}
+        for folder, uidvalidity, uid, _ in changes
+    ]
+    for start in range(0, len(values), OWED_BATCH):
+        with cache_transaction(cache):
+            cache.executemany(_OWE, values[start : start + OWED_BATCH])
+
+
+def renames_owed(cache: sqlite3.Connection) -> bool:
+    """Say whether any vault file owes a rename for its flags (#420), reading the header cache
+    alone, with no lock: so that a sync, or a job's end, takes the vault's lock only when there
+    is something to rename.
+
+    Args:
+        cache: The header cache.
+
+    Returns:
+        True if any does, of any account.
+    """
+    return cache.execute("SELECT 1 FROM owed_renames LIMIT 1").fetchone() is not None
+
+
+def _make_owed(
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+    cache: sqlite3.Connection,
+    stopping: Callable[[], bool] | None,
+) -> tuple[Renamed, ...]:
+    """Make every rename owed, of every account, each to the flags the header cache holds for
+    its message now, read just before it (D2, #420).
+
+    Each is the file whose flags follow the message's server copy: the one its folder,
+    UIDVALIDITY and UID were archived under (:data:`_OWN_FILE`), so a file standing for copies
+    in other folders keeps its first folder's flags. It is renamed only while the server still
+    has that copy and its row holds flags; once the copy has gone, only the user's own actions
+    change the name (D2). A rename never replaces a file and never touches its bytes
+    (:func:`~mail_archive.core.vault.rename_for_flags`). One that fails, as when its name is
+    taken, is logged and let go, as a write's own rename is. The rest are let go once made, a
+    batch at a time, unless their rows' flags changed since they were read: those stay owed.
+
+    A pass makes what is owed as it starts; while it holds the vault, a sync it turns away owes
+    more, or writes newer flags for what it made, so another pass follows for those, up to
+    :data:`_PASSES` in all, before the lock goes.
+
+    Args:
+        vault: The vault, whose lock the caller holds.
+        vault_db: ``vault.db``.
+        cache: The header cache, with ``vault.db`` attached.
+        stopping: Says whether to stop between two renames, leaving the rest owed; None never
+            stops.
 
     Returns:
         What was renamed.
+
+    Raises:
+        VaultGone: If the vault's directory or its marker is gone; the renames not made stay
+            owed.
+        sqlite3.Error: If the header cache can't be read or written.
     """
     done: list[Renamed] = []
-    for folder, uidvalidity, uid, flags in changes:
-        values = {
-            "account": account,
-            "folder": folder,
-            "uidvalidity": uidvalidity,
-            "uid": uid,
-            "gm_msgid": None,
-        }
-        own = cache.execute(_OWN_FILE, values).fetchone()
-        if own is None:
-            continue
-        try:
-            renamed = rename_for_flags(vault, vault_db, own[0], flags)
-        except (VaultError, OSError, sqlite3.Error) as error:
-            logger.warning("couldn't rename the vault file of message %d: %s", own[0], error)
-            continue
-        if renamed is not None:
-            done.append(renamed)
+    made: list[dict[str, object]] = []
+    try:
+        for _ in range(_PASSES):
+            _let_go(cache, made)  # So that this pass reads only what is still owed.
+            made = []
+            owed = [message for (message,) in cache.execute(_OWED)]
+            if not owed:
+                break
+            for message in owed:
+                if stopping is not None and stopping():
+                    return tuple(done)
+                row = cache.execute(_OWED_ROW, (message,)).fetchone()
+                if row is None:  # Gone with its row, since it was read.
+                    continue
+                account, folder, uidvalidity, uid, flags, held = row
+                if held:
+                    renamed = _rename_owed(
+                        vault, vault_db, cache, account, folder, uidvalidity, uid, flags
+                    )
+                    if renamed is not None:
+                        done.append(renamed)
+                made.append({"message": message, "flags": flags})
+                if len(made) >= OWED_BATCH:
+                    _let_go(cache, made)
+                    made = []
+    finally:
+        _let_go(cache, made)
     return tuple(done)
+
+
+def _rename_owed(
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+    cache: sqlite3.Connection,
+    account: str,
+    folder: str,
+    uidvalidity: int,
+    uid: int,
+    flags: str,
+) -> Renamed | None:
+    """Rename the vault file whose flags follow one server copy to the flags its row holds.
+
+    Args:
+        vault: The vault.
+        vault_db: ``vault.db``.
+        cache: The header cache, with ``vault.db`` attached.
+        account: The copy's account.
+        folder: Its folder, as the server lists it.
+        uidvalidity: The folder's UIDVALIDITY.
+        uid: The copy's UID.
+        flags: Its flags, as its row holds them: a JSON array.
+
+    Returns:
+        What was renamed, or None when the copy has no file of its own, or it couldn't be
+        renamed, which is logged.
+
+    Raises:
+        VaultGone: If the vault's directory or its marker is gone.
+    """
+    values = {"account": account, "folder": folder, "uidvalidity": uidvalidity, "uid": uid}
+    own = cache.execute(_OWN_FILE, values).fetchone()
+    if own is None:
+        return None
+    try:
+        return rename_for_flags(vault, vault_db, own[0], _flags(flags))
+    except VaultGone:
+        raise
+    except (VaultError, OSError, sqlite3.Error) as error:
+        logger.warning("couldn't rename the vault file of message %d: %s", own[0], error)
+        return None
+
+
+def _let_go(cache: sqlite3.Connection, made: Sequence[Mapping[str, object]]) -> None:
+    """Let go of the renames made, but those whose rows' flags changed since they were read.
+
+    Args:
+        cache: The header cache, ``vault.db`` attached or not: only ``cache.db`` is locked.
+        made: ``{"message": row, "flags": the flags read}`` for each.
+
+    Raises:
+        sqlite3.Error: If the header cache can't be written.
+    """
+    if not made:
+        return
+    with cache_transaction(cache):
+        cache.executemany(_MADE, made)
 
 
 # --- Moving -------------------------------------------------------------------------------------
