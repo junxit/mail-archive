@@ -160,11 +160,11 @@ wheels = [
 
 [[package]]
 name = "filelock"
-version = "4.3.2"
+version = "4.3.3"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/b2/de/99f4266dc2b97503fe35af46d4bf54ea4d434bc322992103145c9de7da95/filelock-4.3.2.tar.gz", hash = "sha256:4f0a21c70447782453c06bb20a9863ee385ead1abaef22049af79289496851b3", size = 744182, upload-time = "2026-11-27T22:58:32.45Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/40/b8/a74f3f881abc18a1c5a79db682eeaef2913703dc9c1b7abb39b880285f5b/filelock-4.3.3.tar.gz", hash = "sha256:91d2427a74e2a5e78a1c94fc348dc8803b5f3f64dc5d6e6bab10bad29278650f", size = 746439, upload-time = "2026-12-04T18:20:48.789Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/d7/4f/6429bb372197194e65bb33885cd112c7008c2b9cf7496285874aa274e506/filelock-4.3.2-py3-none-any.whl", hash = "sha256:02a8801bc6b2a80921bf3d7895c63084d53bae2a3c86783adce5ae2b89a1825b", size = 244905, upload-time = "2026-11-27T22:58:31.01Z" },
+    { url = "https://files.pythonhosted.org/packages/89/27/26e0ff3ad56081f0b33527ca308ff7ca75bbb6783013f63ba4f1f6cfa894/filelock-4.3.3-py3-none-any.whl", hash = "sha256:a03c1dac54ffe24bd0e8478b37aa19d8f89186a9ccc90e2acac88ad809deb3b3", size = 245561, upload-time = "2026-12-04T18:20:47.249Z" },
 ]
 
 [[package]]
@@ -196,15 +196,15 @@ wheels = [
 
 [[package]]
 name = "inscriptis"
-version = "2.7.7"
+version = "2.8.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "lxml" },
     { name = "requests" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/20/a1/5d24cf6443a7bd0233a72de98bef624856970ddb3849fdc27751de0f0678/inscriptis-2.7.7.tar.gz", hash = "sha256:d98d6a2e06dbc21f087a6938efa59fb5746483c0e4ee2174a93936633c5fab2d", size = 1599339, upload-time = "2026-11-19T13:15:03.267Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/ee/0e/1d3ede678d5db80fc353a4c8de687fb3217f3439643d2afcbfbd6368f328/inscriptis-2.8.0.tar.gz", hash = "sha256:a4e0b4a69f991fc829e97f377a4429fe14b39cc7232a9e3a8720581879600a80", size = 1606249, upload-time = "2026-12-04T11:40:27.179Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/6d/87/f6f09fa45808a22ebcd3cdd4580098c3a001a2f050cf1455b17189a698d3/inscriptis-2.7.7-py3-none-any.whl", hash = "sha256:3937b9dee5df4386e3873639c64aa63684559e28551dba1e1faedc4f67308128", size = 48210, upload-time = "2026-11-19T13:15:01.336Z" },
+    { url = "https://files.pythonhosted.org/packages/8c/81/fbdad0ce2c381b5e5bf9ee2fa3d096024e36d1251007d87825aa9d5ed5fe/inscriptis-2.8.0-py3-none-any.whl", hash = "sha256:14b6e1e3152ff5e5278d98696e30ca23c933b94f0c17a24bfa912d3ee1879b4b", size = 49441, upload-time = "2026-12-04T11:40:25.093Z" },
 ]
 
 [[package]]
@@ -352,9 +352,9 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "dnspython", specifier = "==2.9.2" },
-    { name = "filelock", specifier = "==4.3.2" },
+    { name = "filelock", specifier = "==4.3.3" },
     { name = "imapclient", specifier = "==4.3.0" },
-    { name = "inscriptis", specifier = "==2.7.7" },
+    { name = "inscriptis", specifier = "==2.8.0" },
     { name = "keyring", specifier = "==25.7.0" },
     { name = "platformdirs", specifier = "==4.14.9" },
     { name = "pytest", marker = "extra == 'dev'", specifier = "==9.2.0" },
