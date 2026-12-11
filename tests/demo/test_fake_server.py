@@ -54,6 +54,7 @@ WRITE_CALLS: dict[str, Callable[[WritableSession], object]] = {
     "store_flags": lambda session: session.store_flags([1], ["\\Seen"], add=True),
     "store_labels": lambda session: session.store_labels([1], ["Receipts"], add=True),
     "move": lambda session: session.move([1], "Trash"),
+    "expunge": lambda session: session.expunge([1]),
     "append": lambda session: session.append("INBOX", note(9), internal_date=WHEN),
 }
 

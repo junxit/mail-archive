@@ -3652,7 +3652,7 @@ def run_archive_delete(
         OSError: If the vault can't be written at all.
         sqlite3.Error: If ``vault.db`` can't be written otherwise.
     """
-    refuse_writable(session, "archive & delete's archive steps")
+    refuse_writable(session, "an archive & delete's archive step")
     if plan.job is None:
         raise ValueError("the plan has no job: there was nothing to delete")
     try:
