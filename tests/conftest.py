@@ -102,6 +102,7 @@ def pytest_sessionfinish() -> Generator[None, object, object]:
 
 
 #: How long a test of each test file takes on CI's runner, which ``--shard`` deals files out by.
+#: ``tests/durations.py`` makes it from CI's runs (#426).
 DURATIONS = Path(__file__).with_name("durations.toml")
 
 

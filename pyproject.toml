@@ -73,6 +73,10 @@ markers = [
 ]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
+# A run keeps only its failed tests' temporary directories: a passing test's tmp_path, where
+# many TUI tests copy the demo mailbox, goes as the test ends. -o tmp_path_retention_policy=all
+# keeps them all, for a run that needs them (#426).
+tmp_path_retention_policy = "failed"
 
 [tool.ruff]
 line-length = 100
