@@ -2157,6 +2157,61 @@ def _list_at_destination(
     )
 
 
+def record_removed(
+    cache: sqlite3.Connection,
+    account: str,
+    folder: str,
+    uidvalidity: int,
+    gone: Mapping[int, tuple[int, int] | None],
+    *,
+    trash: str | None,
+) -> None:
+    """Write down in the header cache mail that archive & delete took off a folder (#14).
+
+    Each message's row leaves the folder's list, as after a move (:func:`_mark_moved`). In
+    trash mode, ``trash`` names the folder it went to: the row is written there too, under the
+    UIDVALIDITY and UID the server's ``COPYUID`` gave, so the vault copy reads "server copy in
+    Trash" at once (D9, invariant 3), and the account is marked dirty, as after any move
+    (:func:`_mark_written`), since a message the server named no copy of is somewhere no sweep
+    has found it yet. In expunge mode the message is gone, as ``UID SEARCH`` confirmed, so the
+    account isn't marked: its vault copy reads as only copy at once, while the account's last
+    complete sweep stands. Written twice, as after a crash, it changes nothing the second time.
+
+    Args:
+        cache: The header cache.
+        account: The account id.
+        folder: The folder the messages left, as sync lists it.
+        uidvalidity: Its UIDVALIDITY.
+        gone: Each message's UID there, with its Trash UIDVALIDITY and UID, where known.
+        trash: The Trash folder they went to, in trash mode; None in expunge mode.
+    """
+    with transaction(cache):
+        rows = cache.execute(
+            "SELECT s.id, s.uid FROM server_messages s JOIN folders f ON f.id = s.folder_id "
+            "WHERE s.account = ? AND f.name = ? AND s.uidvalidity = ? "
+            "AND s.uid IN (SELECT value FROM json_each(?))",
+            (account, folder, uidvalidity, json.dumps(sorted(gone))),
+        ).fetchall()
+        cache.executemany(
+            "UPDATE server_messages SET present = 0 WHERE id = ?", [(row,) for row, _ in rows]
+        )
+        if trash is None:
+            return
+        target = cache.execute(
+            "SELECT id FROM folders WHERE account = ? AND name = ?", (account, trash)
+        ).fetchone()
+        if target is not None:
+            cache.executemany(
+                _COPY_ROW,
+                [
+                    {"row": row, "folder_id": target[0], "uidvalidity": where[0], "uid": where[1]}
+                    for row, uid in rows
+                    if (where := gone.get(uid)) is not None
+                ],
+            )
+        _mark_written(cache, account)
+
+
 # --- Plain delete -------------------------------------------------------------------------------
 
 

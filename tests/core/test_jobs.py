@@ -1493,10 +1493,14 @@ def test_a_batch_of_the_journal_fits_vault_dbs_page_cache(
 
 
 def test_items_move_only_forward(vault_db: sqlite3.Connection) -> None:
-    """vault.db's triggers refuse a step back, a finished item moving, and a finished job."""
+    """vault.db's triggers refuse a step back, a finished item moving, and a finished job.
+
+    The job is an archive & delete one, the only kind whose items may be verified and deleted
+    (vault migration 0015).
+    """
     vault_db.execute(
         "INSERT INTO jobs (kind, account, params, created_at, updated_at) "
-        "VALUES ('archive', 'work', '{}', 1, 1)"
+        "VALUES ('archive-delete', 'work', '{}', 1, 1)"
     )
     vault_db.execute(
         "INSERT INTO job_items (job_id, folder, uidvalidity, uid, size, internal_date) "

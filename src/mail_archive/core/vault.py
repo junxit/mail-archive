@@ -2552,6 +2552,36 @@ def sha256_file(path: Path, *, size: int | None = None) -> str | None:
         return _sha256_of(descriptor, size)
 
 
+def sha256_on_disk(path: Path) -> str:
+    """Hash a vault file as the disk holds it, for archive & delete's check of a copy before it
+    deletes the server's (#14; D9, invariant 1).
+
+    A file found in the vault, rather than written by the run, may have pages in the system's
+    cache from an earlier read, and a plain re-read would check memory. So the read asks to go to
+    the disk, as a new file's re-read does (:meth:`FolderWriter.verify`): on Linux the file's
+    clean pages are dropped first (``POSIX_FADV_DONTNEED``); on macOS the descriptor reads with
+    ``F_NOCACHE``, which keeps the pages it reads out of the cache, though it can't evict pages
+    another reader brought in before. Each is a request a file system may refuse, which only
+    narrows the check. It reads through the one descriptor that found the file a regular one
+    (:func:`open_regular`), never through a symbolic link, and never waiting on a FIFO.
+
+    Args:
+        path: The file.
+
+    Returns:
+        Its sha256, in lowercase hex.
+
+    Raises:
+        NotRegularFile: If something other than a regular file is there.
+        OSError: If it can't be read, as when it isn't there.
+    """
+    with open_regular(path) as (descriptor, _):
+        _uncached(descriptor)
+        _drop_cached(descriptor)
+        with open(descriptor, "rb", buffering=0, closefd=False) as file:
+            return hashlib.file_digest(file, "sha256").hexdigest()
+
+
 def size_and_sha256(path: Path) -> tuple[int, str] | None:
     """Take a vault file's length and sha256 from the one descriptor that found it a regular
     file, never through a symbolic link, and never waiting on a FIFO (:func:`open_regular`).

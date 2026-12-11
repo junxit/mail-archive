@@ -102,20 +102,22 @@ import logging
 import sqlite3
 import threading
 from collections import defaultdict
-from collections.abc import Callable, Collection, Iterable, Iterator, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from enum import StrEnum
+from typing import Protocol
 
 from mail_archive.core.bin import RemovedMail, drop_removals, removed_mail
-from mail_archive.core.db import transaction
+from mail_archive.core.db import VAULT, load_migrations, migrate, transaction
 from mail_archive.core.imap import (
     ImapCommandError,
     ImapConnectionError,
     ImapSession,
     refuse_writable,
 )
-from mail_archive.core.models import RawMessage
+from mail_archive.core.models import RawMessage, SelectInfo
 from mail_archive.core.text import safe_line
 from mail_archive.core.vault import (
     CachedFolder,
@@ -137,6 +139,7 @@ from mail_archive.core.vault import (
     message_file_name,
     message_id_of,
     parse_file_name,
+    sha256_on_disk,
     vault_folder,
     vault_identity,
 )
@@ -193,7 +196,13 @@ class ItemState(StrEnum):
     """Where an item is. It moves only forward, in this order; the last three end it.
 
     Archiving takes an item from PENDING to DONE in one step, once its file is written,
-    verified and recorded. The states between are for #14's delete steps.
+    verified and recorded. Archive & delete (#14) takes it through the states between: WRITTEN
+    once its message's copy is in the vault and recorded, VERIFIED once that file is checked
+    against the disk in the job, DELETED once ``UID SEARCH`` shows the server removed it, and
+    DONE once that is written down. Nothing writes FETCHED: fetched bytes are held in memory
+    only, so a crash loses them, and the item, still PENDING, is fetched again. ``vault.db``'s
+    triggers let an item reach DELETED only from VERIFIED, and only in an archive & delete job
+    (vault migration 0015).
     """
 
     PENDING = "pending"
@@ -204,6 +213,19 @@ class ItemState(StrEnum):
     DONE = "done"
     FAILED = "failed"
     SKIPPED = "skipped"
+
+
+#: The states in which an item's message has a copy in the vault that the item links it to.
+_IN_THE_VAULT = (ItemState.WRITTEN, ItemState.VERIFIED, ItemState.DELETED, ItemState.DONE)
+
+#: The states an archive & delete item hasn't ended in.
+_OPEN = (
+    ItemState.PENDING,
+    ItemState.FETCHED,
+    ItemState.WRITTEN,
+    ItemState.VERIFIED,
+    ItemState.DELETED,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -324,8 +346,13 @@ class FolderCounts:
         archived: Messages saved to the vault, a file an interrupted run wrote included.
         already: Messages found already in the vault.
         skipped: Messages left alone: gone from the server, or renumbered by a UIDVALIDITY change.
-        failed: Messages that couldn't be saved.
+        failed: Messages that couldn't be saved; for archive & delete, those that couldn't be
+            saved, verified or deleted.
         bytes: The size of the files saved.
+        deleted: Archive & delete's alone: messages taken off the server, to its Trash or
+            expunged, once their vault copies were verified (#14).
+        in_trash: Archive & delete's alone, in trash mode: messages of the Trash folder itself,
+            archived and verified, and left where a delete would have put them.
     """
 
     archived: int = 0
@@ -333,6 +360,8 @@ class FolderCounts:
     skipped: int = 0
     failed: int = 0
     bytes: int = 0
+    deleted: int = 0
+    in_trash: int = 0
 
 
 @dataclass(slots=True)
@@ -508,13 +537,15 @@ class _Archived:
                 (account,),
             ).fetchall()
         )
+        # An archive & delete item links its message to its copy from WRITTEN on (#14).
         self._by_job = {
             (_segments_key(name, delimiter), uidvalidity, uid): message
             for name, delimiter, uidvalidity, uid, message in vault_db.execute(
                 "SELECT i.folder, i.delimiter, i.uidvalidity, i.uid, i.message FROM job_items i "
                 "JOIN jobs j ON j.id = i.job_id JOIN messages m ON m.id = i.message "
-                "WHERE j.account = ? AND i.state = ? AND m.missing_since IS NULL",
-                (account, ItemState.DONE),
+                "WHERE j.account = ? AND i.state IN (SELECT value FROM json_each(?)) "
+                "AND m.missing_since IS NULL",
+                (account, json.dumps(_IN_THE_VAULT)),
             )
         }
 
@@ -581,13 +612,16 @@ class _Selection:
 
     Attributes:
         matched: How many messages it matched, in the vault or not.
-        candidates: The ones not in the vault, to archive.
+        candidates: The ones to work on: those not in the vault, for an archive; for archive &
+            delete, those in the vault too.
         removed: How many it left out because the user had removed them from the vault (#124).
+        in_vault: How many of the candidates are in the vault already: archive & delete's alone.
     """
 
     matched: int = 0
     candidates: list[_Candidate] = field(default_factory=list)
     removed: int = 0
+    in_vault: int = 0
 
 
 def start_archive(
@@ -789,15 +823,16 @@ def _journal(vault_db: sqlite3.Connection, job_id: int, candidates: Sequence[_Ca
     )
 
 
-def _planned(
+def _planned[P: (ArchivePlan, DeletePlan)](
     vault_db: sqlite3.Connection,
     job_id: int,
     now: int,
-    idle: ArchivePlan,
+    idle: P,
     *,
     resumed: bool,
     added: int,
-) -> ArchivePlan:
+    open_states: Sequence[ItemState] = (ItemState.PENDING,),
+) -> P:
     """Finish a plan once its job's items are journaled, in the transaction of the last of them.
 
     Args:
@@ -807,14 +842,16 @@ def _planned(
         idle: The plan with no job to run, as its selection found it.
         resumed: Whether the job is an active one resumed, rather than a new one.
         added: How many items were journaled now.
+        open_states: The states an item of the job hasn't ended in.
 
     Returns:
-        The plan with the job; or, when none of its items is pending, without it, the job done.
+        The plan with the job; or, when none of its items is open, without it, the job done.
     """
     vault_db.execute("UPDATE jobs SET updated_at = ? WHERE id = ?", (now, job_id))
     pending, pending_bytes = vault_db.execute(
-        "SELECT count(*), coalesce(sum(size), 0) FROM job_items WHERE job_id = ? AND state = ?",
-        (job_id, ItemState.PENDING),
+        "SELECT count(*), coalesce(sum(size), 0) FROM job_items WHERE job_id = ? "
+        "AND state IN (SELECT value FROM json_each(?))",
+        (job_id, json.dumps(open_states)),
     ).fetchone()
     if not pending:
         # Every item has ended, as when a run stopped after its last batch: it is done.
@@ -1127,13 +1164,16 @@ def _select(
     params: dict[str, object],
     archived: _Archived,
     removed: RemovedMail,
+    *,
+    archived_too: bool = False,
 ) -> _Selection:
     """Find the cached messages that match a selection, and which of them aren't in the vault.
 
     Mail the user has removed from the vault is left out, since the server still has it: the
     cache lists only what the last sync found there (#124). An archive by hand has taken back
     the removals of the mail it names already (:func:`_take_back`), so nothing of it is left
-    out here.
+    out here. Archive & delete never takes them back, so it never deletes such mail: it gets no
+    vault copy verified in the job (D9, invariant 1).
 
     Args:
         cache: The header cache.
@@ -1141,9 +1181,11 @@ def _select(
         params: The selection.
         archived: What the vault holds of the account.
         removed: What the user has removed from the account's vault.
+        archived_too: Whether the messages in the vault are candidates too, as archive &
+            delete's are, whose copies it checks before deleting them.
 
     Returns:
-        What it matched: the messages to archive, by folder and UID.
+        What it matched: the messages to work on, by folder and UID.
     """
     ids = params.get("ids")
     rows = cache.execute(
@@ -1182,14 +1224,15 @@ def _select(
             candidate.uid,
             candidate.gm_msgid,
         )
-        if row is not None:
+        if row is not None and not archived_too:
             continue
         if candidate.gm_msgid is not None:
             if candidate.gm_msgid in gmail_ids:
                 continue  # Once per X-GM-MSGID, even within the selection.
             gmail_ids.add(candidate.gm_msgid)
         if (
-            removed.removal(
+            row is None
+            and removed.removal(
                 candidate.folder,
                 candidate.delimiter,
                 candidate.uidvalidity,
@@ -1200,6 +1243,8 @@ def _select(
         ):
             selection.removed += 1  # Removed from the vault, and still on the server (#124).
             continue
+        if row is not None:
+            selection.in_vault += 1
         selection.candidates.append(candidate)
     return selection
 
@@ -1989,7 +2034,16 @@ def _store(
 
 
 class _ArchiveRun:
-    """One run of an archive job: its folders, one after another, batch by batch."""
+    """One run of an archive job: its folders, one after another, batch by batch.
+
+    Attributes:
+        archived_state: The state an item ends the archive steps in, once its message is in the
+            vault: DONE for an archive; WRITTEN for archive & delete, whose own steps follow.
+        open_states: The states an item of the job hasn't ended in, while the job has more to do.
+    """
+
+    archived_state = ItemState.DONE
+    open_states: tuple[ItemState, ...] = (ItemState.PENDING,)
 
     def __init__(
         self,
@@ -2041,7 +2095,7 @@ class _ArchiveRun:
         Returns:
             What the run did.
         """
-        items = pending_items(self.db, self.job)
+        items = self._items()
         self.result.total = len(items)
         groups = itertools.groupby(items, key=lambda item: (item.folder, item.delimiter))
         try:
@@ -2062,6 +2116,14 @@ class _ArchiveRun:
         self._finish()
         return self.result
 
+    def _items(self) -> list[Item]:
+        """List the items this run works on.
+
+        Returns:
+            The job's pending items, by folder and UID.
+        """
+        return pending_items(self.db, self.job)
+
     def _cancelled(self) -> bool:
         """Say whether the run was asked to stop.
 
@@ -2071,14 +2133,15 @@ class _ArchiveRun:
         return self.cancel is not None and self.cancel.is_set()
 
     def _finish(self) -> None:
-        """End the job: done once no item is pending, cancelled if asked, else left active.
+        """End the job: done once no item is open, cancelled if asked, else left active.
 
         A job whose last batch ended every item is done, even if a cancel came during it.
         """
         now = int(self.clock().timestamp())
         (pending,) = self.db.execute(
-            "SELECT count(*) FROM job_items WHERE job_id = ? AND state = ?",
-            (self.job.id, ItemState.PENDING),
+            "SELECT count(*) FROM job_items WHERE job_id = ? "
+            "AND state IN (SELECT value FROM json_each(?))",
+            (self.job.id, json.dumps(self.open_states)),
         ).fetchone()
         if not pending:
             state = JobState.DONE
@@ -2135,37 +2198,10 @@ class _ArchiveRun:
             OSError: If the vault can't be written at all.
         """
         counts = self.result.folders.setdefault(folder, FolderCounts())
-        _check_vault(self.vault)
-        try:
-            place = vault_folder(
-                self.db, self.vault, self.job.account, folder, delimiter, server=self.server
-            )
-            writer = FolderWriter(self.vault, place)
-        except VaultGone:
-            raise
-        except (ValueError, VaultError) as error:
-            self._end_all(folder, items, ItemState.FAILED, str(error), counts)
+        opened = self._open_folder(folder, delimiter, items, counts)
+        if opened is None:
             return
-        except OSError as error:
-            self._stop_if_vault_wide(error)
-            reason = f"its directory in the vault can't be made: {_why(error)}"
-            self._end_all(folder, items, ItemState.FAILED, reason, counts)
-            return
-        except sqlite3.Error as error:
-            _check_vault(self.vault, error)  # The drive pulled since the check above.
-            raise
-        self.result.temporary_removed += writer.removed
-        self.result.temporary_kept += [
-            path.relative_to(self.vault.root).as_posix() for path in writer.kept
-        ]
-        here = _Place(folder, place, writer, counts, writer.files())
-        try:
-            select = self.session.examine(folder)
-        except ImapCommandError as error:
-            self._end_all(
-                folder, items, ItemState.FAILED, f"the server won't open it: {error}", counts
-            )
-            return
+        here, select = opened
         renumbered = [item for item in items if item.uidvalidity != select.uidvalidity]
         if renumbered:
             self._renumbered(here, renumbered, select.uidvalidity)
@@ -2187,6 +2223,59 @@ class _ArchiveRun:
             counts.skipped,
             counts.failed,
         )
+
+    def _open_folder(
+        self, folder: str, delimiter: str | None, items: list[Item], counts: FolderCounts
+    ) -> tuple[_Place, SelectInfo] | None:
+        """Get a folder ready: its directory in the vault, its writer, and ``EXAMINE``.
+
+        Args:
+            folder: The folder.
+            delimiter: Its hierarchy delimiter.
+            items: Its items, which fail together if it can't be got ready.
+            counts: The folder's counts.
+
+        Returns:
+            The folder as the run works on it, and what ``EXAMINE`` said; or None, once the
+            items have failed.
+
+        Raises:
+            ImapConnectionError: If the connection is lost.
+            VaultGone: If the vault's directory is gone.
+            OSError: If the vault can't be written at all.
+        """
+        _check_vault(self.vault)
+        try:
+            place = vault_folder(
+                self.db, self.vault, self.job.account, folder, delimiter, server=self.server
+            )
+            writer = FolderWriter(self.vault, place)
+        except VaultGone:
+            raise
+        except (ValueError, VaultError) as error:
+            self._end_all(folder, items, ItemState.FAILED, str(error), counts)
+            return None
+        except OSError as error:
+            self._stop_if_vault_wide(error)
+            reason = f"its directory in the vault can't be made: {_why(error)}"
+            self._end_all(folder, items, ItemState.FAILED, reason, counts)
+            return None
+        except sqlite3.Error as error:
+            _check_vault(self.vault, error)  # The drive pulled since the check above.
+            raise
+        self.result.temporary_removed += writer.removed
+        self.result.temporary_kept += [
+            path.relative_to(self.vault.root).as_posix() for path in writer.kept
+        ]
+        here = _Place(folder, place, writer, counts, writer.files())
+        try:
+            select = self.session.examine(folder)
+        except ImapCommandError as error:
+            self._end_all(
+                folder, items, ItemState.FAILED, f"the server won't open it: {error}", counts
+            )
+            return None
+        return here, select
 
     def _renumbered(self, here: _Place, items: list[Item], uidvalidity: int) -> None:
         """End the items of a folder renumbered since they were journaled, recording any a
@@ -2755,9 +2844,13 @@ class _ArchiveRun:
                             labels=item.labels,
                             gm_thrid=item.gm_thrid,
                         )
+                    # In the vault: done for an archive, or ready for archive & delete's own steps.
+                    state = (
+                        self.archived_state if outcome.state is ItemState.DONE else outcome.state
+                    )
                     self.db.execute(
                         "UPDATE job_items SET state = ?, message = ?, error = ? WHERE id = ?",
-                        (outcome.state, outcome.message, outcome.reason, item.id),
+                        (state, outcome.message, outcome.reason, item.id),
                     )
                     recorded[item.id] = outcome
                     tally.append((item, outcome))
@@ -2894,6 +2987,1121 @@ class _ArchiveRun:
             self.progress(
                 ArchiveProgress(self.job.id, self.job.account, folder, self.done, self.result.total)
             )
+
+
+# --- Archive & delete (#14) -------------------------------------------------------------------
+
+#: The kind of an archive & delete job (#14): archive, verify, then take off the server.
+ARCHIVE_DELETE = "archive-delete"
+
+#: Where archive & delete puts server copies, by default (``server_delete``, D10): in the
+#: server's Trash, where they still count as on the server (D9, invariant 3).
+TRASH = "trash"
+
+#: Or expunged for good, by ``UID STORE \\Deleted`` and ``UID EXPUNGE``, as an account may opt in.
+EXPUNGE = "expunge"
+
+#: How archive & delete checks a vault copy before deleting its message: the file re-read from
+#: the disk and hashed, always.
+HASH = "hash"
+
+#: And, with ``--verify refetch``, the message fetched from the server again and compared too.
+REFETCH = "refetch"
+
+_NO_COPY = "its vault copy is gone, so it wasn't deleted from the server"
+_FILE_MISSING = (
+    "rebuild-index found its vault file missing, so it wasn't deleted from the server; run doctor"
+)
+_FILE_CHANGED = (
+    "its vault file doesn't hold the bytes archived any more, so it wasn't deleted from the "
+    "server; run doctor"
+)
+_NOT_SENT_AGAIN = "the server didn't send it again to compare, so it wasn't deleted"
+_SENT_OTHER = (
+    "the server sent other bytes than its vault file holds when fetched again, so it wasn't deleted"
+)
+_LEFT_FOLDER = "it had left the folder before the delete, so nothing was sent for it"
+_UNANSWERED = "the delete step said nothing of it, so it may still be on the server"
+_RENUMBERED_KEPT = (
+    "its folder was renumbered (a new UIDVALIDITY) since it was picked, so it is archived but "
+    "wasn't deleted: its UID may now name another message; sync, then archive & delete again"
+)
+
+
+@dataclass(frozen=True, slots=True)
+class DeletePlan:
+    """What archive & delete found to do (#14): :func:`start_archive_delete`'s, which journals
+    it, or :func:`plan_archive_delete`'s, its dry run, which journals nothing.
+
+    Attributes:
+        job: The job to run; None for a dry run, or when there's nothing to delete.
+        resumed: Whether the job is an active one resumed, rather than a new one.
+        added: How many messages were journaled now.
+        pending: How many of the job's items haven't ended; for a dry run, how many messages it
+            would take off the server.
+        pending_bytes: Their total RFC822.SIZE, as sync cached it: the size on the server.
+        matched: How many messages in the header cache the selection matched.
+        server_only: Of the messages it would take off the server, how many the vault doesn't
+            hold yet: each is archived first.
+        in_vault: How many the vault holds already: each copy is checked on the disk first.
+        removed: How many it leaves on the server, because the user removed them from the vault
+            (#124): they get no copy verified in the job, so they are never deleted.
+        server_delete: Where the server copies go: :data:`TRASH` or :data:`EXPUNGE`.
+        verify: How each copy is checked: :data:`HASH` or :data:`REFETCH`.
+        trash: The Trash folder they go to in trash mode, as sync lists it; else None.
+        server: What the header cache knows of the account's folders, as for an archive.
+    """
+
+    job: Job | None
+    resumed: bool = False
+    added: int = 0
+    pending: int = 0
+    pending_bytes: int = 0
+    matched: int = 0
+    server_only: int = 0
+    in_vault: int = 0
+    removed: int = 0
+    server_delete: str = TRASH
+    verify: str = HASH
+    trash: str | None = None
+    server: ServerFolders | None = None
+
+
+@dataclass(slots=True)
+class DeleteResult(ArchiveResult):
+    """What an archive & delete run did: an archive's counts, and what it took off the server.
+
+    ``archived`` and ``already`` count what the archive steps did; ``deleted``, ``in_trash``,
+    ``skipped`` and ``failed`` count how the items ended.
+
+    Attributes:
+        server_delete: Where the server copies went: :data:`TRASH` or :data:`EXPUNGE`.
+        trash: The Trash folder, in trash mode; else None. Untrusted text (D20).
+    """
+
+    server_delete: str = TRASH
+    trash: str | None = None
+
+    @property
+    def deleted(self) -> int:
+        """Messages taken off the server, in every folder."""
+        return sum(counts.deleted for counts in self.folders.values())
+
+    @property
+    def in_trash(self) -> int:
+        """Messages of the Trash folder itself, left there."""
+        return sum(counts.in_trash for counts in self.folders.values())
+
+
+@dataclass(frozen=True, slots=True)
+class Removal:
+    """What the delete step did to one batch on the server (#14).
+
+    Attributes:
+        gone: The UIDs that ``UID SEARCH`` found in the folder before the delete step's command
+            and not after it, each with where the server put the message: the Trash
+            UIDVALIDITY and UID its ``COPYUID`` named, or None, as in expunge mode or without
+            UIDPLUS.
+        kept: The UIDs still in the folder after the command, each with why.
+        absent: The UIDs ``UID SEARCH`` didn't find in the folder before the command, for which
+            nothing was sent.
+        refused: Why nothing at all was sent, as when the folder was renumbered since the
+            copies were verified; None when the step went ahead.
+    """
+
+    gone: Mapping[int, tuple[int, int] | None] = field(default_factory=dict)
+    kept: Mapping[int, str] = field(default_factory=dict)
+    absent: frozenset[int] = frozenset()
+    refused: str | None = None
+
+
+class DeleteStep(Protocol):
+    """Archive & delete's server side (#14), which :class:`mail_archive.core.clearing.Remover`
+    implements on a writable session.
+
+    It lives apart from this module, which never names a session that can write (D9,
+    invariants 1 and 7; ``tests/core/test_read_only_sessions.py``). The run hands it only the
+    UIDs of messages whose vault copies it has verified against the disk in this run, in this
+    job, under the UIDVALIDITY they were verified under, and journals what it reports.
+    """
+
+    def remove(self, folder: str, uidvalidity: int, uids: Sequence[int]) -> Removal:
+        """Take messages off the server: ``SELECT``, a check of the UIDVALIDITY, ``UID SEARCH``,
+        the command, and ``UID SEARCH`` again to confirm.
+
+        Args:
+            folder: The folder, as sync lists it.
+            uidvalidity: The UIDVALIDITY the copies were verified under.
+            uids: The messages' UIDs.
+
+        Returns:
+            What it did.
+
+        Raises:
+            ImapConnectionError: If the connection is lost; the items stay verified, and the
+                next run tries them again.
+        """
+        ...
+
+    def written_down(
+        self, folder: str, uidvalidity: int, gone: Mapping[int, tuple[int, int] | None]
+    ) -> None:
+        """Write down in the header cache what left the server: the rows out of the folder's
+        list, and in trash mode into Trash's. It may be called again for the same messages,
+        after a crash, so it changes nothing the second time.
+
+        Args:
+            folder: The folder they left.
+            uidvalidity: Its UIDVALIDITY.
+            gone: Each UID, with its Trash UIDVALIDITY and UID, where known.
+        """
+        ...
+
+
+@dataclass(frozen=True, slots=True)
+class JobSummary:
+    """A job and its items, for ``mail-archive jobs``.
+
+    Attributes:
+        job: The job.
+        updated_at: When it last changed, in Unix seconds.
+        finished_at: When it finished, or None while it is active.
+        items: How many of its items are in each state, by state.
+    """
+
+    job: Job
+    updated_at: int
+    finished_at: int | None
+    items: dict[str, int]
+
+
+def _delete_params(
+    folder: str | None,
+    after: datetime | None,
+    before: datetime | None,
+    ids: Collection[int] | None,
+    *,
+    verify: str,
+    server_delete: str,
+    trash: str | None,
+) -> dict[str, object]:
+    """Write an archive & delete selection, and how it deletes, as a job's params.
+
+    Raises:
+        ValueError: If ``verify`` or ``server_delete`` isn't one of its words, trash mode has no
+            Trash folder, or ``after`` or ``before`` has no time zone.
+    """
+    if verify not in (HASH, REFETCH):
+        raise ValueError(f"verify must be {HASH!r} or {REFETCH!r}, not {verify!r}")
+    if server_delete not in (TRASH, EXPUNGE):
+        raise ValueError(f"server_delete must be {TRASH!r} or {EXPUNGE!r}, not {server_delete!r}")
+    if folder is not None and folder.upper() == "INBOX":
+        folder = "INBOX"
+    params: dict[str, object] = {
+        "folder": folder,
+        "after": _seconds(after),
+        "before": _seconds(before),
+        "verify": verify,
+        "server_delete": server_delete,
+        "trash": trash if server_delete == TRASH else None,
+    }
+    if ids is not None:
+        params["ids"] = sorted(set(ids))
+    return params
+
+
+@contextmanager
+def _no_vault_db() -> Iterator[sqlite3.Connection]:
+    """Open an empty ``vault.db`` in memory, for a dry run before any vault exists.
+
+    Yields:
+        Its connection.
+    """
+    connection = sqlite3.connect(":memory:", isolation_level=None)
+    try:
+        migrate(connection, load_migrations(VAULT))
+        yield connection
+    finally:
+        connection.close()
+
+
+def plan_archive_delete(
+    vault_db: sqlite3.Connection | None,
+    cache: sqlite3.Connection,
+    account: str,
+    *,
+    folder: str | None = None,
+    after: datetime | None = None,
+    before: datetime | None = None,
+    ids: Collection[int] | None = None,
+    verify: str = HASH,
+    server_delete: str = TRASH,
+    trash: str | None = None,
+) -> DeletePlan:
+    """Work out what an archive & delete would do, journaling nothing: its dry run (#14).
+
+    It reads the header cache and ``vault.db`` alone, and never the server.
+
+    Args:
+        vault_db: ``vault.db``, or None when there's no vault yet, so the vault holds nothing.
+        cache: The header cache.
+        account: The account id.
+        folder: Only this folder, as for :func:`start_archive`.
+        after: Only messages whose INTERNALDATE is at or after this.
+        before: Only messages whose INTERNALDATE is before this.
+        ids: Only these rows of the header cache's ``server_messages``.
+        verify: :data:`HASH` or :data:`REFETCH`.
+        server_delete: :data:`TRASH` or :data:`EXPUNGE`.
+        trash: The Trash folder, in trash mode.
+
+    Returns:
+        The plan, with no job: counts by state, and the size on the server.
+
+    Raises:
+        ValueError: As :func:`start_archive_delete` says.
+    """
+    params = _delete_params(
+        folder, after, before, ids, verify=verify, server_delete=server_delete, trash=trash
+    )
+    with _no_vault_db() if vault_db is None else nullcontext(vault_db) as records:
+        server = server_folders(records, cache, account)
+        archived = _Archived(records, account, server)
+        selection = _select(
+            cache, account, params, archived, removed_mail(records, account), archived_too=True
+        )
+    return DeletePlan(
+        job=None,
+        pending=len(selection.candidates),
+        pending_bytes=sum(candidate.size for candidate in selection.candidates),
+        matched=selection.matched,
+        server_only=len(selection.candidates) - selection.in_vault,
+        in_vault=selection.in_vault,
+        removed=selection.removed,
+        server_delete=server_delete,
+        verify=verify,
+        trash=params["trash"],  # type: ignore[arg-type]
+        server=server,
+    )
+
+
+def start_archive_delete(
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+    cache: sqlite3.Connection,
+    account: str,
+    *,
+    folder: str | None = None,
+    after: datetime | None = None,
+    before: datetime | None = None,
+    ids: Collection[int] | None = None,
+    verify: str = HASH,
+    server_delete: str = TRASH,
+    trash: str | None = None,
+    clock: Callable[[], datetime] = _now,
+) -> DeletePlan:
+    """Pick the messages to archive and delete, and journal them before anything is fetched or
+    sent (#14; D9, invariant 6).
+
+    The selection is an archive's (:func:`start_archive`), from the header cache, but takes the
+    messages in the vault already too: their copies are checked on the disk, then they are
+    deleted as well. Mail the user has removed from the vault is left out and left on the
+    server (#124), even when named by id: it is never deleted (D9, invariant 1). If an active
+    archive & delete job of the account has the same selection, verification and deletion, it
+    is resumed, and messages that match since join it. Nothing here touches the server: the
+    caller has checked it can delete (:func:`mail_archive.core.clearing.why_no_delete`). The
+    caller holds :func:`~mail_archive.core.vault.vault_lock`.
+
+    Args:
+        vault: The vault.
+        vault_db: ``vault.db``.
+        cache: The header cache.
+        account: The account id.
+        folder: Only this folder, as for :func:`start_archive`.
+        after: Only messages whose INTERNALDATE is at or after this (D18).
+        before: Only messages whose INTERNALDATE is before this.
+        ids: Only these rows of the header cache's ``server_messages``.
+        verify: :data:`HASH`, the file re-read from the disk; or :data:`REFETCH`, that and the
+            message fetched again from the server.
+        server_delete: :data:`TRASH`, the default, or :data:`EXPUNGE`.
+        trash: The Trash folder, as sync lists it, which trash mode needs.
+        clock: Tells the time, for the journal.
+
+    Returns:
+        The job and what is left in it, or no job when there's nothing to delete.
+
+    Raises:
+        ValueError: If ``verify`` or ``server_delete`` isn't one of its words, trash mode has no
+            Trash folder, or ``after`` or ``before`` has no time zone.
+        VaultGone: If the vault's directory is gone.
+        sqlite3.Error: If ``vault.db`` can't be written otherwise.
+    """
+    if server_delete == TRASH and trash is None:
+        raise ValueError("deleting to Trash needs the server's Trash folder")
+    params = _delete_params(
+        folder, after, before, ids, verify=verify, server_delete=server_delete, trash=trash
+    )
+    now = int(clock().timestamp())
+    try:
+        return _start_archive_delete(vault_db, cache, account, params, now)
+    except sqlite3.Error as error:
+        _check_vault(vault, error)
+        raise
+
+
+def _start_archive_delete(
+    vault_db: sqlite3.Connection,
+    cache: sqlite3.Connection,
+    account: str,
+    params: dict[str, object],
+    now: int,
+) -> DeletePlan:
+    """Do what :func:`start_archive_delete` says, journaling as :func:`_start_archive` does.
+
+    Args:
+        vault_db: ``vault.db``.
+        cache: The header cache.
+        account: The account id.
+        params: The selection, and how it deletes.
+        now: The time, in Unix seconds.
+
+    Returns:
+        The plan.
+    """
+    with transaction(vault_db):
+        server = server_folders(vault_db, cache, account)
+        archived = _Archived(vault_db, account, server)
+        removed = removed_mail(vault_db, account)
+        selection = _select(cache, account, params, archived, removed, archived_too=True)
+        idle = DeletePlan(
+            job=None,
+            matched=selection.matched,
+            server_only=len(selection.candidates) - selection.in_vault,
+            in_vault=selection.in_vault,
+            removed=selection.removed,
+            server_delete=str(params["server_delete"]),
+            verify=str(params["verify"]),
+            trash=None if params["trash"] is None else str(params["trash"]),
+            server=server,
+        )
+        row = vault_db.execute(
+            "SELECT id FROM jobs WHERE kind = ? AND account = ? AND params = ? AND state = ? "
+            "ORDER BY id DESC LIMIT 1",
+            (ARCHIVE_DELETE, account, _canonical(params), JobState.ACTIVE),
+        ).fetchone()
+        resumed = row is not None
+        if row is None:
+            if not selection.candidates:
+                return idle
+            job_id = vault_db.execute(
+                "INSERT INTO jobs (kind, account, params, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (ARCHIVE_DELETE, account, _canonical(params), now, now),
+            ).lastrowid
+        else:
+            job_id = row[0]
+        journaled = {
+            (name, uidvalidity, uid)
+            for name, uidvalidity, uid in vault_db.execute(
+                "SELECT folder, uidvalidity, uid FROM job_items WHERE job_id = ?", (job_id,)
+            )
+        }
+        new = [c for c in selection.candidates if (c.folder, c.uidvalidity, c.uid) not in journaled]
+        _journal(vault_db, job_id, new[:JOURNAL_BATCH])
+        if len(new) <= JOURNAL_BATCH:
+            return _planned(
+                vault_db, job_id, now, idle, resumed=resumed, added=len(new), open_states=_OPEN
+            )
+    for start in range(JOURNAL_BATCH, len(new), JOURNAL_BATCH):
+        with transaction(vault_db):
+            _journal(vault_db, job_id, new[start : start + JOURNAL_BATCH])
+    with transaction(vault_db):
+        return _planned(
+            vault_db, job_id, now, idle, resumed=resumed, added=len(new), open_states=_OPEN
+        )
+
+
+def resume_job(
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+    cache: sqlite3.Connection,
+    job_id: int,
+    *,
+    clock: Callable[[], datetime] = _now,
+) -> ArchivePlan | DeletePlan:
+    """Plan the rest of an active job, for ``mail-archive jobs resume`` and the TUI's banner.
+
+    An archive job is planned again by its own selection (:func:`start_archive`), which rolls
+    the account's archive jobs forward first, and journals mail that matches since. An archive &
+    delete job carries on with the items it has, which haven't ended, in the mode and with the
+    verification it was started with, whatever the account's config says now. The caller holds
+    :func:`~mail_archive.core.vault.vault_lock`.
+
+    Args:
+        vault: The vault.
+        vault_db: ``vault.db``.
+        cache: The header cache.
+        job_id: The job.
+        clock: Tells the time.
+
+    Returns:
+        The plan: an :class:`ArchivePlan` or a :class:`DeletePlan`, with no job once nothing is
+        left to do, the job then done.
+
+    Raises:
+        KeyError: If there's no such job.
+        ValueError: If the job has finished or was cancelled, or is of a kind this build can't
+            run.
+    """
+    job = load_job(vault_db, job_id)
+    if job.state is not JobState.ACTIVE:
+        raise ValueError(f"job {job_id} is {job.state}, so there is nothing to resume")
+    params = job.params
+    if job.kind == ARCHIVE:
+        return start_archive(
+            vault,
+            vault_db,
+            cache,
+            job.account,
+            folder=_text_or_none(params.get("folder")),
+            after=_moment(params.get("after")),
+            before=_moment(params.get("before")),
+            ids=params.get("ids"),  # type: ignore[arg-type]
+            clock=clock,
+        )
+    if job.kind != ARCHIVE_DELETE:
+        raise ValueError(f"job {job_id} is a {job.kind!r} job, which this build can't run")
+    now = int(clock().timestamp())
+    try:
+        with transaction(vault_db):
+            idle = DeletePlan(
+                job=None,
+                server_delete=str(params.get("server_delete")),
+                verify=str(params.get("verify")),
+                trash=_text_or_none(params.get("trash")),
+                server=server_folders(vault_db, cache, job.account),
+            )
+            return _planned(vault_db, job.id, now, idle, resumed=True, added=0, open_states=_OPEN)
+    except sqlite3.Error as error:
+        _check_vault(vault, error)
+        raise
+
+
+def _text_or_none(value: object) -> str | None:
+    """Read a job's param that is text or nothing."""
+    return None if value is None else str(value)
+
+
+def _moment(value: object) -> datetime | None:
+    """Read a job's date param, in Unix seconds, back as a time."""
+    return None if value is None else datetime.fromtimestamp(int(str(value)), UTC)
+
+
+def cancel_job(
+    vault_db: sqlite3.Connection, job_id: int, *, clock: Callable[[], datetime] = _now
+) -> Job:
+    """Cancel an active job, for ``mail-archive jobs cancel``: it never runs again.
+
+    Its open items stay as they are, so what it archived stays archived, and what it deleted
+    stays recorded; an archive & delete item cancelled before its delete step keeps its server
+    copy. The caller holds :func:`~mail_archive.core.vault.vault_lock`, so no run of it is
+    under way.
+
+    Args:
+        vault_db: ``vault.db``.
+        job_id: The job.
+        clock: Tells the time.
+
+    Returns:
+        The job, cancelled.
+
+    Raises:
+        KeyError: If there's no such job.
+        ValueError: If it has finished, or was cancelled already.
+    """
+    now = int(clock().timestamp())
+    with transaction(vault_db):
+        job = load_job(vault_db, job_id)
+        if job.state is not JobState.ACTIVE:
+            raise ValueError(f"job {job_id} is {job.state} already")
+        vault_db.execute(
+            "UPDATE jobs SET state = ?, updated_at = ?, finished_at = ? WHERE id = ?",
+            (JobState.CANCELLED, now, now, job_id),
+        )
+    return load_job(vault_db, job_id)
+
+
+def job_summaries(vault_db: sqlite3.Connection, *, finished: int = 10) -> list[JobSummary]:
+    """List the active jobs, and the latest finished ones, with their items' states.
+
+    Args:
+        vault_db: ``vault.db``.
+        finished: How many finished or cancelled jobs to list, latest first.
+
+    Returns:
+        The jobs, oldest first.
+    """
+    rows = vault_db.execute(
+        "SELECT id, kind, account, params, state, created_at, updated_at, finished_at FROM jobs "
+        "WHERE state = ? OR id IN (SELECT id FROM jobs WHERE state != ? ORDER BY id DESC LIMIT ?) "
+        "ORDER BY id",
+        (JobState.ACTIVE, JobState.ACTIVE, finished),
+    ).fetchall()
+    counts: dict[int, dict[str, int]] = defaultdict(dict)
+    for job_id, state, count in vault_db.execute(
+        "SELECT job_id, state, count(*) FROM job_items "
+        "WHERE job_id IN (SELECT value FROM json_each(?)) GROUP BY job_id, state",
+        (json.dumps([row[0] for row in rows]),),
+    ):
+        counts[job_id][state] = count
+    return [
+        JobSummary(
+            Job(row[0], row[1], row[2], json.loads(row[3]), JobState(row[4]), row[5]),
+            row[6],
+            row[7],
+            counts[row[0]],
+        )
+        for row in rows
+    ]
+
+
+def open_items(vault_db: sqlite3.Connection, job: Job) -> list[Item]:
+    """List an archive & delete job's items that haven't ended, by folder and UID.
+
+    Args:
+        vault_db: ``vault.db``.
+        job: The job.
+
+    Returns:
+        The items.
+    """
+    return [
+        Item(*row)
+        for row in vault_db.execute(
+            "SELECT id, folder, delimiter, uidvalidity, uid, gm_msgid, size, internal_date, "
+            "labels, gm_thrid FROM job_items WHERE job_id = ? "
+            "AND state IN (SELECT value FROM json_each(?)) ORDER BY folder, uid",
+            (job.id, json.dumps(_OPEN)),
+        )
+    ]
+
+
+def run_archive_delete(
+    session: ImapSession,
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+    plan: DeletePlan,
+    deleter: DeleteStep,
+    *,
+    progress: Callable[[ArchiveProgress], object] | None = None,
+    cancel: threading.Event | None = None,
+    batch_size: int = BATCH_SIZE,
+    batch_bytes: int = BATCH_BYTES,
+    clock: Callable[[], datetime] = _now,
+) -> DeleteResult:
+    """Run an archive & delete job: archive, verify, then delete, batch by batch (#14).
+
+    Each folder is opened with ``EXAMINE`` on the read-only session. Items whose UIDVALIDITY
+    changed since they were journaled are archived where they can be, and never deleted. Then,
+    for each batch of at most ``batch_size`` messages and ``batch_bytes``:
+
+    1. **Archive.** The archive steps of :func:`run_archive`: fetched, written and read back,
+       or found in the vault, and recorded, in one transaction: WRITTEN.
+    2. **Verify.** Each item's vault file is re-read from the disk and hashed
+       (:func:`~mail_archive.core.vault.sha256_on_disk`), and must hold the sha256 its row
+       records, which is that of the bytes the server sent; with :data:`REFETCH`, the message
+       is fetched again and must hold it too. One transaction: VERIFIED, or FAILED with why.
+       An item VERIFIED by an earlier run is checked again all the same, since its file may
+       have changed between the runs, so every delete follows a check in its own run.
+    3. **Delete.** The delete step (:class:`DeleteStep`) takes the verified UIDs off the server
+       on its writable session, under the UIDVALIDITY they were verified under, and confirms
+       with ``UID SEARCH``. One transaction: DELETED, with where the copy went, for what left
+       the folder; FAILED for what the server kept, or every item when the step sent nothing,
+       as when the folder was renumbered; SKIPPED for what had left already.
+    4. **Write down.** The header cache's rows, through the delete step, then one transaction:
+       DONE; in expunge mode, with ``server_gone_at`` set on the message's own vault row, so
+       it reads as only copy at once (D9, invariant 3).
+
+    In trash mode, the Trash folder's own messages are archived and verified, then DONE where
+    they are. A crash, Ctrl-C or a lost connection leaves the job active, each item where its
+    last transaction left it, and the next run carries on from there; an item DELETED by a run
+    that died is written down first. A cancel stops between batches, and before a batch's
+    delete step: nothing is sent once it is set.
+
+    Args:
+        session: A logged-in, read-only session on the account's server, for the archive and
+            verify steps.
+        vault: The vault.
+        vault_db: ``vault.db``.
+        plan: What :func:`start_archive_delete` or :func:`resume_job` found to do.
+        deleter: The delete step, on its own writable session.
+        progress: Called after each batch, outside any transaction.
+        cancel: Set it to stop.
+        batch_size: The most messages in a batch.
+        batch_bytes: The most bytes in a batch, by RFC822.SIZE.
+        clock: Tells the time.
+
+    Returns:
+        What the run did.
+
+    Raises:
+        TypeError: If ``session`` can write (:func:`~mail_archive.core.imap.refuse_writable`).
+        ValueError: If the plan has no job, ``vault.db`` doesn't record it as an active archive
+            & delete job, or a batch limit is below 1.
+        VaultGone: If the vault's directory is gone.
+        OSError: If the vault can't be written at all.
+        sqlite3.Error: If ``vault.db`` can't be written otherwise.
+    """
+    refuse_writable(session, "archive & delete's archive steps")
+    if plan.job is None:
+        raise ValueError("the plan has no job: there was nothing to delete")
+    try:
+        current = load_job(vault_db, plan.job.id)
+    except KeyError:
+        raise ValueError(f"vault.db records no job {plan.job.id}") from None
+    if current.kind != ARCHIVE_DELETE or current.state is not JobState.ACTIVE:
+        raise ValueError(f"job {plan.job.id} isn't an active archive & delete job")
+    if batch_size < 1 or batch_bytes < 1:
+        raise ValueError("a batch holds at least one message and one byte")
+    run = _DeleteRun(
+        session, vault, vault_db, current, progress, cancel, clock, plan.server, deleter
+    )
+    run.go(batch_size, batch_bytes)
+    return run.deletes
+
+
+@dataclass(frozen=True, slots=True)
+class _Row:
+    """Where one archive & delete item is, as ``vault.db`` records it now.
+
+    Attributes:
+        state: Its state.
+        message: Its vault row, once WRITTEN.
+        trash: Where its delete put the message: the Trash UIDVALIDITY and UID, where known.
+    """
+
+    state: ItemState
+    message: int | None
+    trash: tuple[int, int] | None
+
+
+class _DeleteRun(_ArchiveRun):
+    """One run of an archive & delete job: for each batch, the archive steps, the check of each
+    copy against the disk, then the delete step (:func:`run_archive_delete`)."""
+
+    archived_state = ItemState.WRITTEN
+    open_states = _OPEN
+
+    def __init__(
+        self,
+        session: ImapSession,
+        vault: Vault,
+        vault_db: sqlite3.Connection,
+        job: Job,
+        progress: Callable[[ArchiveProgress], object] | None,
+        cancel: threading.Event | None,
+        clock: Callable[[], datetime],
+        server: ServerFolders | None,
+        deleter: DeleteStep,
+    ) -> None:
+        """Set up the run, as an archive's, with its delete step."""
+        super().__init__(session, vault, vault_db, job, progress, cancel, clock, server)
+        self.deleter = deleter
+        self.server_delete = str(job.params.get("server_delete"))
+        self.verify = str(job.params.get("verify"))
+        self.trash = _text_or_none(job.params.get("trash"))
+        self.deletes = DeleteResult(
+            job.id, job.account, server_delete=self.server_delete, trash=self.trash
+        )
+        self.result = self.deletes
+
+    def _items(self) -> list[Item]:
+        """List the job's items that haven't ended, whatever their step."""
+        return open_items(self.db, self.job)
+
+    def _rows(self, items: Sequence[Item]) -> dict[int, _Row]:
+        """Read where each item is now.
+
+        Args:
+            items: The items.
+
+        Returns:
+            Each one's row, by item id.
+        """
+        return {
+            item_id: _Row(
+                ItemState(state), message, None if uidvalidity is None else (uidvalidity, uid)
+            )
+            for item_id, state, message, uidvalidity, uid in self.db.execute(
+                "SELECT id, state, message, trash_uidvalidity, trash_uid FROM job_items "
+                "WHERE id IN (SELECT value FROM json_each(?))",
+                (json.dumps([item.id for item in items]),),
+            )
+        }
+
+    def _folder(
+        self,
+        folder: str,
+        delimiter: str | None,
+        items: list[Item],
+        batch_size: int,
+        batch_bytes: int,
+    ) -> None:
+        """Archive, verify and delete one folder's open items.
+
+        Args:
+            folder: The folder.
+            delimiter: Its hierarchy delimiter.
+            items: Its open items, by UID.
+            batch_size: The most messages per batch.
+            batch_bytes: The most bytes per batch.
+
+        Raises:
+            ImapConnectionError: If a connection is lost.
+            VaultGone: If the vault's directory is gone.
+            OSError: If the vault can't be written at all.
+        """
+        counts = self.result.folders.setdefault(folder, FolderCounts())
+        rows = self._rows(items)
+        deleted = [item for item in items if rows[item.id].state is ItemState.DELETED]
+        if deleted:
+            # A run that died after its delete step: what it took off is written down first.
+            self._written_down(folder, delimiter, deleted, rows, counts)
+        rest = [item for item in items if rows[item.id].state is not ItemState.DELETED]
+        if not rest:
+            return
+        opened = self._open_folder(folder, delimiter, rest, counts)
+        if opened is None:
+            return
+        here, select = opened
+        stale = [item for item in rest if item.uidvalidity != select.uidvalidity]
+        if stale:
+            self._stale(here, stale, select.uidvalidity)
+        live = [item for item in rest if item.uidvalidity == select.uidvalidity]
+        self._splitting = True
+        for batch in _batches(live, batch_size, batch_bytes):
+            if self._cancelled():
+                return
+            _check_vault(self.vault)  # A drive pulled since the last batch stops the run here.
+            self._delete_batch(here, delimiter, select.uidvalidity, batch)
+            self._report(folder)
+        logger.info(
+            "archive & delete of %s of %s: %d archived now, %d in the vault already, %d deleted, "
+            "%d left in Trash, %d skipped, %d failed",
+            safe_line(folder),
+            self.job.account,
+            counts.archived,
+            counts.already,
+            counts.deleted,
+            counts.in_trash,
+            counts.skipped,
+            counts.failed,
+        )
+
+    def _stale(self, here: _Place, items: list[Item], uidvalidity: int) -> None:
+        """End the items of a folder renumbered since they were journaled: archived where they
+        can be, as an archive's are (:meth:`_renumbered`), and never deleted, since their UIDs
+        may now name other messages (D9, invariant 4).
+
+        Args:
+            here: The folder.
+            items: Its open items under an old UIDVALIDITY.
+            uidvalidity: The folder's UIDVALIDITY now.
+        """
+        rows = self._rows(items)
+        pending = [item for item in items if rows[item.id].state is ItemState.PENDING]
+        if pending:
+            self._renumbered(here, pending, uidvalidity)
+            rows = self._rows(items)
+        kept = [
+            item for item in items if rows[item.id].state in (ItemState.WRITTEN, ItemState.VERIFIED)
+        ]
+        if kept:
+            self._end_all(here.folder, kept, ItemState.SKIPPED, _RENUMBERED_KEPT, here.counts)
+
+    def _delete_batch(
+        self, here: _Place, delimiter: str | None, uidvalidity: int, batch: list[Item]
+    ) -> None:
+        """Take one batch through the steps it hasn't taken yet: archive, verify, delete.
+
+        Args:
+            here: The folder.
+            delimiter: Its hierarchy delimiter.
+            uidvalidity: Its UIDVALIDITY, which every item of the batch has.
+            batch: The items.
+        """
+        rows = self._rows(batch)
+        pending = [item for item in batch if rows[item.id].state is ItemState.PENDING]
+        if pending:
+            self._record(here, pending, self._batch(here, pending))
+            rows = self._rows(batch)
+        checking = [
+            item for item in batch if rows[item.id].state in (ItemState.WRITTEN, ItemState.VERIFIED)
+        ]
+        verified = self._verify(here, checking, rows)
+        if not verified or self._cancelled():
+            return  # Nothing is sent once a cancel is asked for: the copies stay verified.
+        if self.server_delete == TRASH and here.folder == self.trash:
+            self._left_in_trash(here, verified)
+            return
+        removal = self.deleter.remove(here.folder, uidvalidity, [item.uid for item in verified])
+        gone = self._removed(here, verified, removal)
+        if gone:
+            self._written_down(here.folder, delimiter, gone, self._rows(gone), here.counts)
+
+    def _verify(self, here: _Place, items: list[Item], rows: dict[int, _Row]) -> list[Item]:
+        """Check each item's vault copy against the disk, and with :data:`REFETCH` against the
+        server's bytes too; journal VERIFIED for those that pass and FAILED for the rest.
+
+        The sha256 a vault row records is that of the bytes the server sent, which the file was
+        read back against when written, or which matched it when linked (#90), so a file that
+        hashes to it on the disk holds the server's bytes.
+
+        Args:
+            here: The folder.
+            items: Its WRITTEN and VERIFIED items.
+            rows: Where each item is.
+
+        Returns:
+            The items whose copies passed, in this run.
+        """
+        if not items:
+            return []
+        messages = sorted({row.message for row in rows.values() if row.message is not None})
+        files = {
+            row_id: (path, name, digest, missing)
+            for row_id, path, name, digest, missing in self.db.execute(
+                "SELECT m.id, f.path, m.file_name, m.sha256, m.missing_since FROM messages m "
+                "JOIN folders f ON f.id = m.folder_id "
+                "WHERE m.account = ? AND m.id IN (SELECT value FROM json_each(?))",
+                (self.job.account, json.dumps(messages)),
+            )
+        }
+        failed: dict[int, str] = {}
+        recorded: dict[int, str] = {}  # Each item's sha256, as its vault row records it.
+        for item in items:
+            message = rows[item.id].message
+            found = None if message is None else files.get(message)
+            if found is None:
+                failed[item.id] = _NO_COPY
+                continue
+            path, name, digest, missing = found
+            if missing is not None:
+                failed[item.id] = _FILE_MISSING
+                continue
+            try:
+                on_disk = sha256_on_disk(
+                    self.vault.maildir / self.job.account / path / "cur" / name
+                )
+            except OSError as error:
+                self._stop_if_vault_wide(error)
+                failed[item.id] = (
+                    f"its vault file can't be read: {_why(error)}, so it wasn't deleted"
+                )
+                continue
+            if on_disk != digest:
+                failed[item.id] = _FILE_CHANGED
+                continue
+            recorded[item.id] = digest
+        if self.verify == REFETCH:
+            again = [item for item in items if item.id in recorded]
+            fetched = self._fetch(here.folder, [item.uid for item in again]) if again else {}
+            for item in again:
+                raw = fetched.get(item.uid)
+                if raw is None:
+                    failed[item.id] = _NOT_SENT_AGAIN
+                elif isinstance(raw, str):
+                    failed[item.id] = f"{_NOT_SENT_AGAIN}: {raw}"
+                elif hashlib.sha256(raw.data).hexdigest() != recorded[item.id]:
+                    failed[item.id] = _SENT_OTHER
+        passed = [item for item in items if item.id in recorded and item.id not in failed]
+        newly = [item for item in passed if rows[item.id].state is ItemState.WRITTEN]
+        self._journal_ends(
+            here,
+            [(item, ItemState.FAILED, failed[item.id]) for item in items if item.id in failed],
+            moved=[(item, ItemState.VERIFIED) for item in newly],
+        )
+        return passed
+
+    def _removed(self, here: _Place, items: list[Item], removal: Removal) -> list[Item]:
+        """Journal what the delete step did: DELETED for what left the folder, with where it
+        went; FAILED for what the server kept, or for every item when it sent nothing; SKIPPED
+        for what had left before.
+
+        Args:
+            here: The folder.
+            items: The items handed to the step.
+            removal: What it did.
+
+        Returns:
+            The items now DELETED.
+        """
+        gone: list[Item] = []
+        ended: list[tuple[Item, ItemState, str]] = []
+        for item in items:
+            if removal.refused is not None:
+                ended.append((item, ItemState.FAILED, removal.refused))
+            elif item.uid in removal.gone:
+                gone.append(item)
+            elif item.uid in removal.kept:
+                ended.append((item, ItemState.FAILED, removal.kept[item.uid]))
+            elif item.uid in removal.absent:
+                ended.append((item, ItemState.SKIPPED, _LEFT_FOLDER))
+            else:
+                ended.append((item, ItemState.FAILED, _UNANSWERED))
+        self._journal_ends(
+            here,
+            ended,
+            moved=[(item, ItemState.DELETED) for item in gone],
+            trash={item.id: removal.gone[item.uid] for item in gone},
+        )
+        if gone:
+            logger.info(
+                "%s of %s, UIDs %s, taken off the server: %s",
+                _messages(len(gone)),
+                safe_line(here.folder),
+                _uid_set(item.uid for item in gone),
+                f"moved to {safe_line(self.trash or '')}"
+                if self.server_delete == TRASH
+                else "expunged",
+            )
+        return gone
+
+    def _left_in_trash(self, here: _Place, items: list[Item]) -> None:
+        """End the Trash folder's own items in trash mode: archived and verified, and left
+        where a delete would put them, where they still count as on the server.
+
+        Args:
+            here: The folder, which is Trash.
+            items: Its verified items.
+        """
+        self._journal_ends(here, [], moved=[(item, ItemState.DONE) for item in items])
+        here.counts.in_trash += len(items)
+
+    def _written_down(
+        self,
+        folder: str,
+        delimiter: str | None,
+        items: list[Item],
+        rows: dict[int, _Row],
+        counts: FolderCounts,
+    ) -> None:
+        """Write down what the delete step took off the server, then end those items DONE.
+
+        The header cache first, through the delete step, which changes nothing the second time
+        after a crash; then one transaction of ``vault.db``: the items DONE, and in expunge mode
+        ``server_gone_at`` on each message's own vault row, the one archived from its folder,
+        UIDVALIDITY and UID, or on Gmail with its X-GM-MSGID. A row another message's bytes
+        linked it to (#90) is left for the next complete sweep, since that message may still be
+        on the server.
+
+        Args:
+            folder: The folder they left.
+            delimiter: Its hierarchy delimiter.
+            items: Their DELETED items.
+            rows: Where each item is.
+            counts: The folder's counts.
+        """
+        by_validity: dict[int, dict[int, tuple[int, int] | None]] = defaultdict(dict)
+        for item in items:
+            by_validity[item.uidvalidity][item.uid] = rows[item.id].trash
+        for uidvalidity, gone in by_validity.items():
+            self.deleter.written_down(folder, uidvalidity, gone)
+        now = int(self.clock().timestamp())
+        own: list[tuple[int, int, int, int, int, int | None]] = []
+        if self.server_delete == EXPUNGE:
+            folder_id = find_vault_folder(
+                self.db, self.job.account, folder, delimiter, server=self.server
+            )
+            place = -1 if folder_id is None else folder_id  # -1 names no folder: Gmail's alone.
+            own = [
+                (now, message, place, item.uidvalidity, item.uid, item.gm_msgid)
+                for item in items
+                if (message := rows[item.id].message) is not None
+            ]
+        try:
+            with transaction(self.db):
+                self.db.executemany(
+                    "UPDATE job_items SET state = ? WHERE id = ? AND state = ?",
+                    [(ItemState.DONE, item.id, ItemState.DELETED) for item in items],
+                )
+                self.db.executemany(
+                    "UPDATE messages SET server_gone_at = ? WHERE id = ? "
+                    "AND server_gone_at IS NULL AND ((folder_id = ? AND uidvalidity = ? "
+                    "AND uid = ?) OR (gm_msgid IS NOT NULL AND gm_msgid IS ?))",
+                    own,
+                )
+                self.db.execute("UPDATE jobs SET updated_at = ? WHERE id = ?", (now, self.job.id))
+        except sqlite3.Error as error:
+            _check_vault(self.vault, error)
+            raise
+        counts.deleted += len(items)
+
+    def _journal_ends(
+        self,
+        here: _Place,
+        ended: Sequence[tuple[Item, ItemState, str]],
+        *,
+        moved: Sequence[tuple[Item, ItemState]] = (),
+        trash: Mapping[int, tuple[int, int] | None] | None = None,
+    ) -> None:
+        """Journal some items' steps in one transaction, then count and log those that ended.
+
+        Args:
+            here: The folder.
+            ended: Items that failed or were skipped, each with why.
+            moved: Items moved on a step, each with its new state.
+            trash: For items moved to DELETED, where each went, where known.
+        """
+        now = int(self.clock().timestamp())
+        trash = trash or {}
+        try:
+            with transaction(self.db):
+                self.db.executemany(
+                    "UPDATE job_items SET state = ?, error = ? WHERE id = ?",
+                    [(state, reason, item.id) for item, state, reason in ended],
+                )
+                self.db.executemany(
+                    "UPDATE job_items SET state = ?, trash_uidvalidity = ?, trash_uid = ? "
+                    "WHERE id = ?",
+                    [
+                        (state, *(trash.get(item.id) or (None, None)), item.id)
+                        for item, state in moved
+                    ],
+                )
+                self.db.execute("UPDATE jobs SET updated_at = ? WHERE id = ?", (now, self.job.id))
+        except sqlite3.Error as error:
+            _check_vault(self.vault, error)
+            raise
+        for item, state, reason in ended:
+            if state is ItemState.FAILED:
+                here.counts.failed += 1
+            else:
+                here.counts.skipped += 1
+            if reason == _LEFT_FOLDER:
+                logger.info("UID %d of %s %s: %s", item.uid, safe_line(here.folder), state, reason)
+                continue
+            logger.warning(
+                "UID %d of %s %s: %s", item.uid, safe_line(here.folder), state, safe_line(reason)
+            )
+            self.result.problems.append((here.folder, item.uid, reason))
+
+    def _report(self, folder: str) -> None:
+        """Report progress: how many of the run's items have ended.
+
+        Args:
+            folder: The folder in hand.
+        """
+        if self.progress is None:
+            return
+        (left,) = self.db.execute(
+            "SELECT count(*) FROM job_items WHERE job_id = ? "
+            "AND state IN (SELECT value FROM json_each(?))",
+            (self.job.id, json.dumps(_OPEN)),
+        ).fetchone()
+        done = max(0, self.result.total - left)
+        self.progress(
+            ArchiveProgress(self.job.id, self.job.account, folder, done, self.result.total)
+        )
 
 
 def _messages(count: int) -> str:

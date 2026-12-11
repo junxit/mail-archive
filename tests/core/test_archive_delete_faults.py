@@ -26,7 +26,7 @@ import sqlite3
 import tempfile
 from collections import Counter
 from collections.abc import Callable, Iterator
-from contextlib import closing, contextmanager
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -35,7 +35,7 @@ import pytest
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 
-from mail_archive.core import clearing, db, jobs, writes
+from mail_archive.core import db, jobs, writes
 from mail_archive.core import vault as vault_module
 from mail_archive.core.clearing import Remover
 from mail_archive.core.db import CACHE, connect
@@ -69,7 +69,8 @@ OPEN = (ItemState.PENDING, ItemState.WRITTEN, ItemState.VERIFIED, ItemState.DELE
 
 
 class Crash(BaseException):
-    """A run killed at a chosen step: nothing in the engine catches it, as nothing catches a kill."""
+    """A run killed at a chosen step: nothing in the engine catches it, as nothing catches a
+    kill."""
 
 
 class Faults:
@@ -155,7 +156,7 @@ def faulty(faults: Faults) -> Iterator[None]:
         return result
 
     with pytest.MonkeyPatch.context() as patch:
-        for module in (jobs, writes, clearing):
+        for module in (jobs, writes):
             patch.setattr(module, "transaction", transaction)
         patch.setattr(vault_module, "_place", place)
         patch.setattr(vault_module, "full_fsync", full_fsync)
@@ -300,6 +301,7 @@ def clear(world: World, scenario: Scenario, job: int | None) -> None:
                 folder="INBOX",
                 verify=scenario.verify,
                 server_delete=scenario.server_delete,
+                trash="Trash",
             )
         else:
             plan = resume_job(world.vault, world.vault_db, world.cache, job)

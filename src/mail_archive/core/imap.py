@@ -421,7 +421,7 @@ NO_UIDPLUS = (
 #: to Trash, where it offers MOVE.
 NO_UID_EXPUNGE = (
     "the server doesn't offer UIDPLUS, so mail can't be expunged by UID; a plain EXPUNGE is "
-    "never sent (D9), so set server_delete to \"trash\" to delete by moving to Trash"
+    'never sent (D9), so set server_delete to "trash" to delete by moving to Trash'
 )
 
 
