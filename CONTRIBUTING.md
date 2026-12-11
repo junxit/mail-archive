@@ -143,7 +143,13 @@ its `[YYYY-MM-DD] - Version X.Y.Z` section, and deletes the files.
   test data included. A test that needs one builds it from an escape or its code point, such as
   `chr(0x202E)`. `ruff check` and `pytest` fail on a literal one.
 - TUI changes need Textual Pilot tests, and snapshot tests once those exist.
-- Run tests with warnings as errors before pushing: `uv run pytest -W error`.
+- Run tests with warnings as errors before pushing: `uv run pytest -W error`. CI's test jobs run
+  them so too.
+- A run keeps only its failed tests' temporary directories. `-o tmp_path_retention_policy=all`
+  keeps every test's.
+- CI's four test jobs share the test files out by `tests/durations.toml`. When they come to take
+  much longer than each other, as tests come and go, make the table again from CI's runs with
+  `tests/durations.py`, as README's "How to Test" says.
 
 ## Issue Reporting
 

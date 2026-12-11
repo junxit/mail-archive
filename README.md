@@ -1423,8 +1423,8 @@ archived (decision D7).
 ## How to Test
 
 ```bash
-# Tests: the fast suite
-uv run pytest
+# Tests: the fast suite, with warnings as errors, as CI runs it
+uv run pytest -W error
 
 # Benchmarks, which the fast suite leaves out
 uv run pytest -m bench
@@ -1433,7 +1433,10 @@ uv run pytest -m bench
 uv run pytest -m integration
 
 # One shard of the fast suite, as CI's test (1/4) job runs it (below)
-uv run pytest --shard 1/4
+uv run pytest -W error --shard 1/4
+
+# Keep every test's temporary directory, not only failed tests' (below)
+uv run pytest -o tmp_path_retention_policy=all
 
 # Lint and formatting, as CI runs them
 uv run ruff check .
@@ -1462,13 +1465,36 @@ Source"). ruff's PLE2502 checks Python files, and `tests/test_no_bidi_controls.p
 tracked text file in `src/`, `tests/`, `docs/` and `.github/`, plus the top-level `.md`, `.txt`,
 `.toml`, `.yml` and `.yaml` files, and names the file and line of each one it finds.
 
+A run keeps only its failed tests' temporary directories (`tmp_path_retention_policy =
+"failed"` in `pyproject.toml`): pytest deletes each passing test's `tmp_path` as the test ends,
+where many TUI tests copy the demo mailbox, and the run's whole directory once every test has
+passed, unless you named it with `--basetemp`. A failed test's stays, in the run's directory,
+`pytest-of-<user>/pytest-<N>` under your system's temporary directory, for the last three runs.
+`-o tmp_path_retention_policy=all` keeps every test's, for a run you want to look into.
+
 CI runs the lint, format and test commands on every push to `main` and on every pull request.
 It splits the fast suite between four jobs at once, `test (1/4)` to `test (4/4)`: each runs
-`uv run pytest --shard K/4`, a shard of whole test files dealt out by how long each file's tests
-took on CI (`tests/durations.toml`), so that the four take about as long as each other, and
-lists its 30 slowest tests. Together they run every test once. Its `bench` job runs the
-benchmarks alongside them, and its `integration` job runs the integration tests (below).
-Benchmark timings on a shared machine mean little, so judge them by CI's run.
+`uv run pytest -W error --shard K/4 --durations=0 --durations-min=0`, a shard of whole test
+files dealt out by how long each file's tests took on CI (`tests/durations.toml`), so that the
+four take about as long as each other, and lists every test's times, slowest first. Together
+they run every test once, and a warning fails them, as it fails `uv run pytest -W error`. Its
+`bench` job runs the benchmarks alongside them, and its `integration` job runs the integration
+tests (below). Benchmark timings on a shared machine mean little, so judge them by CI's run.
+
+A test file that `tests/durations.toml` doesn't list counts as the median of its directory's
+files there. When the four test jobs come to take much longer than each other, as tests come
+and go, make the table again from three or more of CI's recent runs whose test jobs passed.
+`tests/durations.py` reads each run's test jobs' logs through `gh`, which needs only its own
+login, and writes each file's time a test, the median of the runs', with a header that names
+them:
+
+```bash
+# CI's last three runs on main that passed, by id
+gh run list --workflow ci.yml --branch main --status success --limit 3
+
+# Make the table from them
+uv run python tests/durations.py RUN RUN RUN
+```
 
 The IMAP contract suite, in `tests/contract/`, runs the same tests against every
 implementation of the IMAP session: the in-memory fake server, in plain and Gmail mode, and the

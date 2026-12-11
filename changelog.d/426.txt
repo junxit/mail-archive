@@ -1,0 +1,7 @@
+- Changed: CI's test jobs run with `-W error`, as CONTRIBUTING.md asks of every run, so a warning fails CI as it fails a local run (#426)
+- Changed: each of CI's test jobs lists every test's times in its log, slowest first, rather than only its 30 slowest (#426)
+- Added: `tests/durations.py` makes `tests/durations.toml` again from CI's runs through `gh`: each file's time a test, the median of the runs' (#426)
+- Changed: `tests/durations.toml` comes from three CI runs rather than one, and lists every test file, `test_read_mark_waits.py` included (#426)
+- Changed: a test run keeps only its failed tests' temporary directories; `-o tmp_path_retention_policy=all` keeps them all (#426)
+- Added: tests of `tests/durations.py`'s reading and writing on stand-in logs, and that a run keeps a failed test's `tmp_path` and no other (#426)
+- Changed: README.md, CONTRIBUTING.md and docs/PLAN.md (§9) say CI runs with `-W error`, what a run keeps, and how to make the table again (#426)
