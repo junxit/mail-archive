@@ -952,8 +952,17 @@ each folder in an account:
    app, is marked the next time the reader comes to it once a login has read the new password:
    `ctrl+r`'s at once, else the next automatic sync's, within `sync_minutes`, or sooner another
    login of the account that reads it, as opening mail only on the server, an archive or a write
-   does once the last read's half-minute is over. A read mark that finds the vault's lock held,
-   as a sync's step after its sweep holds it, waits for it, saying nothing (§5.7, #386).
+   does once the last read's half-minute is over. The same holds while the last read of the
+   account's password failed, as when the keychain is locked or has none for it, or the
+   `password_cmd` fails (#236): the app asks `RefusedLogins.last_read_failed()`, which reads
+   nothing and waits for no login either, and starts no read mark, so none reads the password
+   again or says it can't, and none turns `U` away (#407). Once a read of it works, the next
+   time the reader comes to the message marks it read: so a password put back outside the app
+   counts at once with `ctrl+r`, which has each login read it again, else once a login reads it
+   after the failed read's half-minute: the next automatic sync's, within `sync_minutes`, or
+   sooner the reader's, as it opens mail only on the server. A read mark that finds the vault's
+   lock held, as a sync's step after its sweep holds it, waits for it, saying nothing (§5.7,
+   #386).
 
    **One login in flight (#156).** Of an account's logins, one at a time goes to its server,
    whoever makes it: the watcher, a sweep, the reader, an archive or a write. Which waits is
@@ -1529,7 +1538,8 @@ message from a label folder only removes the label, so the mail stays in All Mai
   An archive opens a read-only connection of its own for its job. A write (#9) opens a writable
   connection of its own for the job that makes it and logs out at its end, so the connections
   that read can't write, and the TUI runs one write job at a time, so two writes never race on
-  one account. Its login goes through the same refused logins as the others', so not with a
+  one account: the read mark of a message opened while one runs is owed until it ends, then
+  made (§6.1, #407). Its login goes through the same refused logins as the others', so not with a
   password the server refused (§5.5, step 9, #238), and doesn't wait under the vault's lock
   for another login's answer (#320). The
   background connection belongs to the account's watcher (`core/live.py`, §5.5 step 9), on a
@@ -1905,9 +1915,24 @@ message from a label folder only removes the label, so the mail stays in All Mai
   (`MessageList.Highlighted.slid`), so the reader shows it but doesn't come to it, and it isn't
   marked read, nor a conversation's message, until the user comes to a row. A read mark that finds
   the vault's lock held waits, one for each message, and is sent once the vault is free, while
-  it is still wanted (§5.7, #386). An opening such a read cuts short before its read mark leaves
-  the mark to the next; so does a conversation's, cut short after its current message shows, as
-  while that is indexed. While the account's login is refused, no read mark starts
+  it is still wanted (§5.7, #386). One that a write already running keeps from starting, as the
+  TUI runs one write at a time, is owed, the list showing its message read, and is made once
+  that write has ended, as a mark the vault turned away is made late, while it is still wanted:
+  the reader still shows the message, `U` hasn't taken it back, and its job finds the message
+  unread in the header cache, where it first was (#407). One is owed at a time, the reader's
+  message's, so holding `j` piles up nothing; one for a message the reader has left is dropped,
+  the list showing it unread again. `U` on the message, shown read, takes it back with no job, so
+  isn't turned away as a change running already. `s` doesn't make it unwanted, as it sets no
+  `\Seen`, so `s` pressed as an unread message opens leaves it starred and read; a mark that
+  waits for the vault, which `s` on its message drops, is #386's, and an owed mark that, made, finds
+  the vault held becomes one. Made after the user's change to its message that kept it from
+  starting, as that `s`, it goes on the undo stack under the change's step
+  (`UndoStack.push(beneath=)`), so `u` right after takes the star back, then the mark; after a
+  change to another message, on top, as a mark made late for the vault goes. A `u` that changes
+  the message's `\Seen`, as the write running, leaves none owed. An opening such a read cuts short
+  before its read mark leaves the mark to the next; so does a conversation's, cut short after its
+  current message shows, as while that is indexed. While the account's login is refused, or the
+  last read of its password failed (#407), no read mark starts
   (§5.5, step 9), its foreground session logs in to nothing, and the reader says so, and which
   key tries again; once a login of the account works, what it showed as refused opens again by
   itself (§5.5, step 9, #125, #155). So does what it couldn't open as the password couldn't be

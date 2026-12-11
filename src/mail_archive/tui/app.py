@@ -188,7 +188,17 @@ from mail_archive.core.db import read_transaction
 from mail_archive.core.explorer import Group, Mode, Position
 from mail_archive.core.imap import ImapSession
 from mail_archive.core.jobs import BATCH_SIZE
-from mail_archive.core.listing import SERVER, Folder, Found, Listed, Matching, Row, Scope, Source
+from mail_archive.core.listing import (
+    SERVER,
+    VAULT,
+    Folder,
+    Found,
+    Listed,
+    Matching,
+    Row,
+    Scope,
+    Source,
+)
 from mail_archive.core.logins import Refusal
 from mail_archive.core.mime import render
 from mail_archive.core.opening import (
@@ -312,10 +322,28 @@ class _Search:
     back: View | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class _Changing:
+    """A flag change of the user's that runs now and sets no ``\\Seen``, as ``s`` does: a read
+    mark of its message that it keeps from starting goes under its step on the undo stack, once
+    made, so that ``u`` takes the user's change back first (#407).
+
+    Attributes:
+        job: Its job.
+        key: Its message's row, as ``(kind, id)``.
+        last: The undo stack's newest step as it started, which its own goes on top of.
+    """
+
+    job: Job
+    key: tuple[int, int]
+    last: Undoable | None
+
+
 @dataclass(slots=True)
 class _Mark:
-    """The read mark that opening a message sets (D21), as the app makes it: at once, or once
-    the vault is free, when another job or command held its lock (#386).
+    """The read mark that opening a message sets (D21), as the app makes it: at once; once a
+    write that kept it from starting has ended (#407); or once the vault is free, when another
+    job or command held its lock (#386).
 
     Attributes:
         change: What it sets: ``\\Seen``, on the message as the list showed it; once it waits,
@@ -324,11 +352,14 @@ class _Mark:
             are made first, and ``u`` takes back the newest.
         idle: When it began to wait with no job of the app's own running, as
             :func:`time.monotonic` tells it; None until it waits.
+        under: For one owed while a change of the user's to its message ran, as ``s`` pressed
+            as it opened, that change, whose step it goes under on the undo stack (#407).
     """
 
     change: writing.Change
     order: int = 0
     idle: float | None = None
+    under: _Changing | None = None
 
     @property
     def key(self) -> tuple[int, int]:
@@ -340,6 +371,27 @@ class _Mark:
 def _opened(mark: _Mark) -> int:
     """Order read marks as their messages were opened, the oldest first (#386)."""
     return mark.order
+
+
+def _seen_changed_by(step: Undoable) -> frozenset[tuple[int, int]]:
+    """The messages whose ``\\Seen`` undoing a write changes, by their rows, as ``(kind, id)``:
+    a header cache row's, and a vault copy's, as the list names them (#407).
+
+    Args:
+        step: The write, as the undo stack holds it.
+
+    Returns:
+        The rows.
+    """
+    keys: set[tuple[int, int]] = set()
+    for reversal in step.reversals:
+        if "\\Seen" not in reversal.add_flags | reversal.remove_flags:
+            continue
+        if reversal.cache_row is not None:
+            keys.add((SERVER, reversal.cache_row))
+        if reversal.vault_row is not None:
+            keys.add((VAULT, reversal.vault_row))
+    return frozenset(keys)
 
 
 @dataclass(slots=True)
@@ -512,6 +564,14 @@ class MailArchiveApp(App[None]):
         # look is under way, one at a time, as a slow drive can hold up its thread; and whether
         # something asked for another meanwhile.
         self._waiting: dict[writing.CopyAt, _Mark] = {}
+        # The read mark the reader's message owes while a write runs, which kept it from
+        # starting, to be made once that write ends, while it is still wanted: one at a time,
+        # the reader's message's (#407). With it, the flag change of the user's that runs now
+        # and sets no \Seen, which a read mark it keeps from starting goes under on the undo
+        # stack; and the step u is undoing now, which may change the message's \Seen.
+        self._owed: _Mark | None = None
+        self._changing: _Changing | None = None
+        self._undoing: tuple[Job, Undoable] | None = None
         self._marks = 0
         self._marking: _Marking | None = None
         self._mark_timer: Timer | None = None
@@ -1170,7 +1230,7 @@ class MailArchiveApp(App[None]):
         message that the list reads again, as after ``U``, shows again without being marked
         (#318); and a row that slid under the cursor as the list was read again, in place of
         one the list still holds, shows without being marked, as the user didn't come to it
-        (#404)."""
+        (#404). A read mark owed for a message the reader has left is dropped (#407)."""
         reader = self.query_one(ReaderPane)
         row = event.row
         if not event.again:  # The reader comes to it: the read mark is owed if it is unread.
@@ -1182,6 +1242,7 @@ class MailArchiveApp(App[None]):
             self._unmarked_in_thread = None
         if event.row is not None and event.row.messages > 1:
             reader.show_conversation(event.row, self._folder_label(event.row))
+            self._drop_owed_mark_left()
             self.run_worker(
                 later(self._open_conversation, event.row),
                 group="opening",
@@ -1190,6 +1251,7 @@ class MailArchiveApp(App[None]):
             )
             return
         reader.show(event.row, None, self._folder_label(event.row))
+        self._drop_owed_mark_left()
         if event.row is not None:
             self.run_worker(
                 later(self._read_details, event.row),
@@ -1256,14 +1318,25 @@ class MailArchiveApp(App[None]):
         """Set ``\\Seen`` on the server for a message that was just opened, unless
         ``mark_read_on_open = false`` (D21, #9).
 
-        A write already running keeps this one from starting, so holding ``j`` never piles up
-        jobs; the next time the reader comes to the message, or ``U``, marks it read instead.
+        A write already running keeps it from starting, as the TUI runs one write at a time:
+        it is owed then, the list showing the message read, as on its way, and made once that
+        write has ended, while it is still wanted (:meth:`_make_owed_mark`, #407): while the
+        reader still shows the message, ``U`` hasn't taken the mark back, and the header cache
+        has the message unread. One is owed at a time, the reader's message's, so holding ``j``
+        piles up nothing, and one for a message the reader has left is dropped. ``s`` doesn't
+        make it unwanted, as it sets no ``\\Seen``: made after ``s`` on its message, it goes on
+        the undo stack under the star, so that ``u`` right after takes the star back first. A
+        ``u`` that changes the message's ``\\Seen``, as the write that runs, leaves none owed;
+        after ``m`` or ``#`` on it, its job finds it gone from the header cache, and sends
+        nothing.
 
-        So does a refusal of its account's login that stands, asked without reading anything,
-        as the status bar asks it: no job starts, so nothing shows the message read, no password
-        is read, nothing is sent, and no other write is turned away as one is running. Once a
-        login of the account works and ends the refusal, the next time the reader comes to the
-        message marks it read (#318).
+        No read mark starts at all while its account's login is refused (#318), nor while the
+        last read of its password failed, as when the keychain is locked or has none for it, or
+        the ``password_cmd`` fails (#407): each asked without reading anything, on the UI thread,
+        as the status bar asks the first. So nothing shows the message read, no password is
+        read, nothing is sent or said, and no other write is turned away as one running. Once a
+        login of the account works and ends the refusal, or a read of the password works, the
+        next time the reader comes to the message marks it read.
 
         One that finds the vault's lock held, as a sync's step after its sweep holds it, says
         nothing and waits, and is made once the vault is free, while it is still wanted
@@ -1272,17 +1345,126 @@ class MailArchiveApp(App[None]):
         Args:
             row: The message, as the list showed it.
         """
-        if not writing.read_on_open(self.config, row) or writing.KIND in self.jobs:
+        if not writing.read_on_open(self.config, row):
             return
         account_id = self._row_account(row.kind, row.id, row)
         account = self._account(account_id) if account_id is not None else None
         if account is None:  # A retired account's mail opens from the vault alone (D7).
             return
-        if account.id in self.logins.refused:  # No read, safe on the UI thread (#318).
+        if not self._marks_for(account.id):  # No read, safe on the UI thread (#318, #407).
             return
         change = writing.Change(account, row, add=frozenset({"\\Seen"}))
         self._marks += 1
-        self._make_read_mark(_Mark(change, order=self._marks))
+        mark = _Mark(change, order=self._marks)
+        if writing.KIND in self.jobs:  # Owed until that write ends (#407).
+            self._owe_read_mark(mark)
+            return
+        self._make_read_mark(mark)
+
+    def _marks_for(self, account_id: str) -> bool:
+        """Whether a read mark may start for an account's mail, as far as the UI thread can tell
+        without reading anything or waiting for a login: no refusal of its login stands (#318),
+        and the last read of its password didn't fail (#407), as
+        :meth:`~mail_archive.core.logins.RefusedLogins.last_read_failed` says.
+
+        Args:
+            account_id: The account id.
+
+        Returns:
+            True when one may.
+        """
+        refused = self.logins.refused
+        return account_id not in refused and not refused.last_read_failed(account_id)
+
+    # --- The read mark owed while a write runs (#407) ------------------------------------------
+
+    def _reader_key(self) -> tuple[int, int] | None:
+        """The message the reader shows, as the keys act on it: the thread view's current one,
+        else the message shown; as ``(kind, id)``, or None."""
+        reader = self.query_one(ReaderPane)
+        row = reader.current if reader.in_conversation else reader.row
+        return (row.kind, row.id) if row is not None else None
+
+    def _owe_read_mark(self, mark: _Mark) -> None:
+        """Keep a read mark that the write running keeps from starting, to make once that write
+        ends (#407): in place of any owed before, which is for a message the reader has left,
+        and the list showing its message read meanwhile, as on its way. None is owed for a
+        message the write running changes the ``\\Seen`` of, as ``u`` may; one owed while the
+        user's flag change to its message runs, as ``s`` pressed as it opened, goes under that
+        change's step on the undo stack, once made.
+
+        Args:
+            mark: The read mark.
+        """
+        job = self.jobs.get(writing.KIND)
+        undoing = self._undoing
+        if job is not None and undoing is not None and undoing[0] is job:
+            if mark.key in _seen_changed_by(undoing[1]):  # u puts its \Seen as it was.
+                return
+        self._drop_owed_mark()  # One at a time: the reader's message's.
+        changing = self._changing
+        if job is not None and changing is not None and changing.job is job:
+            if changing.key == mark.key:
+                mark.under = changing
+        self._owed = mark
+        self.query_one(MessageList).show_flags(mark.key, unread=False)
+
+    def _drop_owed_mark(self) -> _Mark | None:
+        """Give up the read mark owed while a write runs, if there is one, and show its message
+        as the header cache has it: unread (#407).
+
+        Returns:
+            The mark given up, or None.
+        """
+        mark, self._owed = self._owed, None
+        if mark is not None and self._panes_mounted:
+            self.query_one(MessageList).show_flags(mark.key, unread=True)
+        return mark
+
+    def _drop_owed_mark_left(self) -> None:
+        """Give up the read mark owed while a write runs once the reader no longer shows its
+        message, as when the cursor has moved to another (#407)."""
+        mark = self._owed
+        if mark is not None and self._reader_key() != mark.key:
+            self._drop_owed_mark()
+
+    def _make_owed_mark(self) -> None:
+        """Make the read mark owed while a write ran, once no write runs, if it is still wanted
+        (#407): the reader still shows its message, and :meth:`_mark_wanted` says so, as for a
+        mark that waits for the vault; its job reads the rest, the header cache having the
+        message unread, where the mark first found it, as #386's marks are made. It goes on the
+        undo stack under the step of the user's change to its message that kept it from
+        starting, if that change made one, else on top. Not wanted, it is given up, and the list
+        shows its message unread again."""
+        mark = self._owed
+        if mark is None or writing.KIND in self.jobs or not self._panes_mounted:
+            return
+        if self._reader_key() != mark.key or not self._mark_wanted(mark):
+            self._drop_owed_mark()
+            return
+        self._owed = None
+        under = mark.under
+        beneath = 1 if under is not None and self.undo_stack.last is not under.last else 0
+        self._make_read_mark(mark, again=True, beneath=beneath)
+
+    def _take_back_owed_mark(self) -> bool:
+        """Take back the read mark that the reader's message owes while a write runs, as ``U``
+        on the message, shown read, says how it reads (#407): nothing was sent, so nothing is,
+        and no job starts, so ``U`` isn't turned away as a change running already; the list
+        shows the message unread again, and the note says so. Shown unread, as after the list
+        is read again, ``U`` marks it read as ever, once the write running lets it.
+
+        Returns:
+            Whether it took one back.
+        """
+        mark = self._owed
+        if mark is None or self._reader_key() != mark.key:
+            return False
+        if self.query_one(MessageList).unread_shown(mark.key) is not False:
+            return False
+        self._drop_owed_mark()
+        self.notify(writing.TAKEN_BACK, markup=False)
+        return True
 
     async def _open_conversation(self, row: Row) -> None:
         """Open a conversation for the thread view: read its messages on the data thread, then
@@ -1970,7 +2152,14 @@ class MailArchiveApp(App[None]):
         message unread, else takes ``\\Seen`` away, as on any read message. Shown unread, as
         after a refresh, ``U`` marks it read as ever, and the mark that waits, wanting the same,
         stays, to send nothing once the cache has it read. ``s`` drops the mark, so that it
-        isn't made after the star."""
+        isn't made after the star.
+
+        ``U`` on a message whose read mark is owed while a write runs, shown read, takes it back,
+        with no job, so not turned away as a change running already (#407). ``s`` can't drop an
+        owed one: it is turned away while the write runs, and the ``s`` that runs keeps it, as
+        it sets no ``\\Seen``."""
+        if flag == "\\Seen" and self._take_back_owed_mark():
+            return
         change = self._change()
         if change is None:
             return
@@ -2012,18 +2201,28 @@ class MailArchiveApp(App[None]):
         return self._start_flags(change, quiet=quiet, taking_back=taking_back)
 
     def _start_flags(
-        self, change: writing.Change, *, quiet: bool = False, taking_back: bool = False
+        self,
+        change: writing.Change,
+        *,
+        quiet: bool = False,
+        taking_back: bool = False,
+        beneath: int = 0,
     ) -> Job:
-        """Start the job of a flag change, which :meth:`_write_flags` has shown.
+        """Start the job of a flag change, which :meth:`_write_flags` has shown. A change of the
+        user's that sets no ``\\Seen``, as ``s``, is kept as the one running, so that a read
+        mark of its message that it keeps from starting goes under its step (#407).
 
         Args:
             change: What to change.
             quiet: Whether it is the read mark (#386).
             taking_back: Whether it is ``U`` taking back a read mark that waits (#386).
+            beneath: How many of the undo stack's newest steps it goes under: 1 for a read mark
+                owed while the user's change to its message ran, which made one (#407).
 
         Returns:
             The job.
         """
+        last = self.undo_stack.last  # Before the job, which may push its own on top.
         body = partial(
             writing.flags,
             backends=self.backends,
@@ -2033,9 +2232,12 @@ class MailArchiveApp(App[None]):
             logins=self.logins,  # So a refused password isn't sent again (#238).
             quiet=quiet,
             taking_back=taking_back,
+            beneath=beneath,
         )
         job = Job(writing.KIND, writing.WORDS)
         self.start_job(job, body)
+        if not quiet and not taking_back and "\\Seen" not in change.add | change.remove:
+            self._changing = _Changing(job, (change.row.kind, change.row.id), last)
         return job
 
     def action_move(self) -> None:
@@ -2142,7 +2344,9 @@ class MailArchiveApp(App[None]):
     def _undo(self, account: Account, step: Undoable) -> None:
         """Run the undo of one write as a job. The job's body takes it off the stack, once the
         server and the vault are open, so that a transient failure before that -- the vault
-        held by another command -- leaves it to be tried again, as its note says."""
+        held by another command -- leaves it to be tried again, as its note says. The step is
+        kept as the one being undone, so that no read mark is owed meanwhile for a message
+        whose ``\\Seen`` it changes (#407)."""
         body = partial(
             writing.undo,
             backends=self.backends,
@@ -2152,11 +2356,13 @@ class MailArchiveApp(App[None]):
             step=step,
             logins=self.logins,
         )
-        self._start_write(body)
+        job = self._start_write(body)
+        if job is not None:
+            self._undoing = (job, step)
 
     def _start_write(
         self, body: Callable[[Reporter], None], *, touches: tuple[int, int] | None = None
-    ) -> None:
+    ) -> Job | None:
         """Start a write as a job, unless one is running already.
 
         Args:
@@ -2164,13 +2370,18 @@ class MailArchiveApp(App[None]):
             touches: The message it moves or deletes, as ``(kind, id)``, whose read mark that
                 waits for the vault it drops, so that none is made after it (#386); None for
                 ``u``, which took any back first.
+
+        Returns:
+            The job, or None when one was running already.
         """
         if writing.KIND in self.jobs:
             self._tell_running("A change to the server is running already")
-            return
+            return None
         if touches is not None:
             self._forget_read_mark(touches)
-        self.start_job(Job(writing.KIND, writing.WORDS), body)
+        job = Job(writing.KIND, writing.WORDS)
+        self.start_job(job, body)
+        return job
 
     def _change(self) -> writing.Change | None:
         """What a write would work on: the reader's message, its account, and whether it may be
@@ -2190,21 +2401,23 @@ class MailArchiveApp(App[None]):
 
     # --- The read marks that wait for the vault (#386) --------------------------------------
 
-    def _make_read_mark(self, mark: _Mark, *, again: bool = False) -> None:
+    def _make_read_mark(self, mark: _Mark, *, again: bool = False, beneath: int = 0) -> None:
         """Start a read mark's job, showing its message read at once, as a flag change does: a
         quiet one, which says nothing when it works, and waits for a vault whose lock another
         job or command holds (D21, #386).
 
         Args:
             mark: The read mark.
-            again: Whether it waited for the vault, and is made again now: the list shows its
-                message read again, each row's star as it is now, since the row the read mark
-                has is as old as the opening that set it.
+            again: Whether it is made late, having waited for the vault (#386) or for a write
+                that kept it from starting (#407): the list shows its message read again, each
+                row's star as it is now, since the row the read mark has is as old as the
+                opening that set it.
+            beneath: How many of the undo stack's newest steps it goes under (#407).
         """
         self._forget_read_mark(mark.key)  # Made by this one, whether it waited or another did.
         if again:
             self.query_one(MessageList).show_flags(mark.key, unread=False)
-            job = self._start_flags(mark.change, quiet=True)
+            job = self._start_flags(mark.change, quiet=True, beneath=beneath)
         else:
             job = self._write_flags(mark.change, quiet=True)
         self._marking = _Marking(job, mark)
@@ -2289,15 +2502,16 @@ class MailArchiveApp(App[None]):
             self._try_read_mark()
 
     def _mark_wanted(self, mark: _Mark) -> bool:
-        """Whether a read mark that waits is still wanted, as far as the UI thread can tell
-        without reading anything: the setting is on, its account is still in the config file,
-        and no refusal of its login stands, while which no read mark starts (#318). Its job
-        reads the rest: whether the header cache has the message, unread (#386)."""
+        """Whether a read mark that waits, or is owed, is still wanted, as far as the UI thread
+        can tell without reading anything: the setting is on, its account is still in the
+        config file, and no refusal of its login stands, nor a failed read of its password,
+        while which no read mark starts (#318, #407). Its job reads the rest: whether the header
+        cache has the message, unread (#386)."""
         account_id = mark.change.account.id
         return (
             writing.read_on_open(self.config, mark.change.row)
             and self._account(account_id) is not None
-            and account_id not in self.logins.refused
+            and self._marks_for(account_id)
         )
 
     def _arm_mark_timer(self) -> None:
@@ -2706,7 +2920,8 @@ class MailArchiveApp(App[None]):
         A read mark that the vault's lock turned away changed nothing, so its job's end reads
         nothing again, and the list goes on showing its message read; the end of any other job
         tries a read mark that waits again, as that job may be the one that held the lock, a
-        sync's step after its sweep, say (#386)."""
+        sync's step after its sweep, say (#386). A write's end makes the read mark it kept from
+        starting, owed meanwhile, if it is still wanted, before those that wait (#407)."""
         job = message.job
         if self.jobs.get(job.kind) is job:
             del self.jobs[job.kind]
@@ -2754,6 +2969,11 @@ class MailArchiveApp(App[None]):
             self.live.job_ended(job)
         if self._index_failed and job.kind != "index" and not job.stopping:
             self._start_index()
+        if self._changing is not None and self._changing.job is job:
+            self._changing = None
+        if self._undoing is not None and self._undoing[0] is job:
+            self._undoing = None
+        self._make_owed_mark()  # Once no write runs: its job takes the write slot (#407).
         if not waits:
             self._try_read_mark()
 

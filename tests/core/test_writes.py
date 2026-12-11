@@ -2043,6 +2043,23 @@ def test_the_undo_stack_keeps_the_newest(cache: sqlite3.Connection) -> None:
         UndoStack(limit=0)
 
 
+def test_a_write_pushed_beneath_the_newest_is_undone_after_them() -> None:
+    """A write pushed beneath the newest steps, as the TUI's read mark that a change of the
+    user's to its message kept from starting goes under that change (#407), comes off after
+    them; beneath more steps than the stack holds is its bottom; and the limit still drops the
+    oldest."""
+    stack = UndoStack(limit=3)
+    stack.push(_step("star"))
+    stack.push(_step("read mark"), beneath=1)
+    assert [stack.pop().words, stack.pop().words] == ["star", "read mark"]  # type: ignore[union-attr]
+    stack.push(_step("first"))
+    stack.push(_step("bottom"), beneath=5)
+    stack.push(_step("top"))
+    stack.push(_step("newest"), beneath=0)
+    assert len(stack) == 3
+    assert [stack.pop().words for _ in range(3)] == ["newest", "top", "first"]  # type: ignore[union-attr]
+
+
 def _step(words: str):
     """One write for the stack's own tests."""
     from mail_archive.core.writes import Reversal, Undoable

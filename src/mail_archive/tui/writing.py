@@ -68,7 +68,10 @@ refused logins read for the job, and has no way to read the account's own (#320)
 ``mark_read_on_open = false`` (D21): :func:`read_on_open` says whether to, so the app asks once
 and the job never runs for nothing. The job sends nothing for a message that the header cache
 has read, or no longer has, by the time it runs: a read mark is wanted only while the message
-is unread, which matters most for one made late, once the vault was free (#386).
+is unread, which matters most for one made late, once the vault was free (#386), or once a
+write that kept it from starting had ended (#407). Made after the user's change to its message
+that kept it from starting, as ``s`` pressed as the message opened, it goes on the undo stack
+under that change's step (``beneath``), so that ``u`` takes the user's change back first.
 
 Every error a job can expect becomes a notification with the reason, never a traceback. Server
 messages and folder names are untrusted text (D20), which the reporter draws on one line.
@@ -360,6 +363,7 @@ def flags(
     logins: Logins,
     quiet: bool = False,
     taking_back: bool = False,
+    beneath: int = 0,
 ) -> None:
     """Add or take away flags on one message: a job's body.
 
@@ -387,6 +391,9 @@ def flags(
             so it sends nothing, takes neither the lock nor a login, and says
             :data:`TAKEN_BACK`; otherwise it takes ``\\Seen`` away, as ``U`` does on any read
             message (#386).
+        beneath: How many of the undo stack's newest steps the change goes under: for a read
+            mark that a change of the user's to its message kept from starting, that change's,
+            so that ``u`` right after takes the user's change back first (#407); else 0.
     """
     at: CopyAt | None = None
     if quiet or taking_back:
@@ -425,7 +432,7 @@ def flags(
             vault=held.vault,
             vault_db=held.vault_db,
         )
-        stack.push(done.undo)
+        stack.push(done.undo, beneath=beneath)
         if not quiet:
             reporter.note(f"{done.undo.words}.")
 
