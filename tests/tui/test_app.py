@@ -1,6 +1,7 @@
 """The TUI (#7): its panes, the message list, the keys and their overrides, and the demo's
 header, driven with Textual's Pilot against the demo mailbox."""
 
+import asyncio
 import dataclasses
 import gc
 import os
@@ -18,11 +19,12 @@ from textual.containers import VerticalScroll
 from textual.widgets import Header, Static
 
 from mail_archive.core import listing
-from mail_archive.core.db import CACHE, CACHE_FILE, connect, transaction
+from mail_archive.core.db import CACHE, CACHE_FILE, cache_transaction, connect, transaction
 from mail_archive.core.listing import SERVER, VAULT, Scope
 from mail_archive.core.state import Place, attach_vault
 from mail_archive.core.vault import open_vault
 from mail_archive.demo.mailbox import DemoMailbox
+from mail_archive.tui import data as data_module
 from mail_archive.tui import keys as keys_module
 from mail_archive.tui.app import MailArchiveApp
 from mail_archive.tui.commands import ActionCommands
@@ -653,6 +655,46 @@ def test_the_app_keeps_its_backends_and_config(demo_mailbox: DemoMailbox) -> Non
     assert app.backends is demo_mailbox.backends
     assert app.data.data_dir == demo_mailbox.backends.data_dir
     assert app.data.vault_root == app.config.vault == demo_mailbox.vault_root
+
+
+async def test_a_thread_of_its_own_checkpoints_what_the_data_thread_writes(
+    demo_mailbox: DemoMailbox, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The data thread's commits never checkpoint ``cache.db``'s log, which a thread of its own
+    does now and then (#439): a write on the data thread reaches the database file itself, and
+    the checkpoint that takes it there isn't taken for another connection's write."""
+    monkeypatch.setattr(data_module, "CHECKPOINT_SECONDS", 0.05)
+    demo = copy_demo(demo_mailbox, tmp_path / "demo")
+    path = demo.backends.data_dir / CACHE_FILE
+
+    def checkpoints(cache: sqlite3.Connection) -> int:
+        return cache.execute("PRAGMA wal_autocheckpoint").fetchone()[0]
+
+    def write(cache: sqlite3.Connection) -> None:
+        with cache_transaction(cache):
+            cache.execute("INSERT INTO ui_state (key, value) VALUES ('#439', 'written')")
+
+    def in_the_file() -> bool:
+        """Whether the database file holds the write, read without its log."""
+        try:
+            with closing(sqlite3.connect(f"file:{path}?immutable=1", uri=True)) as file:
+                return (
+                    file.execute("SELECT 1 FROM ui_state WHERE key = '#439'").fetchone() is not None
+                )
+        except sqlite3.Error:  # Read while a checkpoint wrote it.
+            return False
+
+    app = app_on(demo)
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot)
+        assert await app.data.call(checkpoints) == 0
+        await app.data.call(app.data.changed)  # Whatever came before.
+        await app.data.call(write)
+        deadline = asyncio.get_running_loop().time() + 10
+        while not in_the_file():
+            assert asyncio.get_running_loop().time() < deadline, "no checkpoint took the write"
+            await asyncio.sleep(0.02)
+        assert not await app.data.call(app.data.changed)
 
 
 async def test_the_app_freezes_its_widgets_for_the_collector_and_none_of_the_mail(

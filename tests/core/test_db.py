@@ -698,6 +698,28 @@ def test_the_cache_uses_wal_a_busy_timeout_and_foreign_keys(tmp_path: Path) -> N
         cache.close()
 
 
+@pytest.mark.parametrize("checkpoints", [True, False])
+def test_a_commit_that_fills_the_log_checkpoints_it_unless_left_to_another_connection(
+    tmp_path: Path, checkpoints: bool
+) -> None:
+    """A commit that takes the cache's log past 1,000 pages copies it into the database file
+    before it returns, as SQLite does by default; on a connection opened with
+    ``checkpoints=False``, as the TUI's data thread's is, it leaves the log as it is until
+    another connection checkpoints it (#439)."""
+    path = tmp_path / "cache.db"
+    with closing(connect(path, CACHE, checkpoints=checkpoints)) as cache:
+        assert cache.execute("PRAGMA wal_autocheckpoint").fetchone() == (
+            (1000,) if checkpoints else (0,)
+        )
+        size = path.stat().st_size
+        with transaction(cache):  # About 1,200 pages of 4 KiB.
+            cache.execute("INSERT INTO ui_state (key, value) VALUES ('big', ?)", ("x" * 5_000_000,))
+        assert (path.stat().st_size > size) is checkpoints
+        with closing(connect(path, CACHE)) as other:
+            other.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
+        assert path.stat().st_size > size
+
+
 def test_the_header_retry_migration_adds_a_stamp_and_keeps_every_folder(
     blank: sqlite3.Connection,
 ) -> None:
