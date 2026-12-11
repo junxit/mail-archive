@@ -223,7 +223,8 @@ mail-archive/
 │   │   ├── views.py            saved views: named queries, kept in vault.db
 │   │   ├── writes.py           flags, moves, plain deletes, APPEND and undo on a server (#9)
 │   │   ├── links.py            linking archived mail to the server's rows by its bytes, after a sweep
-│   │   ├── jobs.py             the job journal; journaled archive, delete, archive and delete
+│   │   ├── jobs.py             the job journal; journaled archive, and archive & delete (#14)
+│   │   ├── clearing.py         archive & delete's delete step, on its own writable session (#14)
 │   │   ├── db.py               connections and the migration runner for vault.db and cache.db
 │   │   ├── migrations/         vault/ and cache/: numbered SQL files with Up and Down sections
 │   │   ├── search.py           query parser to FTS5 and SQL
@@ -1294,6 +1295,40 @@ cache, and done without being compared with the server's bytes, so #14's delete 
 verify it, against the disk, in the same job. For a message linked by its bytes, that is the
 file its item's row names, which may be in another folder's directory under another message's
 name: the fetched bytes matched only the sha256 its row records.
+
+**Archive & delete, as built (#14).** A job of its own kind, `archive-delete`, journaled as an
+archive's is (`start_archive_delete`). Its selection takes the messages in the vault already
+too, and leaves out, on the server, mail the user removed from the vault (#124), even named by
+id; its params record the selection, `verify` (`hash`, or `refetch`) and `server_delete`
+(`trash`, with Trash's name, or `expunge`), so a resume runs as it started, whatever the config
+says by then. `--dry-run` makes the same selection and journals nothing (`plan_archive_delete`),
+asking the server only its capabilities. A run (`run_archive_delete`) works folder by folder
+under `EXAMINE` on the read-only session, then batch by batch, each step journaled before the
+next. The archive steps above end an item `written` rather than `done`. The check re-reads each
+item's vault file from the disk, asking the system not to serve it from its cache
+(`vault.sha256_on_disk`: `POSIX_FADV_DONTNEED` on Linux; on macOS `F_NOCACHE`, which can't
+evict pages read before), and compares it with the sha256 its row records, and with `refetch`
+with the server's bytes fetched again: `verified`, or `failed`. An item a run that died left
+`verified` is checked again before its delete, so every delete follows a check in its own run.
+The delete step is in `core/clearing.py`, apart from `jobs.py`, which never names a writable
+session: on a writable session opened for the job (D6), `SELECT`, and a check that the
+UIDVALIDITY is the one the copies were verified under, else nothing more is sent and the batch
+fails; `UID SEARCH` of the UIDs; `UID MOVE` to the Trash SPECIAL-USE names, or its `UID COPY`
+fallback, or in expunge mode `UID STORE +FLAGS.SILENT (\Deleted)` and `UID EXPUNGE` of those
+UIDs (`WritableSession.expunge`); then `UID SEARCH` again, whose answer, never the tagged `OK`,
+says what left. What left is `deleted`, with the Trash UID its `COPYUID` named, then written down
+in the header cache (`writes.record_removed`): its row out of the folder's list and, in trash
+mode, into Trash's, with the account marked dirty as after any move, so it reads "server copy in
+Trash"; in expunge mode nothing marks the account, and the message's own vault row takes
+`server_gone_at` as the item goes `done`, so it reads only copy at once. On Gmail, deleting
+moves mail from All Mail to Trash whatever `server_delete` says. A server without MOVE or UIDPLUS,
+or for `expunge` without UIDPLUS, gets no job: the command says why before journaling, and
+`archive` still works. `vault.db`'s triggers (vault migration 0015) let an item reach `deleted`
+only from `verified` and only in an archive & delete job, and never change the message an item
+names. `mail-archive jobs` lists the jobs, `jobs resume ID` carries one on and `jobs cancel ID`
+stops one for good. Hypothesis kills runs before and after each durable step against the fake
+server (`tests/core/test_archive_delete_faults.py`): a few examples in the default run, 1,000
+in CI's bench job.
 
 **Safety invariants.** Tests enforce these; they are not left to convention.
 
