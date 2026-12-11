@@ -16,6 +16,7 @@ from pathlib import Path
 import pytest
 
 from mail_archive.core import bin as vault_bin
+from mail_archive.core import jobs as jobs_module
 from mail_archive.core.clearing import NO_TRASH, Remover, deletes_by, trash_folder, why_no_delete
 from mail_archive.core.db import CACHE, connect
 from mail_archive.core.imap import NO_UID_EXPUNGE, NO_UIDPLUS, ImapCommandError
@@ -313,6 +314,31 @@ def test_expunge_mode_reads_only_copy_at_once(
     clear(server, cache, vault, vault_db, mode=EXPUNGE)
 
     assert vault_states(cache, vault) == [MessageState(Place.ONLY_COPY)] * 2
+
+
+def test_every_directory_down_to_cur_is_flushed_before_the_delete(
+    cache: sqlite3.Connection,
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The levels a folder's writer found rather than made were never flushed by it (#302), so
+    before the server's copy goes, each directory from the vault's down to ``cur/`` is, once."""
+    server = plain_server(2)
+    sync(server, cache)
+    archive(server, cache, vault, vault_db)  # The directories exist: this run finds them.
+    events: list[object] = []
+    real = jobs_module.fsync_directory
+    monkeypatch.setattr(
+        jobs_module, "fsync_directory", lambda path: (events.append(path), real(path))
+    )
+    server.before("move", lambda: events.append("UID MOVE"))
+
+    clear(server, cache, vault, vault_db)
+
+    inbox = vault.root / MAILDIR / ACCOUNT / "INBOX"
+    levels = [inbox / "cur", inbox, inbox.parent, vault.root / MAILDIR, vault.root]
+    assert events == [*levels, "UID MOVE"]
 
 
 def test_a_vault_file_changed_on_disk_keeps_its_message_on_the_server(

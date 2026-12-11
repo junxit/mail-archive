@@ -107,6 +107,7 @@ from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from enum import StrEnum
+from pathlib import Path
 from typing import Protocol
 
 from mail_archive.core.bin import RemovedMail, drop_removals, removed_mail
@@ -136,6 +137,7 @@ from mail_archive.core.vault import (
     folder_levels,
     folder_owner,
     folder_segments,
+    fsync_directory,
     message_file_name,
     message_id_of,
     parse_file_name,
@@ -3613,7 +3615,9 @@ def run_archive_delete(
        is fetched again and must hold it too. One transaction: VERIFIED, or FAILED with why.
        An item VERIFIED by an earlier run is checked again all the same, since its file may
        have changed between the runs, so every delete follows a check in its own run.
-    3. **Delete.** The delete step (:class:`DeleteStep`) takes the verified UIDs off the server
+    3. **Delete.** Each directory from the vault's down to the copies' ``cur/`` is flushed, once
+       a run, since a folder's writer leaves the levels it finds unflushed (#302). Then the
+       delete step (:class:`DeleteStep`) takes the verified UIDs off the server
        on its writable session, under the UIDVALIDITY they were verified under, and confirms
        with ``UID SEARCH``. One transaction: DELETED, with where the copy went, for what left
        the folder; FAILED for what the server kept, or every item when the step sent nothing,
@@ -3714,6 +3718,8 @@ class _DeleteRun(_ArchiveRun):
             job.id, job.account, server_delete=self.server_delete, trash=self.trash
         )
         self.result = self.deletes
+        self._cur_of: dict[int, Path] = {}  # Each checked item's file's cur/, by item id.
+        self._durable: set[Path] = set()  # The cur/ directories flushed down to in this run.
 
     def _items(self) -> list[Item]:
         """List the job's items that haven't ended, whatever their step."""
@@ -3844,6 +3850,7 @@ class _DeleteRun(_ArchiveRun):
         if self.server_delete == TRASH and here.folder == self.trash:
             self._left_in_trash(here, verified)
             return
+        self._make_durable(verified)
         removal = self.deleter.remove(here.folder, uidvalidity, [item.uid for item in verified])
         gone = self._removed(here, verified, removal)
         if gone:
@@ -3889,10 +3896,10 @@ class _DeleteRun(_ArchiveRun):
             if missing is not None:
                 failed[item.id] = _FILE_MISSING
                 continue
+            cur = self.vault.maildir / self.job.account / path / "cur"
+            self._cur_of[item.id] = cur
             try:
-                on_disk = sha256_on_disk(
-                    self.vault.maildir / self.job.account / path / "cur" / name
-                )
+                on_disk = sha256_on_disk(cur / name)
             except OSError as error:
                 self._stop_if_vault_wide(error)
                 failed[item.id] = (
@@ -3922,6 +3929,38 @@ class _DeleteRun(_ArchiveRun):
             moved=[(item, ItemState.VERIFIED) for item in newly],
         )
         return passed
+
+    def _make_durable(self, items: Sequence[Item]) -> None:
+        """Flush every directory from the vault's own down to each item's ``cur/``, once a run,
+        before the server's copy goes.
+
+        A folder's writer flushes the name of each directory it makes, but not of one it finds,
+        which an earlier run may have made and died before flushing (#302): harmless while the
+        server holds the mail, as for an archive, but not once a delete takes it off. Flushing
+        each directory on the way down puts every level's name, and each file's in ``cur/``,
+        on the disk, so a power cut after the delete can't take a copy's directory with it.
+
+        Args:
+            items: The items about to be deleted, each with its file checked in this run.
+
+        Raises:
+            VaultGone: If the vault's directory is gone.
+            OSError: If a directory can't be flushed; nothing is then deleted, and the job
+                stays active.
+        """
+        for cur in sorted({self._cur_of[item.id] for item in items} - self._durable):
+            levels = [cur]
+            for parent in cur.parents:
+                levels.append(parent)
+                if parent == self.vault.root:
+                    break
+            try:
+                for directory in levels:
+                    fsync_directory(directory)
+            except OSError as error:
+                self._stop_if_vault_wide(error)
+                raise
+            self._durable.add(cur)
 
     def _removed(self, here: _Place, items: list[Item], removal: Removal) -> list[Item]:
         """Journal what the delete step did: DELETED for what left the folder, with where it

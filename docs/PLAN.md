@@ -1310,8 +1310,9 @@ item's vault file from the disk, asking the system not to serve it from its cach
 evict pages read before), and compares it with the sha256 its row records, and with `refetch`
 with the server's bytes fetched again: `verified`, or `failed`. An item a run that died left
 `verified` is checked again before its delete, so every delete follows a check in its own run.
-The delete step is in `core/clearing.py`, apart from `jobs.py`, which never names a writable
-session: on a writable session opened for the job (D6), `SELECT`, and a check that the
+Then each directory from the vault's down to the copies' `cur/` is flushed, once a run, since a
+folder's writer leaves the levels it finds unflushed (#302). The delete step is in
+`core/clearing.py`, apart from `jobs.py`, which never names a writable session: on a writable session opened for the job (D6), `SELECT`, and a check that the
 UIDVALIDITY is the one the copies were verified under, else nothing more is sent and the batch
 fails; `UID SEARCH` of the UIDs; `UID MOVE` to the Trash SPECIAL-USE names, or its `UID COPY`
 fallback, or in expunge mode `UID STORE +FLAGS.SILENT (\Deleted)` and `UID EXPUNGE` of those
