@@ -366,8 +366,10 @@ The TUI:
   - **`m`** moves the message to another folder, picked from a list of the account's folders
     that hold mail; type to narrow it, `enter` moves, `esc` doesn't. On Gmail, a move between
     INBOX, Sent, Important and your labels adds and takes away labels, since those folders are
-    views of All Mail; a move to or from Trash or Spam is a move, and a message moved out of
-    them into one of those folders shows there after the next sync. A message listed under All
+    views of All Mail. A message that already has the label it is moved to, or for Starred the
+    star, keeps it: only the label of the folder it leaves is taken away, and `u` puts back only
+    that. A move to or from Trash or Spam is a move, and a message moved out of them into one
+    of those folders shows there after the next sync. A message listed under All
     Mail itself, as a search's results, All Mail's own list and a conversation's messages list
     it, has no view to leave: `m` to one of those folders only adds its label, or for Starred
     its star, and takes none away, so the message stays in All Mail and every folder it was in.

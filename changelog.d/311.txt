@@ -1,0 +1,4 @@
+- Fixed: on Gmail, `m` between two views stores no label, or star, a message's row has already, so `u` never takes off one it had before (#311)
+- Changed: such a message has only the label of the view it leaves taken away, and `u` puts back only that; its note still says it moved (#311)
+- Changed: undoing a Gmail label move reverses a store only for the messages it was sent for, with or without CONDSTORE (#311)
+- Changed: README.md and docs/PLAN.md §5.6 say which stores a Gmail label move sends a message that has the target's label already (#311)

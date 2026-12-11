@@ -1175,7 +1175,8 @@ def move_messages(
     ``UID MOVE`` is unobserved, and were it to take the mail out of All Mail as a delete, ``m``
     would delete mail without ``#``'s question or its record (D9, invariant 1). So:
 
-    - a move between two views changes labels: the target's goes on, the source's comes off;
+    - a move between two views changes labels: the target's goes on, except on a message the
+      list shows in the target already (#268), and the source's comes off;
     - a move from All Mail itself, where a search's hit, a row of All Mail opened in the
       sidebar and a conversation's message are listed, only adds the target view's label, or
       for Starred its flag, as Gmail's "Label as" does. The mail stays in every view it was in,
@@ -1343,12 +1344,14 @@ def _confirmed(named: Collection[int], *, owed: bool) -> set[int] | None:
     **A Gmail label move** (:func:`_move_by_label`) sends up to four stores, ``+X-GM-LABELS``
     of the target's label, ``+FLAGS`` into Starred, ``-X-GM-LABELS`` of the source's label and
     ``-FLAGS`` out of Starred, or from All Mail itself one of the first two alone (#233), and
-    this rule reads each one's reply on its own. A store with nothing to change on a message
-    draws no new mod-sequence for it (RFC 7162 section 3.1.11), so it names the messages it
-    changed. For each message:
+    this rule reads each one's reply on its own. The first two go only to the messages whose
+    rows lack the label, or the flag (#268), so each store is sent only where, as the list has
+    it, it changes the message. A store with nothing to change on a message draws no new
+    mod-sequence for it (RFC 7162 section 3.1.11), so it names the messages it changed. For
+    each message:
 
-    - **Every store named it.** It moved. Its row takes its new labels; undo reverses every
-      store.
+    - **Every store sent for it named it.** It moved. Its row takes its new labels; undo
+      reverses every store sent for it.
     - **Some did and some didn't.** It moved all the same. A store that named it shows the
       message is there, so one that didn't had nothing to change on it: the label it adds was
       there already, or the one it takes away wasn't. Undo reverses only the stores that named
@@ -1360,7 +1363,7 @@ def _confirmed(named: Collection[int], *, owed: bool) -> set[int] | None:
 
     The undo reads its own stores the same way: one that names nothing is refused, and its row
     is left as the move left it. Without CONDSTORE nothing is named or owed, so every store took
-    every message, as the server's word has it.
+    every message it was sent for, as the server's word has it.
 
     A label move rests on the server sending the untagged ``FETCH`` for what a ``.SILENT``
     store changed, as Dovecot does and RFC 7162's Example 14 shows; the RFCs require it only of
@@ -1400,18 +1403,22 @@ class _Destination:
 
 @dataclass(frozen=True, slots=True)
 class _LabelStore:
-    """One store a Gmail label move sent, and the messages its reply named.
+    """One store a Gmail label move sent, the messages it was sent for, and those its reply
+    named.
 
     Attributes:
         labels: Whether it stored ``X-GM-LABELS``; False for a flag store, as Starred's.
         values: What it stored: one label, or one flag.
         add: Whether it added them, rather than took them away.
+        sent: The UIDs it was sent for. The target's store leaves out a message whose row
+            carries its label, or flag, already (:func:`_relabel`, #268).
         named: The UIDs its reply named with a MODSEQ (:attr:`StoreResult.modseqs`).
     """
 
     labels: bool
     values: frozenset[str]
     add: bool
+    sent: frozenset[int]
     named: frozenset[int]
 
 
@@ -1427,10 +1434,12 @@ def _move_by_label(
     """Move Gmail mail between two label views, or label mail in All Mail with a view's label,
     and write down what the server confirmed (D2).
 
-    From a view, the target's label goes on and the view's comes off. From All Mail itself
-    (#233), ``here`` is All Mail, which has neither a label nor a flag, so only the target's
-    goes on: the mail stays in every view it was in, the words say it was labeled rather than
-    moved, and undo takes that one label off.
+    From a view, the target's label goes on the messages whose rows lack it, and the view's
+    comes off every one (:func:`_relabel`, #268): a message the target's list shows already
+    leaves the view as asked, keeps the label it had, and its undo puts back only the view's.
+    From All Mail itself (#233), ``here`` is All Mail, which has neither a label nor a flag, so
+    only the target's goes on: the mail stays in every view it was in, the words say it was
+    labeled rather than moved, and undo takes that one label off.
 
     Each store's reply is read by :func:`_confirmed`, as its table has it for a label move. A
     message a store named moved: its row takes its new labels, so it leaves the list of the
@@ -1461,8 +1470,8 @@ def _move_by_label(
         WriteRefused: If the server refused a store, or, under CONDSTORE, no store named any
             of the messages. Nothing was written down.
     """
-    folder, uids = _one_folder(copies)
-    stores = _relabel(session, uids, here, target)
+    folder, _ = _one_folder(copies)
+    stores = _relabel(session, copies, here, target)
     confirmed = _confirmed(frozenset(uid for store in stores for uid in store.named), owed=owed)
     moved = list(copies) if confirmed is None else [c for c in copies if c.uid in confirmed]
     if not moved:
@@ -1534,11 +1543,12 @@ def _not_in_view(copies: Sequence[ServerCopy], view: MoveFolder) -> list[ServerC
     Its label, or Starred's flag, would change nothing on them. Gmail's answer to a store that
     changes nothing is unobserved, and were it to name the message with a MODSEQ all the same,
     the label would read as put on by ``m``, and undo would take away a label the message had
-    before. So a message whose row carries it, as the view's list reads rows, gets no store.
-    A row that lacks it while the server has it is left to the store's own reply
-    (:func:`_confirmed`); one that carries it while the server no longer does, as after
-    webmail took it off since the last sync, is refused like the others, and the refusal says
-    to sync, as the other refusals of a list out of date do.
+    before. So a message whose row carries it, as the view's list reads rows, gets no store,
+    as in a move between two views (:func:`_relabel`, #268). A row that lacks it while the
+    server has it is left to the store's own reply (:func:`_confirmed`); one that carries it
+    while the server no longer does, as after webmail took it off since the last sync, is
+    refused like the others, and the refusal says to sync, as the other refusals of a list out
+    of date do.
 
     Args:
         copies: The messages, in All Mail.
@@ -1577,9 +1587,26 @@ def _in_view(copy: ServerCopy, view: MoveFolder) -> bool:
     """
     if view.label is None and view.flag is None:
         return False
-    labeled = view.label is None or (copy.labels is not None and view.label in copy.labels)
-    flagged = view.flag is None or view.flag in copy.flags
+    labeled = view.label is None or _carries(copy, labels=True, value=view.label)
+    flagged = view.flag is None or _carries(copy, labels=False, value=view.flag)
     return labeled and flagged
+
+
+def _carries(copy: ServerCopy, *, labels: bool, value: str) -> bool:
+    """Say whether a message's row carries a Gmail label, or a flag, as a view's list reads
+    rows (:mod:`~mail_archive.core.listing`).
+
+    Args:
+        copy: The message, in All Mail.
+        labels: Whether ``value`` is a label rather than a flag.
+        value: The label, or the flag.
+
+    Returns:
+        Whether it does; for a label, False on a row whose labels were never read.
+    """
+    if labels:
+        return copy.labels is not None and value in copy.labels
+    return value in copy.flags
 
 
 def _label_stores(here: MoveFolder, target: MoveFolder) -> tuple[tuple[bool, str, bool], ...]:
@@ -1609,20 +1636,32 @@ def _label_stores(here: MoveFolder, target: MoveFolder) -> tuple[tuple[bool, str
 
 
 def _relabel(
-    session: WritableSession, uids: tuple[int, ...], here: MoveFolder, target: MoveFolder
+    session: WritableSession,
+    copies: Sequence[ServerCopy],
+    here: MoveFolder,
+    target: MoveFolder,
 ) -> tuple[_LabelStore, ...]:
     """Send a Gmail label move's stores, with ``±X-GM-LABELS`` (D2), in the order
     :func:`_label_stores` gives. :func:`move_messages` has checked their values already, before
     anything was sent (:func:`_sendable`, #232).
 
+    The target's label, or Starred's flag, goes only on the messages whose rows don't carry it
+    already (#268), as a move from All Mail leaves those out (:func:`_not_in_view`, #233). On
+    the others it would change nothing, and were its reply to name them all the same, as a
+    Gmail that names a store with nothing to change would, or were nothing owed to tell them
+    apart, as without CONDSTORE, undo would take away a label they had before the move. A
+    store no message needs isn't sent at all. The source's label, or flag, comes off every
+    message, so each leaves the view as asked.
+
     Args:
         session: The session, with the folder the rows are synced from open for writing.
-        uids: The UIDs.
+        copies: The messages, all of one folder.
         here: The folder the mail is in.
         target: Where it goes.
 
     Returns:
-        The stores it sent, in order, each with the UIDs its reply named.
+        The stores it sent, in order, each with the UIDs it was sent for and those its reply
+        named.
 
     Raises:
         WriteRefused: If the server refused a store.
@@ -1630,9 +1669,24 @@ def _relabel(
     sent: list[_LabelStore] = []
     try:
         for labels, value, add in _label_stores(here, target):
+            uids = tuple(
+                sorted(
+                    {
+                        copy.uid
+                        for copy in copies
+                        if not (add and _carries(copy, labels=labels, value=value))
+                    }
+                )
+            )
+            if not uids:
+                continue
             store = session.store_labels if labels else session.store_flags
             reply = store(uids, (value,), add=add)
-            sent.append(_LabelStore(labels, frozenset({value}), add, frozenset(reply.modseqs)))
+            sent.append(
+                _LabelStore(
+                    labels, frozenset({value}), add, frozenset(uids), frozenset(reply.modseqs)
+                )
+            )
     except ImapError as error:
         raise WriteRefused(f"the server refused the label change: {error}") from None
     return tuple(sent)
@@ -1643,10 +1697,13 @@ def _undoing(
 ) -> dict[str, frozenset[str]]:
     """Work out what undo must store to put one message's labels back.
 
-    It is the reverse of each store that took the message, by :func:`_confirmed`. A store
-    that didn't name a message another store named had nothing to change on it, so its
-    reverse is left out: it would take away a label the message had before the move, or add
-    one it never had.
+    It is the reverse of each store that was sent for the message and took it, by
+    :func:`_confirmed`. A store never sent for it, as the target's for a message whose row
+    carried the target's label already (:func:`_relabel`, #268), changed nothing on it, so its
+    reverse is left out whatever :func:`_confirmed` reads, even where it can't tell, as
+    without CONDSTORE. So is the reverse of a store that didn't name a message another store
+    named: it had nothing to change on it. Either reverse would take away a label the message
+    had before the move, or add one it never had.
 
     Args:
         stores: The stores the move sent, from :func:`_relabel`, each with the UIDs
@@ -1665,7 +1722,7 @@ def _undoing(
         "remove_flags": frozenset(),
     }
     for store, took in stores:
-        if took is not None and uid not in took:
+        if uid not in store.sent or (took is not None and uid not in took):
             continue
         key = f"{'remove' if store.add else 'add'}_{'labels' if store.labels else 'flags'}"
         back[key] = back[key] | store.values

@@ -1439,17 +1439,24 @@ the change left them.
 
 A Gmail label move (`m` between two label views, D2) is up to four stores on All Mail's UIDs:
 `+X-GM-LABELS` of the target's label, `+FLAGS (\Flagged)` into Starred, `-X-GM-LABELS` of the
-source's label and `-FLAGS` out of Starred. `writes._confirmed` reads each one's MODSEQs on
-their own (#176). A store with nothing to change on a message draws no new mod-sequence for it
-(RFC 7162 §3.1.11; the contract suite checks it against Dovecot), so each store names the
-messages it changed:
+source's label and `-FLAGS` out of Starred. The first two go only to the messages whose rows
+lack the label, or the flag, as from All Mail (below), so each store is sent only where, as the
+list has it, it changes the message (#268). Sent to a message the target's list shows already,
+it would change nothing, and were its reply to name the message all the same, or nothing owed
+to tell, as without CONDSTORE, undo would take away a label the message had before `m`. Such a
+message gets only the source's store: it leaves the view as asked, keeps the label, and its
+undo puts back only what came off. A move all of whose messages have the target's label sends
+the source's store alone, and still says it moved them. `writes._confirmed` reads each store's
+MODSEQs on their own (#176). A store with nothing to change on a message draws no new
+mod-sequence for it (RFC 7162 §3.1.11; the contract suite checks it against Dovecot), so each
+store names the messages it changed:
 
 | The UID's stores | Read as | Written down | Undo |
 |---|---|---|---|
-| every one named it | moved | its row's labels | reverses every store |
+| every one sent for it named it | moved | its row's labels | reverses every store sent for it |
 | some did, some didn't | moved: the silent ones had nothing to change on it | its row's labels | reverses only those that named it |
 | none did, under CONDSTORE | gone, or labeled as the move would leave it already | nothing; a move none of whose messages moved is refused | has nothing for it |
-| no CONDSTORE | the server's word | its row's labels | reverses every store |
+| no CONDSTORE | the server's word | its row's labels | reverses every store sent for it |
 
 The row stays present, since the message never leaves All Mail, where it lives: it takes the
 new labels, so it leaves one view's list and joins the other's at once, and its vault copy
