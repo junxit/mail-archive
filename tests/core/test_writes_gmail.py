@@ -11,8 +11,9 @@ that Gmail with ``silent_fetch=False``.
 
 ``m`` from All Mail itself, where a search's hit is listed, adds the target view's label and
 takes none away, so no ``UID MOVE`` ever takes mail out of All Mail to put it in a view (#233).
-From one view to another, a message the target's list shows already gets no store of the
-target's label, or Starred's flag, so its undo puts back only what came off (#268).
+From one view to another, the target's store goes to every message, but counts as the move's
+only where the message's row lacked its label, or Starred's flag, so undo puts back only what
+came off and never takes off what a message had (#268, as the owner amended it).
 
 A label is a name, so it may hold a space, a quote or a character outside ASCII; only one that
 can't be sent at all refuses the move, or the undo, before anything is sent (#232).
@@ -648,9 +649,12 @@ def stores_sent(
 
 #: The servers a label move's stores may meet: one without CONDSTORE, where nothing is owed and
 #: every store counts as taking every message it was sent for; the fake's own, which names just
-#: the messages a store changed, as Dovecot does; and a stand-in for a Gmail that names every
+#: the messages a store changed, as Dovecot does; one that names nothing, as Gmail doesn't, so
+#: that a fetch stands in for the replies (#311); and a stand-in for a Gmail that names every
 #: message a store is sent for, changed or not (:func:`stores_sent`).
-SERVERS = pytest.mark.parametrize("server", ["no CONDSTORE", "CONDSTORE", "names every message"])
+SERVERS = pytest.mark.parametrize(
+    "server", ["no CONDSTORE", "CONDSTORE", "no reply", "names every message"]
+)
 
 
 @contextmanager
@@ -672,18 +676,33 @@ def account_on(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, server: str) -> 
         # a test's sync sees what webmail changed as the hourly one would.
         monkeypatch.setattr(core_sync, "FULL_FLAGS_INTERVAL", timedelta(0))
     with gmail_account(tmp_path, without=without) as gmail:
+        gmail.server.silent_fetch = server != "no reply"
         yield gmail
 
 
 #: Moves between two views into one whose label, or Starred's flag, the message has already:
-#: the labels and flags webmail gave it before the last sync, and the one store the move sends,
-#: the source's taken away, whose reverse is all its undo sends (#268).
+#: the labels and flags webmail gave it before the last sync, the target's store, which changes
+#: nothing on it, and the source's, whose reverse is all its undo sends (#268, as amended).
 ALREADY = pytest.mark.parametrize(
-    ("labels", "flags", "target", "source", "store"),
+    ("labels", "flags", "target", "source", "adds", "store"),
     [
-        (["\\Inbox", "Receipts"], [], RECEIPTS, INBOX, "X-GM-LABELS (\\Inbox)"),
-        (["\\Inbox"], ["\\Flagged"], STARRED, INBOX, "X-GM-LABELS (\\Inbox)"),
-        (["Receipts"], ["\\Flagged"], RECEIPTS, STARRED, "FLAGS (\\Flagged)"),
+        (
+            ["\\Inbox", "Receipts"],
+            [],
+            RECEIPTS,
+            INBOX,
+            "+X-GM-LABELS (Receipts)",
+            "X-GM-LABELS (\\Inbox)",
+        ),
+        (["\\Inbox"], ["\\Flagged"], STARRED, INBOX, "+FLAGS (\\Flagged)", "X-GM-LABELS (\\Inbox)"),
+        (
+            ["Receipts"],
+            ["\\Flagged"],
+            RECEIPTS,
+            STARRED,
+            "+X-GM-LABELS (Receipts)",
+            "FLAGS (\\Flagged)",
+        ),
     ],
     ids=["INBOX to a label it has", "INBOX to Starred, starred", "Starred to a label it has"],
 )
@@ -691,7 +710,7 @@ ALREADY = pytest.mark.parametrize(
 
 @SERVERS
 @ALREADY
-def test_a_move_to_a_view_the_message_is_in_already_sends_only_the_sources_store(
+def test_a_move_to_a_view_the_message_is_in_already_is_undone_by_the_sources_store_alone(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     server: str,
@@ -699,16 +718,18 @@ def test_a_move_to_a_view_the_message_is_in_already_sends_only_the_sources_store
     flags: list[str],
     target: MoveFolder,
     source: MoveFolder,
+    adds: str,
     store: str,
 ) -> None:
     """Webmail gave the message the target's label, or starred it, and the last sync saw it, so
-    the target's list shows it already. m from the source to the target sends no store of what
-    the message has, only the source's taken away: it leaves the source as asked, keeps the
-    label, or the star, and the note says it moved. u sends that store's reverse alone, so the
-    message is back in the source and still has the label, or the star, as before m, and the
-    next sync agrees. Sent the target's store too, a server with no CONDSTORE to tell, or a
-    Gmail that names a store with nothing to change, had u take away a label, or a star, the
-    message had before m (#268)."""
+    the target's list shows it already. m from the source to the target sends the target's
+    store all the same, which changes nothing on it, and the source's taken away: it leaves the
+    source as asked, keeps the label, or the star, and the note says it moved. The target's
+    store doesn't count as m's, since the row said the message had it, so u sends the source's
+    reverse alone: the message is back in the source and still has the label, or the star, as
+    before m, and the next sync agrees. Counted as m's, a server with no CONDSTORE to tell, a
+    Gmail that names a store with nothing to change, or the fetch that stands in for a reply
+    that names nothing, had u take away a label, or a star, the message had before m (#268)."""
     with account_on(tmp_path, monkeypatch, server) as gmail:
         gmail.relabel(1, labels)
         if flags:
@@ -716,7 +737,7 @@ def test_a_move_to_a_view_the_message_is_in_already_sends_only_the_sources_store
         gmail.sync()
         sent = stores_sent(gmail, monkeypatch, names_all=server == "names every message")
         done = gmail.move(target, source=source)
-        assert sent == [(f"-{store}", (1,))]
+        assert sent == [(adds, (1,)), (f"-{store}", (1,))]
         assert (done.uids, done.undo.words) == ((1,), f"Moved it to {target.name}")
         found = gmail.on_server(1)
         assert found is not None
@@ -740,15 +761,16 @@ def test_a_message_without_the_targets_label_still_gets_both_stores_and_both_rev
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, server: str
 ) -> None:
     """Of two messages in INBOX, webmail labeled the first Receipts before the last sync. m of
-    both to Receipts sends Receipts to the second alone and takes INBOX's label off both, as
-    before #268 for the second. u puts INBOX's label back on both, and takes Receipts off the
-    second alone: the first keeps the label it had before m, and the second is as it was."""
+    both to Receipts sends Receipts to both, which changes nothing on the first, and takes
+    INBOX's label off both. u puts INBOX's label back on both, and takes Receipts off the
+    second alone, the one it counts as m's: the first keeps the label it had before m, and the
+    second is as it was (#268)."""
     with account_on(tmp_path, monkeypatch, server) as gmail:
         gmail.relabel(1, ["\\Inbox", "Receipts"])
         gmail.sync()
         sent = stores_sent(gmail, monkeypatch, names_all=server == "names every message")
         done = gmail.move(RECEIPTS, 1, 2)
-        assert sent == [("+X-GM-LABELS (Receipts)", (2,)), ("-X-GM-LABELS (\\Inbox)", (1, 2))]
+        assert sent == [("+X-GM-LABELS (Receipts)", (1, 2)), ("-X-GM-LABELS (\\Inbox)", (1, 2))]
         assert (done.uids, done.undo.words) == ((1, 2), "Moved 2 messages to Receipts")
         assert (gmail.labels(1), gmail.labels(2)) == ({"Receipts"}, {"Receipts"})
         assert (gmail.row(1)[1], gmail.row(2)[1]) == ({"Receipts"}, {"Receipts"})
@@ -761,6 +783,54 @@ def test_a_message_without_the_targets_label_still_gets_both_stores_and_both_rev
         ]
         assert (gmail.labels(1), gmail.labels(2)) == ({"\\Inbox", "Receipts"}, {"\\Inbox"})
         assert (gmail.row(1)[1], gmail.row(2)[1]) == ({"\\Inbox", "Receipts"}, {"\\Inbox"})
+
+
+@SERVERS
+@pytest.mark.parametrize(
+    "case", ["a label webmail took off", "a star webmail took off", "a star this app took off"]
+)
+def test_a_row_out_of_date_about_the_target_still_lands_the_message_there(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, server: str, case: str
+) -> None:
+    """The row says the message is in the target's view already, but the server says it isn't:
+    webmail took the label, or the star, off since the last sync, or this app's own m took the
+    message out of Starred, whose flag the row keeps until the next sync writes it (D2). m sends
+    the target's store all the same, so the message lands in the target's view, as its note
+    says, rather than in no view at all. That store doesn't count as m's, since the row said
+    the message had the label, or the star: u takes away only the source's, so it puts the
+    message back where it was and leaves the target's on (#268, as the owner amended it)."""
+    with account_on(tmp_path, monkeypatch, server) as gmail:
+        stores_sent(gmail, monkeypatch, names_all=server == "names every message")
+        if case == "a label webmail took off":
+            gmail.relabel(1, ["\\Inbox", "Receipts"])
+            gmail.sync()
+            gmail.relabel(1, ["\\Inbox"])
+            target, source = RECEIPTS, INBOX
+            moved, undone = ({"Receipts"}, set()), ({"\\Inbox", "Receipts"}, set())
+            assert "Receipts" in gmail.row(1)[1]
+        else:
+            gmail.server.set_flags(ALL_MAIL, 1, ["\\Flagged"])
+            gmail.sync()
+            if case == "a star webmail took off":
+                gmail.server.set_flags(ALL_MAIL, 1, [])
+                target, source = STARRED, INBOX
+                moved, undone = (set(), {"\\Flagged"}), ({"\\Inbox"}, {"\\Flagged"})
+            else:
+                gmail.move(RECEIPTS, source=STARRED)  # The row keeps \Flagged until a sync.
+                target, source = STARRED, RECEIPTS
+                moved = ({"\\Inbox"}, {"\\Flagged"})
+                undone = ({"\\Inbox", "Receipts"}, {"\\Flagged"})
+            assert "\\Flagged" in gmail.row(1)[2]
+        done = gmail.move(target, source=source)
+        assert (done.uids, done.undo.words) == ((1,), f"Moved it to {target.name}")
+        found = gmail.on_server(1)
+        assert found is not None
+        assert (found.gm_labels, found.flags) == moved
+        assert undo(gmail.writer, gmail.cache, done.undo) == f"Moved it back to {source.name}."
+        found = gmail.on_server(1)
+        assert found is not None
+        assert (found.gm_labels, found.flags) == undone
+        assert gmail.places() == [IN_VAULT, IN_VAULT]
 
 
 # --- Flags, on a Gmail that sends no FETCH for a .SILENT store (#203) ---------------------------
@@ -945,18 +1015,27 @@ def test_a_change_another_client_takes_back_before_the_fetch_is_refused(
     """The stores went through, and another client put the labels back before the fetch, all of
     them or INBOX's alone. The fetch shows a new MODSEQ, but not the move, or the undo, made, so
     nothing is written down for it: m is refused and the row keeps its labels, or u is refused
-    and the row stays as m left it (#311)."""
+    and the row stays as m left it. The refusal says the message changed since, but not as
+    asked, rather than that the server changed nothing, which it did (#311, #429's review)."""
     gmail.server.silent_fetch = False
     if way == "the move":
         gmail.server.before("fetch_flags", lambda: gmail.relabel(1, since))
-        with pytest.raises(WriteRefused, match="changed nothing.*sync, then try again"):
+        with pytest.raises(WriteRefused) as refused:
             gmail.move()
+        assert str(refused.value) == (
+            "the server shows it changed since the move began, but not as moved: another client "
+            "may have changed it meanwhile; sync, then try again."
+        )
         assert gmail.row(1) == (True, {"\\Inbox"}, frozenset())
     else:
         done = gmail.move()
         gmail.server.before("fetch_flags", lambda: gmail.relabel(1, since))
-        with pytest.raises(WriteRefused, match="changed nothing.*sync to see where it is"):
+        with pytest.raises(WriteRefused) as refused:
             undo(gmail.writer, gmail.cache, done.undo)
+        assert str(refused.value) == (
+            "the server shows it changed since the undo began, but not as put back: another "
+            "client may have changed it meanwhile; sync to see where it is."
+        )
         assert gmail.row(1) == (True, {"Receipts"}, frozenset())
 
 
@@ -1592,6 +1671,13 @@ def _moved_into_starred_starred_already_and_back(gmail: Gmail) -> None:
     undo(gmail.writer, gmail.cache, gmail.move(STARRED).undo)
 
 
+def _moved_to_a_label_webmail_took_off_and_back(gmail: Gmail) -> None:
+    gmail.relabel(1, ["\\Inbox", "Receipts"])
+    gmail.sync()
+    gmail.relabel(1, ["\\Inbox"])
+    undo(gmail.writer, gmail.cache, gmail.move().undo)
+
+
 def _fetch_fails(gmail: Gmail) -> None:
     """Have the next fetch fail, where one follows a store: under CONDSTORE, on a server that
     names nothing. Armed elsewhere, nothing would take it but the sync after the scenario."""
@@ -1631,6 +1717,7 @@ SCENARIOS: dict[str, Callable[[Gmail], None]] = {
     "refused for a label that can't be sent": _refused_for_a_label_that_cant_be_sent,
     "to a label it has already and back": _moved_to_a_label_it_has_already_and_back,
     "into Starred, starred already, and back": _moved_into_starred_starred_already_and_back,
+    "to a label webmail took off, and back": _moved_to_a_label_webmail_took_off_and_back,
     "its fetch failing": _moved_with_its_fetch_failing,
     "undone, its fetch failing": _moved_and_undone_with_its_fetch_failing,
 }

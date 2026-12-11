@@ -366,9 +366,10 @@ The TUI:
   - **`m`** moves the message to another folder, picked from a list of the account's folders
     that hold mail; type to narrow it, `enter` moves, `esc` doesn't. On Gmail, a move between
     INBOX, Sent, Important and your labels adds and takes away labels, since those folders are
-    views of All Mail. A message that already has the label it is moved to, or for Starred the
-    star, keeps it: only the label of the folder it leaves is taken away, and `u` puts back only
-    that. A move to or from Trash or Spam is a move, and a message moved out of them into one
+    views of All Mail. A message the list shows with the label it is moved to, or for Starred
+    the star, keeps it, and `u` puts back only the label of the folder it left; if the list is
+    out of date and the message hasn't got it, the move gives it all the same, and `u` leaves it
+    on. A move to or from Trash or Spam is a move, and a message moved out of them into one
     of those folders shows there after the next sync. A message listed under All
     Mail itself, as a search's results, All Mail's own list and a conversation's messages list
     it, has no view to leave: `m` to one of those folders only adds its label, or for Starred
@@ -383,8 +384,9 @@ The TUI:
     changed, so a `UID FETCH` of their labels and flags follows to check, as for `U` and `s`,
     and a label move is written down for the mail it shows moved, with the labels it shows. For
     mail it shows no change for, as when another client deleted or relabeled it since the last
-    sync, the note says the server changed nothing, and the list catches up at the next sync.
-    A move into or out of Starred shows there after the next sync.
+    sync, the note says the server changed nothing, or, for mail another client changed while
+    it moved, that it changed but not as moved; the list catches up at the next sync. A move
+    into or out of Starred shows there after the next sync.
   - **`#`** deletes the message: it moves to the folder the server marks as Trash, which the
     server empties in its own time. Nothing is expunged. It asks first, and the question says
     whether your vault has a copy: a delete is your own choice, and needs none. Each delete is
