@@ -4,7 +4,10 @@ is written out here; none is real mail."""
 
 import io
 import os
+import signal
 import sqlite3
+import subprocess
+import sys
 import threading
 from collections.abc import Iterator
 from contextlib import closing
@@ -581,6 +584,58 @@ def test_an_import_killed_before_recording_its_files_records_them_once(
     assert (result.imported, result.already, result.state) == (6, 2, "done")
     assert result.bytes == 0  # Its files were there already.
     assert stored(vault, vault_db, "big") == (6, 6)
+
+
+#: A process that imports an MBOX into a vault, 50 messages a batch, and kills itself with
+#: SIGKILL in the batch its third argument numbers, once that batch's files are in cur/ and
+#: before their records commit: no handler, finally or rollback of its own runs.
+KILLED_IMPORT = """\
+import os, signal, sys
+from contextlib import closing
+from pathlib import Path
+from mail_archive.core import exchange
+from mail_archive.core.vault import open_vault
+
+vault = open_vault(Path(sys.argv[1]))
+batches = []
+record = exchange._ImportRun._record
+
+def killing(self, *args):
+    batches.append(None)
+    if len(batches) == int(sys.argv[3]):
+        os.kill(os.getpid(), signal.SIGKILL)
+    record(self, *args)
+
+exchange._ImportRun._record = killing
+with closing(vault.open_db()) as vault_db:
+    plan = exchange.start_import(vault, vault_db, Path(sys.argv[2]), exchange.Kind.MBOX)
+    exchange.run_import(vault, vault_db, plan, batch_size=50)
+"""
+
+
+def test_a_large_import_killed_outright_finishes_without_duplicates(
+    vault: Vault, vault_db: sqlite3.Connection, tmp_path: Path
+) -> None:
+    """The acceptance test: a 1,000-message import killed with SIGKILL in its fifth batch, with
+    that batch's files in cur/ but not recorded, finishes when run again, each message once."""
+    path = mbox_of(1_000, tmp_path / "large.mbox")
+    killed = subprocess.run(  # noqa: S603 - this interpreter, on a fixed script
+        [sys.executable, "-c", KILLED_IMPORT, str(vault.root), str(path), "5"],
+        check=False,
+        capture_output=True,
+        timeout=120,
+    )
+    assert killed.returncode == -signal.SIGKILL, killed.stderr.decode(errors="replace")
+    assert stored(vault, vault_db, "large") == (250, 200)
+    plan = start_import(vault, vault_db, path, Kind.MBOX)
+    assert (plan.resumed, plan.total) == (True, 1_002)
+    result = run_import(vault, vault_db, plan)
+    assert (result.imported, result.already, result.failed, result.state) == (800, 2, 0, "done")
+    assert stored(vault, vault_db, "large") == (1_000, 1_000)
+    shas = [row[0] for row in vault_db.execute("SELECT sha256 FROM imported_messages")]
+    assert len(set(shas)) == 1_000
+    states = dict(vault_db.execute("SELECT state, count(*) FROM import_items GROUP BY state"))
+    assert states == {"done": 1_002}
 
 
 def test_a_file_a_killed_import_left_in_tmp_is_removed(
