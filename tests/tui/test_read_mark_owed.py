@@ -29,6 +29,7 @@ import pytest
 from textual.pilot import Pilot
 
 from mail_archive.config import Account
+from mail_archive.core.listing import Row
 from mail_archive.core.opening import Where
 from mail_archive.core.state import Place
 from mail_archive.demo import MIN_SIZE
@@ -161,7 +162,7 @@ def unread_in_vault(app: MailArchiveApp) -> list[Key]:
     ]
 
 
-def row_of(app: MailArchiveApp, key: Key):  # noqa: ANN201 - a Row, or None
+def row_of(app: MailArchiveApp, key: Key) -> Row:
     """The list's row of a message, as the list shows it now."""
     return next(row for row in rows_shown(app) if row is not None and (row.kind, row.id) == key)
 
