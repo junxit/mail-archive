@@ -1928,8 +1928,14 @@ message from a label folder only removes the label, so the mail stays in All Mai
   the reader still shows the message, `U` hasn't taken it back, and its job finds the message
   unread in the header cache, where it first was (#407). One is owed at a time, the reader's
   message's, so holding `j` piles up nothing; one for a message the reader has left is dropped,
-  the list showing it unread again. `U` on the message, shown read, takes it back with no job, so
-  isn't turned away as a change running already. `s` doesn't make it unwanted, as it sets no
+  the list showing it unread again. `U` on the message, shown read, takes it back, so isn't
+  turned away as a change running already: it drops the owed mark, the opening's still owed and
+  one waiting from the same row, and its own job starts once the write running ends, as another
+  read mark of the message may be pending, its job running or waiting from its other row, which
+  the UI thread can't tell without a read. That job reads the header cache: unread still, it
+  sends nothing and says so; read, as another mark of the message got there first, it takes
+  `\Seen` away; either way it posts `ReadMarkUnwanted`, so no mark of the message that waits for
+  the vault, from either row, follows `U`. `s` doesn't make it unwanted, as it sets no
   `\Seen`, so `s` pressed as an unread message opens leaves it starred and read; a mark that
   waits for the vault, which `s` on its message drops, is #386's, and an owed mark that, made, finds
   the vault held becomes one. Made after the user's change to its message that kept it from

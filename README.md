@@ -418,8 +418,10 @@ The TUI:
   the mark of the message you come to waits for it, shown read, and is sent once that change
   has ended, if you're still reading the message: so `s` pressed as an unread message opens
   leaves it starred and read, and `u` right after takes the star back first, then the mark.
-  Meanwhile `U` on the message, shown read, takes the mark back, sending nothing, and moving on
-  to another message drops it: one waits at a time.
+  Meanwhile `U` on the message, shown read, takes the mark back: once that change ends, nothing
+  is sent while the message is still unread, and if another mark of it got there first, `U`
+  marks it unread again; either way no mark of it waiting for the vault follows. Moving on to
+  another message drops the mark: one waits at a time.
   While another job or command is using the vault, as a sync does for a moment
   after it has looked through an account, or an archive does while it runs, the mark waits,
   saying nothing: one for each message you come to, 20 at most, each sent once the vault is

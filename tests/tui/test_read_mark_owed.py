@@ -29,7 +29,7 @@ import pytest
 from textual.pilot import Pilot
 
 from mail_archive.config import Account
-from mail_archive.core.listing import Row
+from mail_archive.core.listing import Row, Scope
 from mail_archive.core.opening import Where
 from mail_archive.core.state import Place
 from mail_archive.demo import MIN_SIZE
@@ -44,7 +44,15 @@ from tests.core.test_logins import Clock
 from tests.tui.helpers import SIZE, app_on, settle
 from tests.tui.test_actions import to_folder
 from tests.tui.test_live import Logins, until
-from tests.tui.test_read_mark_waits import held
+from tests.tui.test_read_mark_waits import (
+    came_to,
+    held,
+    place_of,
+    seen_in_cache,
+    turned_away,
+    vault_row,
+)
+from tests.tui.test_read_mark_waits import unread_in_vault as unread_with_a_file
 from tests.tui.test_reader_logins import Key, listed, open_row, rows_shown
 from tests.tui.test_write_logins import Said
 from tests.tui.test_writes import cached_flags, done, server_flags, uid_of
@@ -258,8 +266,10 @@ async def test_u_while_the_read_mark_is_owed_leaves_the_message_unread(
 ) -> None:
     """In the same window, the read mark owed while the star's job runs, the list showing the
     message read: U takes the mark back, though a write runs, rather than be turned away as a
-    change running already, and sends nothing; once the star's job has ended, no read mark
-    follows, and the message is starred and unread on the server and in the list (#407)."""
+    change running already, the list showing the message unread at once; its own job, once the
+    star's has ended, finds the message unread in the header cache, sends nothing, and says so.
+    No read mark follows, and the message is starred and unread on the server and in the list
+    (#407)."""
     logins, login = Logins(demo), HeldLogin()
     logins.hold = login.hold
     app = app_on(demo, backends=logins.backends(), mark_read=True)
@@ -274,13 +284,15 @@ async def test_u_while_the_read_mark_is_owed_leaves_the_message_unread(
             await star_while_it_opens(pilot, app, read, login, key)
             await pilot.press("U")
             await until(lambda: row_of(app, key).unread, "the message shown unread again")
-            assert said.texts == [TAKEN_BACK], said.texts
+            assert said.texts == [], said.texts  # Not turned away: its job waits for the star.
         finally:
             read.opened.set()
             login.opened.set()
+        await until(lambda: TAKEN_BACK in said.texts, "U's job, once the star's has ended")
         await done(pilot, app)
         await pilot.pause(0.3)
         await done(pilot, app)
+        assert said.texts[-1] == TAKEN_BACK and not [t for t in said.texts if "running" in t]
         assert stores(demo) == [(folder, (uid,))]  # The star's alone.
         flags = server_flags(demo, folder, uid)
         assert "\\Flagged" in flags and "\\Seen" not in flags
@@ -382,6 +394,110 @@ async def test_a_late_read_mark_that_finds_the_vault_held_waits_for_it_as_any_do
         await done(pilot, app)
         assert "\\Seen" in server_flags(demo, folder, uid)
         assert [text for text in said.texts if "Can't" in text] == [], said.texts
+
+
+async def come_back(app: MailArchiveApp, pilot: Pilot[None], key: Key, twin: Key, row: str) -> None:
+    """Have the reader come to a message again: from the same row, which the list, read again,
+    shows unread, as the header cache has it; or from its other row, as the Vault scope lists
+    its vault copy."""
+    if row == "other row":
+        app.set_scope(Scope.VAULT)
+        await came_to(app, twin)
+        return
+    app.refresh_mail()  # As a job's end, or a poll, reads the list again.
+    await settle(pilot, jobs=False)
+    reader = app.query_one(ReaderPane)
+    shown = reader.row
+    if shown is None or (shown.kind, shown.id) != key:
+        await open_row(app, key)
+
+
+@pytest.mark.parametrize("row", ["same row", "other row"])
+@pytest.mark.parametrize("pending", ["waits for the vault", "runs"])
+async def test_u_taking_back_an_owed_mark_leaves_no_other_read_mark_to_mark_it_read(
+    demo: DemoMailbox, monkeypatch: pytest.MonkeyPatch, pending: str, row: str
+) -> None:
+    """A read mark of a message is pending: waiting for the vault, which another command holds,
+    or its job running, its login held at the server. The reader comes to the message again,
+    from the same row or from its other row, while a write runs: m moving another message, or
+    that read mark's own job; so its new read mark is owed, the list showing it read. U on it
+    takes the owed mark back, and its own job, once the write running ends, reads the header
+    cache. With the other mark waiting, the message is unread there: U's job sends nothing,
+    says so, and drops the waiting mark, from either row, so none is made once the vault is let
+    go. With the other mark's job running, that one has made the message read by then: U's job
+    takes \\Seen away, as U does on any read message. Either way the message ends unread on
+    the server and in the header cache, as U said (#407, review)."""
+    logins, login = Logins(demo), HeldLogin()
+    logins.hold = login.hold
+    app = app_on(demo, backends=logins.backends(), mark_read=True)
+    app.mark_seconds = 0.05  # Look at the vault often, for a mark that waits for it.
+    said, started = Said(app), writes_started(app, monkeypatch)
+    async with app.run_test(size=SIZE) as pilot:
+        await on_work_inbox(pilot, app)
+        key = unread_with_a_file(app, demo)
+        folder, uid = place_of(demo, key)
+        twin = vault_row(demo, folder, uid)
+        moved = next(  # Read, only on the server: m moves it, and no read mark is owed for it.
+            (one.kind, one.id)
+            for one in rows_shown(app)
+            if one is not None
+            and not one.unread
+            and one.messages == 1
+            and (one.kind, one.id) in set(listed(app, Place.SERVER_ONLY))
+        )
+        demo.servers[WORK].calls.clear()
+        try:
+            if pending == "waits for the vault":
+                with held(demo):  # Another command holds the vault, as an archive does.
+                    started.clear()
+                    await open_row(app, key)
+                    await turned_away(started, app)
+                    assert app._waiting
+                    await open_row(app, moved)
+                    login.armed = True
+                    await pilot.press("m")
+                    await settle(pilot)
+                    await pilot.press(*"Archive")
+                    await settle(pilot)
+                    await pilot.pause(0.5)  # The picker ignores Enter until it can be read.
+                    await pilot.press("enter")
+                    await until(login.reached.is_set, "the move's login, held at the server")
+                    await come_back(app, pilot, key, twin, row)
+                    await until(lambda: app._owed is not None, "the mark owed, the move running")
+                    said.texts.clear()
+                    await pilot.press("U")
+                    login.opened.set()
+                    await until(lambda: TAKEN_BACK in said.texts, "U's job, once the move ends")
+                    await settle(pilot, jobs=False)
+                await pilot.pause(0.5)  # Ten looks at the vault, let go: no mark is made.
+            else:
+                login.armed = True
+                await open_row(app, key)
+                await until(login.reached.is_set, "its read mark's login, held at the server")
+                if row == "other row":
+                    await come_back(app, pilot, key, twin, row)
+                else:  # The Server scope lists the same row afresh: the reader comes to it.
+                    app.set_scope(Scope.SERVER)
+                    await settle(pilot, jobs=False)
+                    shown = app.query_one(ReaderPane).row
+                    if shown is None or (shown.kind, shown.id) != key:
+                        await open_row(app, key)
+                await until(lambda: app._owed is not None, "the mark owed, the first one running")
+                said.texts.clear()
+                await pilot.press("U")
+                login.opened.set()
+                await until(lambda: "Marked it unread." in said.texts, "U's job, taking \\Seen")
+        finally:
+            login.opened.set()
+        await done(pilot, app)
+        await settle(pilot)
+        await done(pilot, app)
+        assert "\\Seen" not in server_flags(demo, folder, uid), stores(demo)
+        assert not seen_in_cache(demo, key)
+        assert not [text for text in said.texts if "running already" in text], said.texts
+        assert stores(demo) == (
+            [] if pending == "waits for the vault" else [(folder, (uid,)), (folder, (uid,))]
+        )
 
 
 async def test_with_the_password_missing_opening_a_message_starts_no_read_mark(

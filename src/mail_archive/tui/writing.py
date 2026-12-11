@@ -302,11 +302,13 @@ class ReadMarkWaits(Message):
 
 class ReadMarkUnwanted(Message):
     """A flag change of the user's other than marking read, ``U`` taking ``\\Seen`` away or
-    ``s``, is about to be stored on a message: no read mark that waits for the vault for it is
-    wanted any more, whichever of the message's rows it was opened from, as its vault row in the
-    Vault scope and its server row in the others name it by different ids. The app drops it, so
-    that none made late undoes the change (#386). It comes before the job's end, whose look at the
-    vault would make it, and no read mark's job runs meanwhile, as the job holds the write slot.
+    ``s``, is about to be stored on a message, or ``U`` has taken back a read mark that never
+    reached the server, leaving the message unread (#407): no read mark that waits for the vault
+    for it is wanted any more, whichever of the message's rows it was opened from, as its vault
+    row in the Vault scope and its server row in the others name it by different ids. The app
+    drops it, so that none made late undoes the change (#386). It comes before the job's end,
+    whose look at the vault would make it, and no read mark's job runs meanwhile, as the job
+    holds the write slot.
 
     Attributes:
         at: Where the message is on the server.
@@ -386,11 +388,14 @@ def flags(
             nothing for a message the header cache has read, or no longer has, asking the cache
             before it takes the lock or logs in, so that it makes no login for nothing (#386).
         taking_back: Whether it is ``U`` taking ``\\Seen`` away from a message whose read mark
-            waits for the vault, shown read: while the header cache has the message unread, as
-            it does unless another client read it meanwhile, that mark never reached the server,
+            waits for the vault (#386), or was owed while a write ran (#407), shown read: while
+            the header cache has the message unread, as it does unless another client read it
+            meanwhile, or another read mark of it reached the server first, that mark never did,
             so it sends nothing, takes neither the lock nor a login, and says
             :data:`TAKEN_BACK`; otherwise it takes ``\\Seen`` away, as ``U`` does on any read
-            message (#386).
+            message. Either way it tells the app where the message is first
+            (:class:`ReadMarkUnwanted`), so that no read mark of it that waits for the vault,
+            from either of its rows, is made after ``U``.
         beneath: How many of the undo stack's newest steps the change goes under: for a read
             mark that a change of the user's to its message kept from starting, that change's,
             so that ``u`` right after takes the user's change back first (#407); else 0.
@@ -405,6 +410,7 @@ def flags(
             if quiet and not _wanted(change, found):
                 return  # Gone, read, or another message by now: no login for nothing (#386).
             if taking_back and found is not None and _has(change, found):
+                reporter.post(ReadMarkUnwanted(_at(found)))  # Nor one from its other row.
                 reporter.note(TAKEN_BACK)  # Unread still: the read mark is simply not made.
                 return
             at = None if found is None else _at(found)
@@ -419,6 +425,7 @@ def flags(
         if quiet and not _wanted(change, copy):
             return  # The read mark, of a message read, or another, since it asked (#386).
         if taking_back and _has(change, copy):
+            reporter.post(ReadMarkUnwanted(_at(copy)))  # Nor one from its other row.
             reporter.note(TAKEN_BACK)  # Unread again since it asked: nothing to take away.
             return
         if not quiet and "\\Seen" not in change.add:  # U taking \Seen away, or s (#386).

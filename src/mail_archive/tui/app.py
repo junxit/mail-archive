@@ -568,10 +568,12 @@ class MailArchiveApp(App[None]):
         # starting, to be made once that write ends, while it is still wanted: one at a time,
         # the reader's message's (#407). With it, the flag change of the user's that runs now
         # and sets no \Seen, which a read mark it keeps from starting goes under on the undo
-        # stack; and the step u is undoing now, which may change the message's \Seen.
+        # stack; the step u is undoing now, which may change the message's \Seen; and U's
+        # take-back of an owed mark, whose job reads the cache once that write ends.
         self._owed: _Mark | None = None
         self._changing: _Changing | None = None
         self._undoing: tuple[Job, Undoable] | None = None
+        self._taking_back: writing.Change | None = None
         self._marks = 0
         self._marking: _Marking | None = None
         self._mark_timer: Timer | None = None
@@ -1450,10 +1452,18 @@ class MailArchiveApp(App[None]):
 
     def _take_back_owed_mark(self) -> bool:
         """Take back the read mark that the reader's message owes while a write runs, as ``U``
-        on the message, shown read, says how it reads (#407): nothing was sent, so nothing is,
-        and no job starts, so ``U`` isn't turned away as a change running already; the list
-        shows the message unread again, and the note says so. Shown unread, as after the list
-        is read again, ``U`` marks it read as ever, once the write running lets it.
+        on the message, shown read, says how it reads (#407): it is dropped, and the list shows
+        the message unread again, so ``U`` isn't turned away as a change running already. So is
+        a read mark of the message still owed by its opening, or waiting for the vault from the
+        same row. Another read mark of it may be on its way, its job running, or wait from its
+        other row, which the UI thread can't tell without a read: so ``U``'s own job, taking
+        the mark back, starts once the write running ends (:meth:`_start_taking_back`). It
+        reads the header cache: unread still, it sends nothing and says so; read, as another
+        read mark of it or another client made it, it takes ``\\Seen`` away, as ``U`` does on
+        any read message; and either way it has the app drop a read mark of the message that
+        waits for the vault, from either row (:class:`writing.ReadMarkUnwanted`), as #386's
+        ``U`` does. Shown unread, as after the list is read again, ``U`` marks it read as ever,
+        once the write running lets it.
 
         Returns:
             Whether it took one back.
@@ -1464,8 +1474,23 @@ class MailArchiveApp(App[None]):
         if self.query_one(MessageList).unread_shown(mark.key) is not False:
             return False
         self._drop_owed_mark()
-        self.notify(writing.TAKEN_BACK, markup=False)
+        self._forget_read_mark(mark.key)  # A mark that waits, from the same row.
+        if self._unmarked == mark.key:
+            self._unmarked = None
+        if self._unmarked_in_thread is not None and self._unmarked_in_thread[0] == mark.key:
+            self._unmarked_in_thread = None
+        unseen = frozenset({"\\Seen"})
+        self._taking_back = dataclasses.replace(mark.change, add=frozenset(), remove=unseen)
         return True
+
+    def _start_taking_back(self) -> None:
+        """Start ``U``'s job that takes back a read mark owed while a write ran, once no write
+        runs (:meth:`_take_back_owed_mark`, #407). The list shows the message unread already."""
+        change = self._taking_back
+        if change is None or writing.KIND in self.jobs or not self._panes_mounted:
+            return
+        self._taking_back = None
+        self._start_flags(change, taking_back=True)
 
     async def _open_conversation(self, row: Row) -> None:
         """Open a conversation for the thread view: read its messages on the data thread, then
@@ -2156,9 +2181,9 @@ class MailArchiveApp(App[None]):
         isn't made after the star.
 
         ``U`` on a message whose read mark is owed while a write runs, shown read, takes it back,
-        with no job, so not turned away as a change running already (#407). ``s`` can't drop an
-        owed one: it is turned away while the write runs, and the ``s`` that runs keeps it, as
-        it sets no ``\\Seen``."""
+        its own job starting once that write ends, so not turned away as a change running
+        already (:meth:`_take_back_owed_mark`, #407). ``s`` can't drop an owed one: it is turned
+        away while the write runs, and the ``s`` that runs keeps it, as it sets no ``\\Seen``."""
         if flag == "\\Seen" and self._take_back_owed_mark():
             return
         change = self._change()
@@ -2974,6 +2999,7 @@ class MailArchiveApp(App[None]):
             self._changing = None
         if self._undoing is not None and self._undoing[0] is job:
             self._undoing = None
+        self._start_taking_back()  # U's, first: it was pressed before any owed now (#407).
         self._make_owed_mark()  # Once no write runs: its job takes the write slot (#407).
         if not waits:
             self._try_read_mark()
