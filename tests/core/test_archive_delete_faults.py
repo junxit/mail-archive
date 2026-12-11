@@ -56,7 +56,7 @@ WHEN = datetime(2026, 3, 14, 9, 26, tzinfo=UTC)
 
 #: How many examples the default run tries: enough to reach each kind of step, few enough to
 #: keep the fast suite fast (D14).
-EXAMPLES = 12
+EXAMPLES = 25
 
 #: The sweep's examples, Phase 3's exit criterion.
 SWEEP = 1_000
@@ -326,13 +326,12 @@ def steps_of_a_whole_run(base: Path, scenario: Scenario) -> int:
         How many steps it took.
     """
     faults = Faults()
-    with tempfile.TemporaryDirectory(dir=base) as root:
+    with tempfile.TemporaryDirectory(dir=base) as root, faulty(faults):
         world = World(Path(root), scenario)
         try:
-            with faulty(faults):
-                faults.arm(None)
-                clear(world, scenario, None)
-                faults.armed = False
+            faults.arm(None)
+            clear(world, scenario, None)
+            faults.armed = False
         finally:
             world.close()
     return faults.count
@@ -413,25 +412,25 @@ def crash_and_resume(base: Path, scenario: Scenario, data: st.DataObject) -> Non
     whole = steps_of_a_whole_run(base, scenario)
     crashes = data.draw(st.lists(st.integers(1, whole), min_size=1, max_size=CRASHES))
     faults = Faults()
-    with tempfile.TemporaryDirectory(dir=base) as root:
+    # The world is made inside too, so that its archive's flushes are counted out as well.
+    with tempfile.TemporaryDirectory(dir=base) as root, faulty(faults):
         world = World(Path(root), scenario)
         try:
-            with faulty(faults):
-                # The last run is never killed, so it ends the job.
-                for number, crash_at in enumerate([*crashes, None]):
-                    if number and scenario.sync_between[number - 1]:
-                        sync(world.server, world.cache)
-                    go, job = world.next_run()
-                    if not go:
-                        break  # A run ended the job before its crash came.
-                    faults.arm(crash_at)
-                    try:
-                        clear(world, scenario, job)
-                    except Crash:
-                        world.close()
-                        world.open()
-                    finally:
-                        faults.armed = False
+            # The last run is never killed, so it ends the job.
+            for number, crash_at in enumerate([*crashes, None]):
+                if number and scenario.sync_between[number - 1]:
+                    sync(world.server, world.cache)
+                go, job = world.next_run()
+                if not go:
+                    break  # A run ended the job before its crash came.
+                faults.arm(crash_at)
+                try:
+                    clear(world, scenario, job)
+                except Crash:
+                    world.close()
+                    world.open()
+                finally:
+                    faults.armed = False
             check(world, scenario)
         finally:
             world.close()

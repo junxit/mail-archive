@@ -263,6 +263,37 @@ def test_a_move_without_move_uses_copy_and_uid_expunge(
     assert writer.search_all_uids() == [other]
 
 
+def test_an_expunge_removes_only_the_uids_it_names(
+    server: ContractServer, writer: WritableSession
+) -> None:
+    """``expunge`` flags its UIDs ``\\Deleted`` and expunges them alone (#14): a message another
+    client flagged ``\\Deleted`` stays, as ``UID EXPUNGE`` keeps it, where a plain ``EXPUNGE``
+    would take it too (D9, invariant 2)."""
+    gone = server.append("INBOX", note(1), internal_date=WHEN)
+    flagged = server.append("INBOX", note(2), internal_date=WHEN)
+    writer.select("INBOX")
+    writer.store_flags([flagged], ["\\Deleted"], add=True)
+    writer.expunge([gone])
+    assert writer.search_all_uids() == [flagged]
+    writer.select(trash(writer))
+    assert writer.search_all_uids() == []
+
+
+def test_an_expunge_of_no_uids_sends_nothing(
+    server: ContractServer, writer: WritableSession
+) -> None:
+    """Expunging no messages does nothing."""
+    uid = server.append("INBOX", note(1), internal_date=WHEN)
+    writer.select("INBOX")
+    writer.expunge([])
+    assert writer.search_all_uids() == [uid]
+
+
+def test_an_expunge_needs_uidplus(writer: WritableSession) -> None:
+    """``UID EXPUNGE`` is UIDPLUS's: every server the suite runs offers it."""
+    assert "UIDPLUS" in writer.capabilities()
+
+
 def test_append_returns_the_new_uid(server: ContractServer, writer: WritableSession) -> None:
     """APPEND adds the message, with its flags and date, and reports its UID under UIDPLUS."""
     if not server.carries(PLAIN):
