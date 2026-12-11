@@ -1,0 +1,1 @@
+- Changed: D14 gives the fast suite's real bound, four CI shard jobs, each within its 20-minute limit, instead of about a minute (d14-suite-time)
