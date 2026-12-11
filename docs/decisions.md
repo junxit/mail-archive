@@ -360,7 +360,11 @@ list, `space` selects.
 
 - **The default run.** `uv run pytest` runs the fast suite: unit tests, the fake-server suite,
   fault injection with a bounded number of examples, and Textual Pilot and snapshot tests. It
-  needs no network and no Docker, and stays under about a minute.
+  needs no network and no Docker. CI runs it as four shard jobs, each within its 20-minute
+  limit (#409).
+  - Changed 2026-12-11, as the owner approved. It used to say the fast suite stayed under about
+    a minute. By 2026-12-06, CI's single test job took about 22 minutes at the median and up
+    to 29, so #409 split it into four shard jobs.
 - **Markers.** Two markers, registered in `pyproject.toml`, are left out of the default run:
 
   | Marker | Runs | In CI | CI job added by | Run locally |
