@@ -6,17 +6,21 @@ from datetime import UTC, datetime, tzinfo
 from pathlib import Path
 from weakref import WeakKeyDictionary
 
+from rich.text import Text
 from textual.notifications import Notification, Notifications
 from textual.pilot import Pilot
 from textual.widget import Widget
+from textual.widgets import Static
 
 from mail_archive.backends import Backends
 from mail_archive.config import Config, load_config
 from mail_archive.demo.mailbox import DemoMailbox
 from mail_archive.tui.app import MailArchiveApp
+from mail_archive.tui.widgets.body import MessageBody
 from mail_archive.tui.widgets.explorer import ExplorerTree
 from mail_archive.tui.widgets.message_list import MessageList
 from mail_archive.tui.widgets.reader import ReaderPane
+from mail_archive.tui.widgets.thread import MessageCard, ThreadView
 
 #: The tests' clock: the day after the demo's newest mail, so dates read "Yesterday" and so on
 #: the same way on every run.
@@ -127,6 +131,42 @@ def drawn(app: MailArchiveApp) -> bool:
         for worker in app.workers
         if worker.name != "mail-data" and not worker.name.startswith("job:")
     )
+
+
+async def body_laid_out_late(pilot: Pilot[None], *, overtaken: bool = True) -> MessageCard:
+    """Make the body of the card above the reader's current card 20 rows taller once the reader
+    has put its place back, as a body whose widgets are laid out a refresh or more after it
+    arrives is, and have Textual lay out what is in view alone, for a scroll, before the screen
+    reads the body's request to be laid out: as Pilot's pause, or the screen's update timer, can
+    come between the two. Then settle.
+
+    Textual's full layout leaves no map of what is in view, so that layout of what is in view
+    takes every widget in it as new, the reader too, and finds the body's new height first: it
+    sets the reader's height without calling the reader's watcher of it (#411).
+
+    Args:
+        pilot: The app's pilot, the main screen showing a conversation.
+        overtaken: Have that layout of what is in view come first; False to have the body laid
+            out as it is with nothing between.
+
+    Returns:
+        The current card, which the reader is to go on holding.
+    """
+    view = pilot.app.query_one(ReaderPane).query_one(ThreadView)
+    card = view.current_card
+    assert card is not None and view.cards.index(card) > 0
+    above = view.cards[view.cards.index(card) - 1]
+    widget = above.query_one(MessageBody).query(Static).first()
+    screen = widget.screen
+    screen._refresh_layout()  # A full layout, which leaves no map of what is in view.
+    widget.update(Text("\n".join(f"Laid out late, line {each}." for each in range(1, 21))))
+    if overtaken:
+        # The widget's idle: its containers' arrangements cleared, its request sent on.
+        widget._check_refresh()
+        screen._scroll_required = True  # A scroll anywhere on the screen.
+        screen._on_timer_update()  # What is in view laid out before the screen reads it.
+    await settle(pilot)
+    return card
 
 
 def laid_out(app: MailArchiveApp) -> bool:

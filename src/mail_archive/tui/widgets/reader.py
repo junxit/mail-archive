@@ -996,6 +996,35 @@ class ReaderPane(VerticalScroll):
             self._place_later()
         self._cover_later()
 
+    def _size_updated(
+        self, size: Size, virtual_size: Size, container_size: Size, layout: bool = True
+    ) -> bool:
+        """Take the pane's new size as Textual does, and answer a change in the height of what it
+        holds as :meth:`watch_virtual_size` does, however Textual sets it.
+
+        Textual lays out only what is in view after a scroll, and sets the height it finds then
+        without calling the watcher (``layout`` False). That layout can be the first to find a
+        body laid out late: one whose request to be laid out was still on its way to the screen
+        when the scroll's refresh came, which then takes it in all the same. The full layout that
+        follows finds the height as it is and calls nothing, so the view would stay short of the
+        card it holds for good, the rows the body added above it (#411).
+
+        Args:
+            size: The pane's size on the screen.
+            virtual_size: The size of what it holds.
+            container_size: The size of its container.
+            layout: Whether Textual calls the watchers of the size: False for its layout of what
+                is in view alone.
+
+        Returns:
+            Whether any of the sizes changed, for Textual to send the pane a resize.
+        """
+        before = self.virtual_size
+        resized = super()._size_updated(size, virtual_size, container_size, layout)
+        if not layout and self.virtual_size != before:
+            self.watch_virtual_size(before, self.virtual_size)
+        return resized
+
     # --- The scroll bar (#134) ----------------------------------------------------------------
 
     @property
