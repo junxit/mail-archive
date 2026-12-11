@@ -1013,6 +1013,24 @@ def test_a_fetch_that_shows_no_labels_confirms_nothing(
     assert gmail.row(1) == (True, {"\\Inbox"}, frozenset())
 
 
+def test_a_folder_whose_select_reports_no_highestmodseq_fetches_nothing(
+    gmail: Gmail, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A SELECT that reports no HIGHESTMODSEQ, as for a folder with NOMODSEQ, leaves no MODSEQ
+    to tell this move's change from an older one, so nothing is fetched, and a move no store
+    names is refused, as for a flag change (#203, #311)."""
+    gmail.server.silent_fetch = False
+    real = gmail.writer.select
+    monkeypatch.setattr(
+        gmail.writer, "select", lambda folder: replace(real(folder), highest_modseq=None)
+    )
+    gmail.server.calls.clear()
+    with pytest.raises(WriteRefused, match="changed nothing"):
+        gmail.move()
+    assert on_the_wire(gmail) == ["SELECT", "UID STORE", "UID STORE"]
+    assert gmail.row(1) == (True, {"\\Inbox"}, frozenset())
+
+
 # --- From All Mail itself (#233) ----------------------------------------------------------------
 
 
