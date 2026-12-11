@@ -63,7 +63,16 @@ from mail_archive.tui.widgets.sidebar import Sidebar
 from mail_archive.tui.widgets.status_bar import StatusBar
 from mail_archive.tui.work import Job, run_body
 from tests.conftest import MemoryKeyring, copy_demo
-from tests.tui.helpers import NARROW_SIZE, NOW, SIZE, app_on, config_of, screen_text, settle
+from tests.tui.helpers import (
+    NARROW_SIZE,
+    NOW,
+    SIZE,
+    app_on,
+    body_laid_out_late,
+    config_of,
+    screen_text,
+    settle,
+)
 from tests.tui.test_actions import Recorder, notes, until
 
 SECRET = "tui-" + "pass-" + "5678"
@@ -302,6 +311,41 @@ async def test_a_look_picked_draws_the_screen_as_a_run_started_with_it(
     assert (again.theme, again.glyphs) == (LIGHT.name, glyphs)
     async with again.run_test(size=SIZE) as pilot:
         await settle(pilot)
+        started = again.export_screenshot()
+    assert drawn(picked) == drawn(started)
+
+
+async def test_a_body_laid_out_late_leaves_a_picked_theme_drawn_as_a_run_started_with_it(
+    demo_mailbox: DemoMailbox,
+) -> None:
+    """The theme test's failure, made on demand (#411): in the run that picks the light theme, a
+    body above the current card is laid out late, by Textual's layout of what is in view alone
+    after a scroll, which sets the reader's height without its watcher. The reader goes on
+    holding the newest message's card at the end of the view, so the screen draws as a run
+    started in the theme does; it was left short of the card for good, by the rows the body
+    added, as CI's failed run showed it 12 rows short."""
+
+    def drawn(svg: str) -> str:
+        return re.sub(r"terminal-\d+", "terminal", svg)  # The export's own id.
+
+    # As in the theme test: both runs fetch the reader's message, and its banner says the same.
+    path = demo_mailbox.backends.config_path
+    path.write_text("body_cache_mb = 0\n" + path.read_text())
+    app = app_on(demo_mailbox)
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot)
+        await body_laid_out_late(pilot)
+        await pilot.press("comma")
+        await pilot.pause()
+        await pilot.click("#theme-light")
+        await until(pilot, lambda: not app.jobs, "the save")
+        await pilot.press("escape")
+        await settle(pilot)
+        picked = app.export_screenshot()
+    again = app_on(demo_mailbox)
+    async with again.run_test(size=SIZE) as pilot:
+        await settle(pilot)
+        await body_laid_out_late(pilot, overtaken=False)  # The same body, nothing between.
         started = again.export_screenshot()
     assert drawn(picked) == drawn(started)
 

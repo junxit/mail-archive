@@ -30,9 +30,10 @@ from mail_archive.tui.widgets.reader import Loaded, Problem, ReaderPane
 from mail_archive.tui.widgets.sidebar import Sidebar
 from tests.conftest import copy_demo
 from tests.test_autodetect import ISPDB, FakeLookups, document
-from tests.tui.helpers import NARROW_SIZE, SIZE, app_on, settle
+from tests.tui.helpers import NARROW_SIZE, SIZE, app_on, body_laid_out_late, settle
 from tests.tui.test_actions import until
 from tests.tui.test_conversations import app_of, made_backends
+from tests.tui.test_long_conversations import scrolled_to
 from tests.tui.test_thread_cards import cards_server
 
 #: The sizes and themes the main screen, the settings and the add-account screen are pinned at.
@@ -258,6 +259,36 @@ def test_a_conversations_cards_in_the_light_theme(
     lists in the light theme's colors."""
     app = cards_app(tmp_path, monkeypatch, theme="light")
     assert snap_compare(app, terminal_size=SIZE, run_before=settle)
+
+
+@pytest.mark.parametrize(
+    "shown",
+    [
+        "the main screen as it opens, under the settings and the keys screens",
+        "a conversation expanded",
+        "a conversation's cards in the light theme",
+    ],
+)
+async def test_each_snapshots_reader_holds_its_card_when_a_body_is_laid_out_late(
+    demo_mailbox: DemoMailbox, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shown: str
+) -> None:
+    """These snapshots' failures, made on demand (#411): each draws the reader's thread view,
+    the current card held at the top of the view, as far as it goes; the settings and the keys
+    screens draw it at the main screen's right, beside them. A body above the card laid out late,
+    by Textual's layout of what is in view alone after a scroll, which sets the reader's height
+    without its watcher, leaves the card held all the same; it left the view short of it for
+    good, by the rows the body added, a screen no snapshot pins."""
+    if shown.startswith("a conversation's cards"):
+        app = cards_app(tmp_path, monkeypatch, theme="light")
+    else:
+        app = app_on(demo_mailbox)
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot)
+        if shown == "a conversation expanded":
+            await pilot.press("right")
+            await settle(pilot)
+        card = await body_laid_out_late(pilot)
+        assert scrolled_to(app, card)
 
 
 def test_the_keys_screen(demo_mailbox: DemoMailbox, snap_compare: Callable[..., bool]) -> None:

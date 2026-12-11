@@ -42,7 +42,7 @@ from mail_archive.tui.widgets.thread import (
     ThreadView,
 )
 from tests.messages import crlf
-from tests.tui.helpers import SIZE, screen_text, settle
+from tests.tui.helpers import SIZE, body_laid_out_late, screen_text, settle
 from tests.tui.test_conversations import app_of, made_backends, single
 from tests.tui.test_long_conversations import (
     LONG,
@@ -711,6 +711,28 @@ async def test_home_and_end_in_the_reader_go_to_the_first_and_last_message_in_on
         await pilot.press("home")
         await settle(pilot)
         assert messages.cursor == 0
+
+
+async def test_a_body_laid_out_late_leaves_the_view_at_the_end_that_end_goes_to(
+    long_mailbox: Backends,
+) -> None:
+    """The Home and End test's failure, made on demand (#411): opened at its newest, the
+    conversation of 300 messages holds the newest card at the end of the view, and goes on
+    holding it there once a body above it is laid out late, by Textual's layout of what is in view
+    alone after a scroll, which sets the reader's height without its watcher. So the view sampled
+    there is the end that End goes to; it was left short of it for good, by the rows the body
+    added, as CI's failed run sampled it 7 rows short."""
+    app = app_of(long_mailbox)
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot, seconds=30)
+        await opened(pilot, conversation_at(app, LONG))
+        reader = app.query_one(ReaderPane)
+        card = await body_laid_out_late(pilot)
+        assert scrolled_to(app, card)
+        newest = round(reader.scroll_y)
+        await pilot.press("l", "end")
+        await settle(pilot)
+        assert round(reader.scroll_y) == round(reader.max_scroll_y) == newest
 
 
 async def test_k_steps_find_their_cards_without_laying_out_the_whole_screen(

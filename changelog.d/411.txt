@@ -1,0 +1,1 @@
+- Fixed: a conversation's view no longer stops short of the message it holds when a body above that message is laid out late, after a scroll (#411)
