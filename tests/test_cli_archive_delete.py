@@ -1,0 +1,202 @@
+"""The archive-delete and jobs commands (#14), against fake servers."""
+
+from datetime import UTC, datetime
+
+import pytest
+
+from mail_archive import cli
+from mail_archive.cli import main
+from mail_archive.config import Account, config_path, default_vault, load_config
+from mail_archive.core.imap import ImapSession, WritableSession
+from mail_archive.demo.fake_server import FakeImapServer
+from tests.messages import note
+from tests.test_config import write_config
+
+WHEN = datetime(2026, 9, 24, 7, 30, tzinfo=UTC)
+
+WORK = """\
+[[accounts]]
+id = "work"
+email = "jade@work.example"
+host = "mail.work.example"
+"""
+
+#: The session methods that write, which a dry run never calls.
+WRITES = {"select", "store_flags", "store_labels", "move", "expunge", "append"}
+
+
+@pytest.fixture
+def servers(monkeypatch: pytest.MonkeyPatch) -> dict[str, FakeImapServer]:
+    """Route each account's sessions, read-only and writable, to a fake server of its own."""
+    found: dict[str, FakeImapServer] = {}
+
+    def read_only(account: Account, *, password: str | None = None) -> ImapSession:
+        return found[account.id].connect()
+
+    def writable(account: Account, *, password: str) -> WritableSession:
+        return found[account.id].connect_writable()
+
+    monkeypatch.setattr(cli, "open_session", read_only)
+    monkeypatch.setattr(cli, "open_writable_session", writable)
+    monkeypatch.setattr(cli, "get_password", lambda account: "")
+    return found
+
+
+def work(
+    servers: dict[str, FakeImapServer],
+    *,
+    extra: str = "",
+    without: frozenset[str] = frozenset(),
+) -> FakeImapServer:
+    """The work account's server, with three notes in INBOX and a Trash folder, synced."""
+    write_config(WORK + extra)
+    server = servers["work"] = FakeImapServer(without=without)
+    server.add_folder("Trash", special_use="\\Trash")
+    for number in range(3):
+        server.add_message("INBOX", note(number), internal_date=WHEN)
+    assert main(["sync"]) == 0
+    return server
+
+
+def uids(server: FakeImapServer, folder: str) -> list[int]:
+    """The UIDs of a folder."""
+    with server.connect() as session:
+        session.examine(folder)
+        return session.search_all_uids()
+
+
+CLEAR = ["archive-delete", "--account", "work", "--folder", "INBOX"]
+
+
+def test_a_dry_run_counts_by_state_and_size_and_only_reads(
+    servers: dict[str, FakeImapServer], capsys: pytest.CaptureFixture[str]
+) -> None:
+    """--dry-run reports counts by state and the size on the server, writes nothing to the
+    server, journals nothing, and makes no vault."""
+    server = work(servers)
+    server.calls.clear()
+    capsys.readouterr()
+
+    assert main([*CLEAR, "--dry-run"]) == 0
+
+    out = capsys.readouterr().out.splitlines()
+    assert out[0] == "A dry run of archive & delete for work (mail.work.example): nothing changes."
+    assert out[1].startswith("  3 messages to take off the server, ")
+    assert out[1].endswith(" on the server:")
+    assert out[2:4] == [
+        "    server only: 3, archived first",
+        "    in your vault: 0, each copy checked on the disk first",
+    ]
+    assert "Trash" in out[4]
+    assert not {call.method for call in server.calls} & WRITES
+    assert uids(server, "INBOX") == [1, 2, 3]
+    vault = load_config(config_path(), default_vault=default_vault(), check_vault=False).vault
+    assert not vault.exists()
+
+
+def test_archive_delete_archives_then_moves_to_trash(
+    servers: dict[str, FakeImapServer], capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The run archives, verifies, then moves every message to Trash, and says so."""
+    server = work(servers)
+    capsys.readouterr()
+
+    assert main(CLEAR) == 0
+
+    out = capsys.readouterr().out
+    assert "  INBOX: 3 archived, 3 deleted\n" in out
+    assert "Deleted from work: 3 messages taken off the server, moved to Trash; 3 archived" in out
+    assert '"server copy in Trash"' in out
+    assert uids(server, "INBOX") == []
+    assert len(uids(server, "Trash")) == 3
+    assert main(CLEAR) == 0
+    assert "Nothing to archive or take off the server for work" in capsys.readouterr().out
+
+
+def test_an_account_set_to_expunge_expunges(
+    servers: dict[str, FakeImapServer], capsys: pytest.CaptureFixture[str]
+) -> None:
+    """server_delete = "expunge" in the account's table: the mail is gone, not in Trash."""
+    server = work(servers, extra='server_delete = "expunge"\n')
+    capsys.readouterr()
+
+    assert main(CLEAR) == 0
+
+    assert "taken off the server, expunged" in capsys.readouterr().out
+    assert uids(server, "INBOX") == uids(server, "Trash") == []
+
+
+def test_without_move_or_uidplus_it_refuses_and_archive_still_works(
+    servers: dict[str, FakeImapServer], capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A server without MOVE and UIDPLUS can't delete by UID: archive-delete says why and does
+    nothing, the dry run says it too, and archive saves the mail all the same."""
+    server = work(servers, without=frozenset({"MOVE", "UIDPLUS"}))
+    capsys.readouterr()
+
+    assert main(CLEAR) == 1
+    err = capsys.readouterr().err
+    assert "deleting is disabled: the server offers neither MOVE nor UIDPLUS" in err
+    assert "mail-archive archive still saves the mail" in err
+    assert main([*CLEAR, "--dry-run"]) == 1
+    assert "deleting is disabled" in capsys.readouterr().err
+    assert main(["jobs"]) == 0
+    assert capsys.readouterr().out == "No jobs.\n"
+
+    assert main(["archive", "--account", "work"]) == 0
+    assert uids(server, "INBOX") == [1, 2, 3]
+
+
+def test_jobs_lists_an_interrupted_job_and_resume_finishes_it(
+    servers: dict[str, FakeImapServer], capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A connection lost at the delete leaves the job active; jobs shows it, and jobs resume
+    carries it on to the end. A finished job can be neither resumed nor cancelled."""
+    server = work(servers)
+    server.fail("UID MOVE")
+    capsys.readouterr()
+
+    assert main(CLEAR) == 2
+    assert "mail-archive jobs resume 1" in capsys.readouterr().err
+    assert main(["jobs"]) == 0
+    (line,) = capsys.readouterr().out.splitlines()
+    assert line.startswith("    1  archive-delete  work  active ")
+    assert line.endswith("  3 verified  (INBOX; to Trash)")
+
+    assert main(["jobs", "resume", "1"]) == 0
+    assert "Deleted from work: 3 messages taken off the server" in capsys.readouterr().out
+    assert uids(server, "INBOX") == []
+    assert main(["jobs"]) == 0
+    assert "  done " in capsys.readouterr().out
+
+    assert main(["jobs", "resume", "1"]) == 1
+    assert "job 1 is done, so there is nothing to resume" in capsys.readouterr().err
+    assert main(["jobs", "cancel", "1"]) == 1
+    assert "job 1 is done already" in capsys.readouterr().err
+    assert main(["jobs", "cancel", "9"]) == 1
+    assert "there's no job 9" in capsys.readouterr().err
+
+
+def test_jobs_cancel_stops_an_active_job_for_good(
+    servers: dict[str, FakeImapServer], capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A cancelled job never runs again, and the mail it hadn't deleted stays on the server."""
+    server = work(servers)
+    server.fail("UID MOVE")
+    assert main(CLEAR) == 2
+    capsys.readouterr()
+
+    assert main(["jobs", "cancel", "1"]) == 0
+
+    assert "Cancelled job 1: it won't run again." in capsys.readouterr().out
+    assert main(["jobs", "resume", "1"]) == 1
+    assert "job 1 is cancelled" in capsys.readouterr().err
+    assert uids(server, "INBOX") == [1, 2, 3]
+
+
+def test_archive_delete_needs_a_folder(capsys: pytest.CaptureFixture[str]) -> None:
+    """--folder is required, so no command takes a whole account's mail off at once."""
+    with pytest.raises(SystemExit) as raised:
+        main(["archive-delete", "--account", "work"])
+    assert raised.value.code == 2
+    assert "--folder" in capsys.readouterr().err

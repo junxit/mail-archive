@@ -1,0 +1,540 @@
+"""Archive & delete against the fake server (#14): archive, verify on the disk, then delete.
+
+The fault injection is ``test_archive_delete_faults.py``'s; these pin each rule down on its own:
+the commands each mode sends, a renumbered folder, a server that can't delete, a copy that
+fails its check, mail removed from the vault, state after the job, a cancel, and Gmail.
+"""
+
+import hashlib
+import sqlite3
+import threading
+from collections.abc import Iterator
+from contextlib import closing
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+import pytest
+
+from mail_archive.core import bin as vault_bin
+from mail_archive.core.clearing import NO_TRASH, Remover, deletes_by, trash_folder, why_no_delete
+from mail_archive.core.db import CACHE, connect
+from mail_archive.core.imap import NO_UID_EXPUNGE, NO_UIDPLUS, ImapCommandError
+from mail_archive.core.jobs import (
+    ARCHIVE_DELETE,
+    EXPUNGE,
+    HASH,
+    REFETCH,
+    TRASH,
+    ArchiveProgress,
+    DeleteResult,
+    ItemState,
+    JobState,
+    cancel_job,
+    job_summaries,
+    load_job,
+    plan_archive_delete,
+    resume_job,
+    run_archive,
+    run_archive_delete,
+    start_archive,
+    start_archive_delete,
+)
+from mail_archive.core.state import (
+    Detail,
+    MessageState,
+    Place,
+    attach_vault,
+    record_server_gone,
+    vault_row_states,
+)
+from mail_archive.core.vault import MAILDIR, Vault, doctor, open_vault
+from mail_archive.demo.fake_server import FakeImapServer
+from tests.archiving import ACCOUNT, archive, sync
+from tests.messages import note
+
+WHEN = datetime(2026, 9, 24, 7, 30, tzinfo=UTC)
+
+#: What a writable session may send for archive & delete, and nothing else (D9, invariant 2).
+WRITES = {"SELECT", "UID SEARCH", "UID MOVE", "UID COPY", "UID STORE", "UID EXPUNGE", "LOGOUT"}
+
+
+@pytest.fixture
+def cache(tmp_path: Path) -> Iterator[sqlite3.Connection]:
+    """An empty header cache."""
+    with closing(connect(tmp_path / "cache.db", CACHE)) as connection:
+        yield connection
+
+
+@pytest.fixture
+def vault(tmp_path: Path) -> Vault:
+    """A new, empty vault."""
+    return open_vault(tmp_path / "vault", create=True)
+
+
+@pytest.fixture
+def vault_db(vault: Vault) -> Iterator[sqlite3.Connection]:
+    """The vault's vault.db."""
+    with closing(vault.open_db()) as connection:
+        yield connection
+
+
+def plain_server(messages: int = 3, *, without: frozenset[str] = frozenset()) -> FakeImapServer:
+    """A plain server: notes in INBOX, and a Trash folder."""
+    server = FakeImapServer(without=without)
+    server.add_folder("Trash", special_use="\\Trash")
+    for number in range(messages):
+        server.add_message("INBOX", note(number), internal_date=WHEN)
+    return server
+
+
+def clear(
+    server: FakeImapServer,
+    cache: sqlite3.Connection,
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+    *,
+    mode: str = TRASH,
+    verify: str = HASH,
+    folder: str = "INBOX",
+    cancel: threading.Event | None = None,
+    progress: object = None,
+    **select: object,
+) -> DeleteResult | None:
+    """Plan an archive & delete from the cache and run it, as the command line does."""
+    trash = trash_folder(cache, ACCOUNT) if mode == TRASH else None
+    plan = start_archive_delete(
+        vault,
+        vault_db,
+        cache,
+        ACCOUNT,
+        folder=folder,
+        verify=verify,
+        server_delete=mode,
+        trash=trash,
+        **select,  # type: ignore[arg-type]
+    )
+    if plan.job is None:
+        return None
+    with server.connect() as session, server.connect_writable() as writer:
+        remover = Remover(writer, cache, ACCOUNT, server_delete=mode, trash=trash)
+        return run_archive_delete(
+            session,
+            vault,
+            vault_db,
+            plan,
+            remover,
+            cancel=cancel,
+            progress=progress,  # type: ignore[arg-type]
+        )
+
+
+def contents(server: FakeImapServer, folder: str) -> dict[int, bytes]:
+    """Every message of a folder, by UID."""
+    with server.connect() as session:
+        session.examine(folder)
+        return {raw.uid: raw.data for raw in session.fetch_messages(session.search_all_uids())}
+
+
+def written_by_writers(server: FakeImapServer) -> list[str]:
+    """The commands the writable sessions sent, oldest first."""
+    writers = {call.session for call in server.calls if call.method == "select"}
+    return [call.command for call in server.calls if call.session in writers and call.command]
+
+
+def digests(vault: Vault) -> set[str]:
+    """The sha256 of every vault file, as it is on the disk."""
+    return {
+        hashlib.sha256(path.read_bytes()).hexdigest()
+        for path in (vault.root / MAILDIR).rglob("*")
+        if path.is_file() and path.parent.name == "cur"
+    }
+
+
+def item_states(vault_db: sqlite3.Connection) -> list[tuple[int, str]]:
+    """Each archive & delete item's UID and state."""
+    return vault_db.execute(
+        "SELECT i.uid, i.state FROM job_items i JOIN jobs j ON j.id = i.job_id "
+        "WHERE j.kind = ? ORDER BY i.uid",
+        (ARCHIVE_DELETE,),
+    ).fetchall()
+
+
+def vault_states(cache: sqlite3.Connection, vault: Vault) -> list[MessageState]:
+    """Where state says each vault copy lives, in the order of its rows."""
+    with attach_vault(cache, vault):
+        ids = [row for (row,) in cache.execute("SELECT id FROM vault.messages ORDER BY id")]
+        found = vault_row_states(cache, ids)
+        return [found[row] for row in ids]
+
+
+def test_trash_mode_archives_verifies_then_moves_each_message_to_trash(
+    cache: sqlite3.Connection, vault: Vault, vault_db: sqlite3.Connection
+) -> None:
+    """Mail not in the vault is archived, mail already there is checked, and all of it goes to
+    Trash by one UID MOVE, confirmed by UID SEARCH: never a STORE or an EXPUNGE."""
+    server = plain_server(3)
+    originals = contents(server, "INBOX")
+    sync(server, cache)
+    archive(server, cache, vault, vault_db, select={"ids": [1]})  # Row 1 is UID 1's.
+    server.calls.clear()
+
+    result = clear(server, cache, vault, vault_db)
+
+    assert result is not None
+    assert (result.archived, result.already, result.deleted, result.failed) == (2, 1, 3, 0)
+    assert result.state is JobState.DONE
+    assert contents(server, "INBOX") == {}
+    assert sorted(contents(server, "Trash").values()) == sorted(originals.values())
+    assert {hashlib.sha256(raw).hexdigest() for raw in originals.values()} <= digests(vault)
+    sent = written_by_writers(server)
+    assert sent == ["SELECT", "UID SEARCH", "UID MOVE", "UID SEARCH", "LOGOUT"]
+    assert item_states(vault_db) == [(1, "done"), (2, "done"), (3, "done")]
+
+
+def test_expunge_mode_stores_deleted_then_uid_expunges_only_those_uids(
+    cache: sqlite3.Connection, vault: Vault, vault_db: sqlite3.Connection
+) -> None:
+    """``UID STORE +FLAGS.SILENT (\\Deleted)`` then ``UID EXPUNGE`` of the job's UIDs alone: a
+    message another client flagged ``\\Deleted`` stays, and Trash gets nothing."""
+    server = plain_server(2)
+    other = server.add_message(
+        "INBOX", note(9), flags={"\\Deleted"}, internal_date=WHEN + timedelta(days=30)
+    )
+    sync(server, cache)
+
+    result = clear(server, cache, vault, vault_db, mode=EXPUNGE, before=WHEN + timedelta(days=1))
+
+    assert result is not None and result.deleted == 2
+    assert list(contents(server, "INBOX")) == [other]
+    assert contents(server, "Trash") == {}
+    assert written_by_writers(server) == [
+        "SELECT",
+        "UID SEARCH",
+        "UID STORE",
+        "UID EXPUNGE",
+        "UID SEARCH",
+        "LOGOUT",
+    ]
+    gone = vault_db.execute("SELECT count(*) FROM messages WHERE server_gone_at IS NOT NULL")
+    assert gone.fetchone() == (2,)
+
+
+def test_no_plain_expunge_is_sent_in_any_mode(tmp_path: Path) -> None:
+    """Trash mode with MOVE, trash mode by the copy fallback without it, and expunge mode: every
+    command a writable session sends is one of the UID-scoped few, and EXPUNGE comes only as
+    ``UID EXPUNGE`` (D9, invariant 2). The real adapter's wire is checked against Dovecot."""
+    for mode, without in ((TRASH, frozenset()), (TRASH, {"MOVE"}), (EXPUNGE, frozenset())):
+        root = tmp_path / f"{mode}-{len(without)}"
+        root.mkdir()
+        with closing(connect(root / "cache.db", CACHE)) as cache:
+            server = plain_server(2, without=frozenset(without))
+            sync(server, cache)
+            vault = open_vault(root / "vault", create=True)
+            with closing(vault.open_db()) as vault_db:
+                assert clear(server, cache, vault, vault_db, mode=mode) is not None
+            sent = written_by_writers(server)
+            assert set(sent) <= WRITES, sent
+            assert contents(server, "INBOX") == {}
+
+
+def test_a_uidvalidity_change_between_verify_and_delete_deletes_nothing(
+    cache: sqlite3.Connection, vault: Vault, vault_db: sqlite3.Connection
+) -> None:
+    """The folder renumbered just before the delete step's SELECT: the batch aborts with nothing
+    sent past the SELECT, every message stays on the server, and each vault copy stays."""
+    server = plain_server(3)
+    sync(server, cache)
+    server.before("select", lambda: server.reset_uidvalidity("INBOX"))
+
+    result = clear(server, cache, vault, vault_db)
+
+    assert result is not None
+    assert (result.deleted, result.failed) == (0, 3)
+    assert written_by_writers(server) == ["SELECT", "LOGOUT"]
+    assert len(contents(server, "INBOX")) == 3
+    assert len(digests(vault)) == 3
+    assert all("renumbered" in reason for _, _, reason in result.problems)
+
+
+def test_without_move_or_uidplus_delete_is_refused_and_archiving_still_works(
+    cache: sqlite3.Connection, vault: Vault, vault_db: sqlite3.Connection
+) -> None:
+    """Without MOVE and UIDPLUS nothing can be deleted by UID, so the step refuses, saying why,
+    with nothing sent; expunge mode needs UIDPLUS alone. Archiving the same server works."""
+    bare = plain_server(2, without=frozenset({"MOVE", "UIDPLUS"}))
+    assert why_no_delete(bare.capabilities, TRASH) == NO_UIDPLUS
+    assert why_no_delete({"MOVE"}, EXPUNGE) == NO_UID_EXPUNGE
+    assert why_no_delete(plain_server(0).capabilities, EXPUNGE) is None
+    sync(bare, cache)
+    with bare.connect_writable() as writer:
+        removal = Remover(writer, cache, ACCOUNT, server_delete=TRASH, trash="Trash").remove(
+            "INBOX", 1, [1, 2]
+        )
+    assert removal.refused == NO_UIDPLUS
+    assert not any(call.method == "select" for call in bare.calls)  # Nothing was sent.
+    assert len(contents(bare, "INBOX")) == 2
+
+    result = archive(bare, cache, vault, vault_db)
+
+    assert result is not None and result.archived == 2
+
+
+def test_trash_mode_reads_server_copy_in_trash_until_trash_is_emptied_and_swept(
+    cache: sqlite3.Connection, vault: Vault, vault_db: sqlite3.Connection
+) -> None:
+    """After the job each copy reads "server copy in Trash" (D9, invariant 3), through a sweep
+    too; only once Trash is emptied and a complete sweep runs does it read only copy."""
+    server = plain_server(2)
+    sync(server, cache)
+    clear(server, cache, vault, vault_db)
+    in_trash = MessageState(Place.IN_VAULT, Detail.SERVER_COPY_IN_TRASH)
+
+    assert vault_states(cache, vault) == [in_trash, in_trash]
+    sync(server, cache)
+    with attach_vault(cache, vault):
+        record_server_gone(cache, vault_db, ACCOUNT)
+    assert vault_states(cache, vault) == [in_trash, in_trash]
+
+    server.expunge("Trash", list(contents(server, "Trash")))
+    assert vault_states(cache, vault) == [in_trash, in_trash]  # Not until a sweep finds it.
+    sync(server, cache)
+    with attach_vault(cache, vault):
+        record_server_gone(cache, vault_db, ACCOUNT)
+    assert vault_states(cache, vault) == [MessageState(Place.ONLY_COPY)] * 2
+
+
+def test_expunge_mode_reads_only_copy_at_once(
+    cache: sqlite3.Connection, vault: Vault, vault_db: sqlite3.Connection
+) -> None:
+    """Expunged and confirmed by UID SEARCH, each copy is only copy at once (D9, invariant 3)."""
+    server = plain_server(2)
+    sync(server, cache)
+
+    clear(server, cache, vault, vault_db, mode=EXPUNGE)
+
+    assert vault_states(cache, vault) == [MessageState(Place.ONLY_COPY)] * 2
+
+
+def test_a_vault_file_changed_on_disk_keeps_its_message_on_the_server(
+    cache: sqlite3.Connection, vault: Vault, vault_db: sqlite3.Connection
+) -> None:
+    """A copy whose file no longer holds the bytes archived fails its check, and its message
+    isn't deleted; the others are."""
+    server = plain_server(2)
+    sync(server, cache)
+    archive(server, cache, vault, vault_db)
+    (name,) = [
+        path
+        for path in (vault.root / MAILDIR).rglob("*")
+        if path.parent.name == "cur" and "-1:2," in path.name
+    ]
+    name.write_bytes(name.read_bytes() + b"tampered\r\n")
+
+    result = clear(server, cache, vault, vault_db)
+
+    assert result is not None and (result.deleted, result.failed) == (1, 1)
+    assert list(contents(server, "INBOX")) == [1]
+    assert item_states(vault_db) == [(1, "failed"), (2, "done")]
+
+
+def test_refetch_mode_keeps_a_message_the_server_wont_send_again(
+    cache: sqlite3.Connection, vault: Vault, vault_db: sqlite3.Connection
+) -> None:
+    """With --verify refetch each message is fetched again and compared; one the server refuses
+    to send again isn't deleted."""
+    server = plain_server(2)
+    sync(server, cache)
+    archive(server, cache, vault, vault_db)
+    # Refused, the fetch of both is split in halves: UID 1's is refused again, UID 2's sent.
+    server.fail("UID FETCH", error=ImapCommandError)
+    server.fail("UID FETCH", error=ImapCommandError, nth=2)
+
+    result = clear(server, cache, vault, vault_db, verify=REFETCH)
+
+    assert result is not None and (result.deleted, result.failed) == (1, 1)
+    assert list(contents(server, "INBOX")) == [1]
+
+
+def test_mail_removed_from_the_vault_is_never_deleted(
+    cache: sqlite3.Connection, vault: Vault, vault_db: sqlite3.Connection
+) -> None:
+    """Mail the user removed from the vault gets no copy in the job, so it stays on the server
+    (#124; D9, invariant 1), and the plan says so."""
+    server = plain_server(2)
+    sync(server, cache)
+    archive(server, cache, vault, vault_db)
+    ((row,),) = vault_db.execute("SELECT id FROM messages WHERE uid = 2").fetchall()
+    vault_bin.remove(vault, vault_db, row)
+
+    dry = plan_archive_delete(vault_db, cache, ACCOUNT, folder="INBOX", trash="Trash")
+    result = clear(server, cache, vault, vault_db)
+
+    assert (dry.pending, dry.removed) == (1, 1)
+    assert result is not None and result.deleted == 1
+    assert list(contents(server, "INBOX")) == [2]
+
+
+def test_a_dry_run_counts_by_state_and_journals_nothing(
+    cache: sqlite3.Connection, vault: Vault, vault_db: sqlite3.Connection
+) -> None:
+    """The dry run counts what isn't in the vault and what is, and the size on the server, from
+    the cache and vault.db alone; with no vault at all, everything is server only."""
+    server = plain_server(3)
+    sync(server, cache)
+    archive(server, cache, vault, vault_db, select={"ids": [1]})
+    sizes = sum(len(raw) for raw in contents(server, "INBOX").values())
+    server.calls.clear()
+
+    plan = plan_archive_delete(vault_db, cache, ACCOUNT, folder="INBOX", trash="Trash")
+    nothing = plan_archive_delete(None, cache, ACCOUNT, folder="INBOX", trash="Trash")
+
+    assert (plan.job, plan.pending, plan.server_only, plan.in_vault) == (None, 3, 2, 1)
+    assert plan.pending_bytes == sizes
+    assert (nothing.server_only, nothing.in_vault) == (3, 0)
+    journaled = vault_db.execute("SELECT count(*) FROM jobs WHERE kind = ?", (ARCHIVE_DELETE,))
+    assert journaled.fetchone() == (0,)
+    assert len(server.calls) == 0  # The server isn't asked anything.
+
+
+def test_a_cancel_sends_no_delete_and_keeps_what_was_archived(
+    cache: sqlite3.Connection, vault: Vault, vault_db: sqlite3.Connection
+) -> None:
+    """Set after the first batch, a cancel stops the run before the next: the first batch's
+    messages are gone, the rest stay on the server, and the job never runs again."""
+    server = plain_server(4)
+    sync(server, cache)
+    cancel = threading.Event()
+
+    def stop(event: ArchiveProgress) -> None:
+        cancel.set()
+
+    trash = trash_folder(cache, ACCOUNT)
+    plan = start_archive_delete(vault, vault_db, cache, ACCOUNT, folder="INBOX", trash=trash)
+    with server.connect() as session, server.connect_writable() as writer:
+        remover = Remover(writer, cache, ACCOUNT, server_delete=TRASH, trash=trash)
+        result = run_archive_delete(
+            session, vault, vault_db, plan, remover, progress=stop, cancel=cancel, batch_size=2
+        )
+
+    assert result.state is JobState.CANCELLED
+    assert sorted(contents(server, "INBOX")) == [3, 4]
+    assert plan.job is not None
+    with pytest.raises(ValueError, match="cancelled"):
+        resume_job(vault, vault_db, cache, plan.job.id)
+
+
+def test_a_job_resumes_from_its_journal_after_a_lost_connection(
+    cache: sqlite3.Connection, vault: Vault, vault_db: sqlite3.Connection
+) -> None:
+    """A connection lost at the delete leaves the job active with its items verified; resumed,
+    it checks them again and finishes."""
+    server = plain_server(2)
+    sync(server, cache)
+    server.fail("UID MOVE")
+
+    result = clear(server, cache, vault, vault_db)
+
+    assert result is not None and result.error is not None
+    assert item_states(vault_db) == [(1, "verified"), (2, "verified")]
+    (summary,) = job_summaries(vault_db)
+    assert summary.items == {ItemState.VERIFIED.value: 2}
+    plan = resume_job(vault, vault_db, cache, summary.job.id)
+    with server.connect() as session, server.connect_writable() as writer:
+        remover = Remover(writer, cache, ACCOUNT, server_delete=TRASH, trash="Trash")
+        again = run_archive_delete(session, vault, vault_db, plan, remover)  # type: ignore[arg-type]
+    assert (again.deleted, again.state) == (2, JobState.DONE)
+    assert contents(server, "INBOX") == {}
+    assert load_job(vault_db, summary.job.id).state is JobState.DONE
+
+
+def test_on_gmail_deleting_moves_mail_from_all_mail_to_trash(
+    cache: sqlite3.Connection, vault: Vault, vault_db: sqlite3.Connection
+) -> None:
+    """On Gmail, deleting is a move from All Mail to Trash, whatever server_delete says (D2)."""
+    server = FakeImapServer(gmail=True)
+    for number in range(2):
+        server.add_message("INBOX", note(number), internal_date=WHEN)
+    sync(server, cache)
+    all_mail = server.special_folder("\\All")
+    assert deletes_by(EXPUNGE, server.capabilities) == TRASH
+
+    result = clear(server, cache, vault, vault_db, folder=all_mail)
+
+    assert result is not None and result.deleted == 2
+    assert contents(server, all_mail) == {}
+    assert len(contents(server, server.special_folder("\\Trash"))) == 2
+
+
+def test_trash_mode_needs_a_trash_folder(cache: sqlite3.Connection) -> None:
+    """A server that names no Trash folder can't delete to it, and says so."""
+    server = FakeImapServer()
+    server.add_message("INBOX", note(1), internal_date=WHEN)
+    sync(server, cache)
+
+    assert trash_folder(cache, ACCOUNT) is None
+    assert "Trash" in NO_TRASH
+
+
+def test_the_journal_lets_only_a_verified_item_be_deleted(vault_db: sqlite3.Connection) -> None:
+    """vault.db's triggers: deleted only from verified, verified and deleted only in an archive
+    & delete job, and an item's message never changes (vault migration 0015)."""
+    for kind in ("archive", ARCHIVE_DELETE):
+        vault_db.execute(
+            "INSERT INTO jobs (kind, account, params, created_at, updated_at) "
+            "VALUES (?, 'work', '{}', 1, 1)",
+            (kind,),
+        )
+    vault_db.execute(
+        "INSERT INTO job_items (job_id, folder, uidvalidity, uid, size) VALUES "
+        "(1, 'INBOX', 1, 1, 10), (2, 'INBOX', 1, 1, 10), (2, 'INBOX', 1, 2, 10)"
+    )
+    with pytest.raises(sqlite3.IntegrityError, match="only an archive & delete job"):
+        vault_db.execute("UPDATE job_items SET state = 'verified' WHERE job_id = 1")
+    for state in ("pending", "written"):
+        vault_db.execute("UPDATE job_items SET state = ? WHERE id = 2", (state,))
+        with pytest.raises(sqlite3.IntegrityError, match="only once verified"):
+            vault_db.execute("UPDATE job_items SET state = 'deleted' WHERE id = 2")
+    vault_db.execute("UPDATE job_items SET state = 'verified' WHERE id = 2")
+    vault_db.execute("UPDATE job_items SET state = 'deleted' WHERE id = 2")
+    with pytest.raises(sqlite3.IntegrityError, match="same message"):
+        vault_db.execute("UPDATE job_items SET uidvalidity = 2 WHERE id = 3")
+    with pytest.raises(sqlite3.IntegrityError, match="same message"):
+        vault_db.execute("UPDATE job_items SET uid = 9 WHERE id = 3")
+
+
+def test_run_refuses_a_writable_session_for_its_archive_steps(
+    cache: sqlite3.Connection, vault: Vault, vault_db: sqlite3.Connection
+) -> None:
+    """The archive and verify steps take only a read-only session (D9, invariant 7)."""
+    server = plain_server(1)
+    sync(server, cache)
+    plan = start_archive_delete(vault, vault_db, cache, ACCOUNT, folder="INBOX", trash="Trash")
+    with server.connect_writable() as writer:
+        remover = Remover(writer, cache, ACCOUNT, server_delete=TRASH, trash="Trash")
+        with pytest.raises(TypeError, match="read-only"):
+            run_archive_delete(writer, vault, vault_db, plan, remover)
+    assert len(contents(server, "INBOX")) == 1
+
+
+def test_an_archive_job_resumes_through_resume_job_and_cancels(
+    cache: sqlite3.Connection, vault: Vault, vault_db: sqlite3.Connection
+) -> None:
+    """``jobs resume`` plans an archive job again by its selection; ``jobs cancel`` ends one."""
+    server = plain_server(2)
+    sync(server, cache)
+    plan = start_archive(vault, vault_db, cache, ACCOUNT, folder="INBOX")
+    assert plan.job is not None
+
+    again = resume_job(vault, vault_db, cache, plan.job.id)
+    assert again.job is not None and again.job.id == plan.job.id
+    with server.connect() as session:
+        run_archive(session, vault, vault_db, again)  # type: ignore[arg-type]
+    assert load_job(vault_db, plan.job.id).state is JobState.DONE
+
+    other = start_archive_delete(vault, vault_db, cache, ACCOUNT, folder="INBOX", trash="Trash")
+    assert other.job is not None
+    assert cancel_job(vault_db, other.job.id).state is JobState.CANCELLED
+    with pytest.raises(ValueError, match="already"):
+        cancel_job(vault_db, other.job.id)
+    report = doctor(vault, vault_db)
+    assert (report.missing, report.changed, report.orphans) == ([], [], [])

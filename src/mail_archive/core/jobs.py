@@ -3217,7 +3217,8 @@ def _no_vault_db() -> Iterator[sqlite3.Connection]:
     Yields:
         Its connection.
     """
-    connection = sqlite3.connect(":memory:", isolation_level=None)
+    # In autocommit mode, as db.connect() opens every database, which migrate() expects.
+    connection = sqlite3.connect(":memory:", autocommit=True)
     try:
         migrate(connection, load_migrations(VAULT))
         yield connection
