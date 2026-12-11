@@ -34,6 +34,7 @@ CI's bench job runs them (``uv run pytest -m bench``).
 
 import asyncio
 import statistics
+from collections import defaultdict
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -90,6 +91,39 @@ MEDIAN_TARGET = 0.0075
 MOVE_MEDIAN_TARGET = 0.029
 
 
+#: How many times each bench makes its walk: each step or move once a pass.
+PASSES = 3
+
+
+def middles(timed: dict[str, list[float]]) -> list[tuple[float, str]]:
+    """Each step's or move's middle time over the passes, the slowest first: of three passes,
+    the time it took in two of them at most.
+
+    Args:
+        timed: Each step or move, by what it was, and how long it took in each pass.
+
+    Returns:
+        Each one's middle time, in seconds, and what it was.
+    """
+    return sorted(((statistics.median(each), what) for what, each in timed.items()), reverse=True)
+
+
+def said(timed: dict[str, list[float]], top: int = 5) -> str:
+    """Say which steps or moves took longest by their middle time, and their times in each pass.
+
+    Args:
+        timed: As :func:`middles` takes it.
+        top: How many to say.
+
+    Returns:
+        Such as ``"31.2 ms (k to message 7: 30.1, 31.2, 33.0)"``.
+    """
+    return ", ".join(
+        f"{middle * 1000:.1f} ms ({what}: {', '.join(f'{one * 1000:.1f}' for one in timed[what])})"
+        for middle, what in middles(timed)[:top]
+    )
+
+
 @pytest.fixture
 def long_mailbox(tmp_path: Path) -> Iterator[Backends]:
     """#114's mailbox, with the conversation of 300 messages.
@@ -126,17 +160,17 @@ async def step(app: MailArchiveApp, key: str, place: int) -> None:
     raise AssertionError(f"the step to the message at {place} never settled")
 
 
-async def test_j_and_k_steps_through_300_messages_have_one_over_40_ms_at_most_scaled_to_its_runner(
+async def test_each_j_and_k_step_through_300_messages_takes_under_40_ms_in_two_of_three_passes(
     long_mailbox: Backends, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """``k`` from the newest of the 300 messages to the first, then ``j`` back: on a runner as
-    fast as CI's typical one, every step but the slowest takes under 40 ms of the UI thread's
-    time and the median step under 7.5 ms (#273), both bounds scaled to the runner the bench runs
-    on by the reference timed after each step (#202). The median, the 95th percentile and the
-    slowest steps are printed, with the reference, what the slowest step reads, and what each
-    bound reads."""
+    """``k`` from the newest of the 300 messages to the first, then ``j`` back, three times: on a
+    runner as fast as CI's typical one, every step takes under 40 ms of the UI thread's time by
+    its middle time over the three passes (#439), and the median step under 7.5 ms (#273), both
+    bounds scaled to the runner the bench runs on by the reference timed after each step (#202).
+    The median, the 95th percentile, the slowest steps and the slowest by their middle time are
+    printed, with the reference, and what each bound reads."""
     app = app_of(long_mailbox)
-    steps: list[tuple[float, str]] = []
+    steps: dict[str, list[float]] = defaultdict(list)
     reference = Reference()
     async with app.run_test(size=SIZE) as pilot:
         await settle(pilot, seconds=30)
@@ -144,31 +178,35 @@ async def test_j_and_k_steps_through_300_messages_have_one_over_40_ms_at_most_sc
         await pilot.press("l")
         await settle(pilot)
         with ui_thread_timed(monkeypatch) as timings:
-            for key, places in (("k", reversed(range(LONG - 1))), ("j", range(1, LONG))):
-                for place in places:
-                    before = timings.total
-                    await step(app, key, place)
-                    steps.append((timings.total - before, f"{key} to message {place}"))
-                    reference.run()  # Between steps: a load that comes and goes meets both.
-    spent = sorted(each for each, _ in steps)
+            for _ in range(PASSES):
+                for key, places in (("k", reversed(range(LONG - 1))), ("j", range(1, LONG))):
+                    for place in places:
+                        before = timings.total
+                        await step(app, key, place)
+                        steps[f"{key} to message {place}"].append(timings.total - before)
+                        reference.run()  # Between steps: a load that comes and goes meets both.
+    every = [(each, what) for what, times in steps.items() for each in times]
+    spent = sorted(each for each, _ in every)
     median = statistics.median(spent)
-    worst = sorted(steps, reverse=True)[:5]
-    said = ", ".join(f"{each * 1000:.1f} ms ({what})" for each, what in worst)
+    worst = sorted(every, reverse=True)[:5]
+    slowest = ", ".join(f"{each * 1000:.1f} ms ({what})" for each, what in worst)
+    middle, where = middles(steps)[0]
     pace = reference.pace
     read = (
-        f"{reference.said()}, so the slowest step reads as {worst[0][0] / pace * 1000:.1f} ms,"
-        f" the second slowest as {worst[1][0] / pace * 1000:.1f} ms against {TARGET * 1000:g}"
-        f" and the median as {median / pace * 1000:.1f} ms against {MEDIAN_TARGET * 1000:g}"
+        f"{reference.said()}, so the slowest step by its middle time reads as"
+        f" {middle / pace * 1000:.1f} ms against {TARGET * 1000:g} and the median as"
+        f" {median / pace * 1000:.1f} ms against {MEDIAN_TARGET * 1000:g}"
     )
     with capsys.disabled():
         print(
-            f"\n  {len(steps)} j and k steps through {LONG} messages, the UI thread's time,"
-            f" {versions()}: median {median * 1000:.1f}"
+            f"\n  {len(every)} j and k steps through {LONG} messages, {PASSES} times, the UI"
+            f" thread's time, {versions()}: median {median * 1000:.1f}"
             f" ms, 95th percentile {spent[round(len(spent) * 0.95) - 1] * 1000:.1f} ms,"
-            f" slowest {said}; {read}"
+            f" slowest {slowest}; slowest by the middle of each step's {PASSES}: {said(steps)};"
+            f" {read}"
         )
     bound, median_bound = reference.scaled(TARGET), reference.scaled(MEDIAN_TARGET)
-    assert worst[1][0] < bound, f"{said}; {read}"
+    assert middle < bound, f"{where}: {said(steps)}; {read}"
     assert median < median_bound, f"median {median * 1000:.1f} ms; {read}"
 
 
@@ -207,18 +245,19 @@ async def move(app: MailArchiveApp, row: int) -> None:
     raise AssertionError(f"the move to row {row} never settled")
 
 
-async def test_thumb_moves_through_300_messages_have_one_over_50_ms_at_most_scaled_to_its_runner(
+async def test_each_thumb_move_through_300_messages_takes_under_50_ms_in_two_of_three_passes(
     long_mailbox: Backends, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """The scroll bar's thumb dragged a row at a time from the bottom of the bar to its top and
-    back, three times: on a runner as fast as CI's typical one, every move but the slowest takes
-    under 50 ms of the UI thread's time, #29's bound on one callback, all it sets off counted,
-    and the median move under 29 ms (#273), both bounds scaled to the runner the bench runs on
-    by the reference timed after each move (#202); and the view shows no more cards than #114
-    allows. The median, the 95th percentile and the slowest moves are printed, with the
-    reference, what the slowest move reads, what each bound reads, and the slowest callbacks."""
+    back, three times: on a runner as fast as CI's typical one, every move, a row and the way it
+    is reached from, takes under 50 ms of the UI thread's time by its middle time over the three
+    passes (#439), #29's bound on one callback, all it sets off counted, and the median move
+    under 29 ms (#273), both bounds scaled to the runner the bench runs on by the reference timed
+    after each move (#202); and the view shows no more cards than #114 allows. The median, the
+    95th percentile, the slowest moves and the slowest by their middle time are printed, with the
+    reference, what each bound reads, and the slowest callbacks."""
     app = app_of(long_mailbox)
-    moves: list[tuple[float, str]] = []
+    moves: dict[str, list[float]] = defaultdict(list)
     reference = Reference()
     async with app.run_test(size=SIZE) as pilot:
         await settle(pilot, seconds=30)
@@ -228,32 +267,35 @@ async def test_thumb_moves_through_300_messages_have_one_over_50_ms_at_most_scal
         last = bar.size.height - 1
         await pilot.mouse_down(bar, offset=(0, last))
         with ui_thread_timed(monkeypatch) as timings:
-            for _ in range(3):
-                for row in [*range(last - 1, -1, -1), *range(1, last + 1)]:
-                    before = timings.total
-                    await move(app, row)
-                    moves.append((timings.total - before, f"to row {row}"))
-                    reference.run()  # Between moves: a load that comes and goes meets both.
-                    assert len(view.cards) <= SHOWN_CARDS, row
+            for _ in range(PASSES):
+                for way, rows in (("up", range(last - 1, -1, -1)), ("down", range(1, last + 1))):
+                    for row in rows:
+                        before = timings.total
+                        await move(app, row)
+                        moves[f"{way} to row {row}"].append(timings.total - before)
+                        reference.run()  # Between moves: a load that comes and goes meets both.
+                        assert len(view.cards) <= SHOWN_CARDS, row
         await pilot.mouse_up(bar, offset=(0, last))
-    spent = sorted(each for each, _ in moves)
+    every = [(each, what) for what, times in moves.items() for each in times]
+    spent = sorted(each for each, _ in every)
     median = statistics.median(spent)
-    worst = sorted(moves, reverse=True)[:5]
-    said = ", ".join(f"{each * 1000:.1f} ms ({what})" for each, what in worst)
+    worst = sorted(every, reverse=True)[:5]
+    slowest = ", ".join(f"{each * 1000:.1f} ms ({what})" for each, what in worst)
+    middle, where = middles(moves)[0]
     pace = reference.pace
     read = (
-        f"{reference.said()}, so the slowest move reads as {worst[0][0] / pace * 1000:.1f} ms,"
-        f" the second slowest as {worst[1][0] / pace * 1000:.1f} ms against {SLOWEST * 1000:g}"
-        f" and the median as {median / pace * 1000:.1f} ms against"
-        f" {MOVE_MEDIAN_TARGET * 1000:g}"
+        f"{reference.said()}, so the slowest move by its middle time reads as"
+        f" {middle / pace * 1000:.1f} ms against {SLOWEST * 1000:g} and the median as"
+        f" {median / pace * 1000:.1f} ms against {MOVE_MEDIAN_TARGET * 1000:g}"
     )
     with capsys.disabled():
         print(
-            f"\n  {len(moves)} moves of the thumb through {LONG} messages, the UI thread's time,"
+            f"\n  {len(every)} moves of the thumb through {LONG} messages, the UI thread's time,"
             f" {versions()}: median {median * 1000:.1f}"
             f" ms, 95th percentile {spent[round(len(spent) * 0.95) - 1] * 1000:.1f} ms,"
-            f" slowest {said}; {read}; slowest callbacks: {timings.worst() or 'none over 10 ms'}"
+            f" slowest {slowest}; slowest by the middle of each move's {PASSES}: {said(moves)};"
+            f" {read}; slowest callbacks: {timings.worst() or 'none over 10 ms'}"
         )
     bound, median_bound = reference.scaled(SLOWEST), reference.scaled(MOVE_MEDIAN_TARGET)
-    assert worst[1][0] < bound, f"{said}; {read}"
+    assert middle < bound, f"{where}: {said(moves)}; {read}"
     assert median < median_bound, f"median {median * 1000:.1f} ms; {read}"
