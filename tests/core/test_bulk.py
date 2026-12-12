@@ -248,3 +248,30 @@ def test_a_wild_date_adds_its_year_alone(tmp_path: Path) -> None:
             span = year_range(year, UTC)
             counted = selection_counts(cache, ACCOUNT, [(span.after, span.before)], folder="INBOX")
             assert counted == [number], year
+
+
+def test_a_new_year_the_clocks_went_back_across_counts_in_the_year_whose_range_holds_it(
+    tmp_path: Path,
+) -> None:
+    """Arizona's clocks went back from war time to standard time at 00:01 on January 1, 1944,
+    so from 06:01 to 06:59 UTC the wall clock read December 31, 1943 again, though 1944's range
+    had begun: a message then counts in 1944, the year whose range holds it, so each year's
+    count is what its range selects (#15's review, 2026-12-12)."""
+    phoenix = ZoneInfo("America/Phoenix")
+    moments = (
+        datetime(1943, 12, 31, 12, tzinfo=UTC),  # The day before, in 1943 on any clock.
+        datetime(1944, 1, 1, 6, 30, tzinfo=UTC),  # Between: 23:30 MST on December 31.
+        datetime(1944, 6, 1, 12, tzinfo=UTC),
+    )
+    assert local(int(moments[1].timestamp()), phoenix).year == 1943
+    server = FakeImapServer()
+    for number, moment in enumerate(moments):
+        server.add_message("INBOX", note(number), internal_date=moment)
+    with closing(connect(tmp_path / "cache.db", CACHE)) as cache:
+        sync(server, cache)
+        found = years(cache, ACCOUNT, folder="INBOX", tz=phoenix)
+        assert found == [(1944, 2), (1943, 1)]
+        for year, number in found:
+            span = year_range(year, phoenix)
+            counted = selection_counts(cache, ACCOUNT, [(span.after, span.before)], folder="INBOX")
+            assert counted == [number], year

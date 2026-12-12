@@ -203,9 +203,28 @@ def years(
     Returns:
         Each year with mail in it, and how many messages, newest first.
     """
+    starts: dict[int, int | None] = {}
+
+    def start_of(year: int) -> int | None:
+        """When a year starts, as :func:`year_range` has it; None for the calendar's first."""
+        if year not in starts:
+            starts[year] = year_range(year, tz).after
+        return starts[year]
+
+    def year_of(moment: int) -> int:
+        """The year whose range holds a moment: its local year, unless the clocks went back
+        across a New Year, as Arizona's did on January 1, 1944, so the wall clock reads the old
+        year after the new one's range has begun, or forward, the other way round."""
+        year = _local(moment, tz).year
+        later, now = start_of(year + 1) if year < date.max.year else None, start_of(year)
+        if later is not None and moment >= later:
+            return year + 1
+        if now is not None and moment < now:
+            return year - 1
+        return year
+
     counted = Counter(
-        _local(moment, tz).year
-        for moment in selection_dates(cache, account, folder=folder, ids=ids)
+        year_of(moment) for moment in selection_dates(cache, account, folder=folder, ids=ids)
     )
     return sorted(counted.items(), reverse=True)
 
