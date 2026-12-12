@@ -188,7 +188,10 @@ def test_jobs_cancel_stops_an_active_job_for_good(
 
     assert main(["jobs", "cancel", "1"]) == 0
 
-    assert "Cancelled job 1: it won't run again." in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "Cancelled job 1: it won't run again." in out
+    assert "  Verified but not deleted: 3 messages. A run that lost its connection" in out
+    assert "flagged \\Deleted on the server" in out
     assert main(["jobs", "resume", "1"]) == 1
     assert "job 1 is cancelled" in capsys.readouterr().err
     assert uids(server, "INBOX") == [1, 2, 3]

@@ -64,6 +64,13 @@ _RENUMBERED = (
 #: Why a message the delete named is still in its folder, when the server didn't say.
 _KEPT = "the server still has it in the folder after the delete; nothing else was sent for it"
 
+#: What a refused delete may leave, when it flags before it expunges: in expunge mode, and by
+#: the copy fallback of a server without MOVE.
+MAY_BE_FLAGGED = (
+    "; it may be left flagged \\Deleted, so another mail client's expunge or compact could still "
+    "remove it: clear that flag there to keep it on the server"
+)
+
 
 def deletes_by(server_delete: str | None, capabilities: Collection[str]) -> str:
     """Work out how archive & delete takes an account's mail off its server.
@@ -169,7 +176,8 @@ class Remover:
             ImapConnectionError: If the connection is lost: the run stops, and the next run
                 tries these messages again from where the journal left them.
         """
-        why = why_no_delete(self._session.capabilities(), self._server_delete)
+        capabilities = self._session.capabilities()
+        why = why_no_delete(capabilities, self._server_delete)
         if why is not None:
             return Removal(refused=why)
         if self._trash is not None and folder == self._trash:
@@ -197,8 +205,11 @@ class Remover:
                 self._session.expunge(wanted)
         except ImapCommandError as error:
             # It may have taken some of them, as a copy fallback cut short can: the search
-            # below tells.
+            # below tells. What it kept may be left flagged, when a UID STORE went through
+            # before a refused UID EXPUNGE.
             refusal = f"the server refused the delete: {error}"
+            if self._trash is None or "MOVE" not in capabilities:
+                refusal += MAY_BE_FLAGGED
         try:
             still = set(self._session.search_uids(wanted))
         except ImapCommandError as error:

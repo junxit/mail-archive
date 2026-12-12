@@ -250,6 +250,35 @@ def test_no_plain_expunge_is_sent_in_any_mode(tmp_path: Path) -> None:
             assert contents(server, "INBOX") == {}
 
 
+@pytest.mark.parametrize(
+    ("mode", "refused", "flagged"), [(EXPUNGE, "UID EXPUNGE", True), (TRASH, "UID MOVE", False)]
+)
+def test_a_refused_delete_says_when_its_mail_may_be_left_flagged_deleted(
+    cache: sqlite3.Connection,
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+    mode: str,
+    refused: str,
+    flagged: bool,
+) -> None:
+    """A UID EXPUNGE refused after its UID STORE leaves the messages in the folder, flagged
+    \\Deleted, where another client's expunge could still remove them: their failure says so. A
+    refused UID MOVE flags nothing, and says nothing of it."""
+    server = plain_server(2)
+    sync(server, cache)
+    server.fail(refused, error=ImapCommandError)
+
+    result = clear(server, cache, vault, vault_db, mode=mode)
+
+    assert result is not None and (result.deleted, result.failed) == (0, 2)
+    assert sorted(contents(server, "INBOX")) == [1, 2]
+    with server.connect() as session:
+        session.examine("INBOX")
+        rows = session.fetch_flags(session.search_all_uids())
+    assert all(("\\Deleted" in row.flags) is flagged for row in rows)
+    assert all(("flagged \\Deleted" in why) is flagged for _, _, why in result.problems)
+
+
 def test_a_uidvalidity_change_between_verify_and_delete_deletes_nothing(
     cache: sqlite3.Connection, vault: Vault, vault_db: sqlite3.Connection
 ) -> None:

@@ -2777,10 +2777,25 @@ def _jobs_cancel(args: argparse.Namespace, backends: Backends) -> int:
         except ValueError as error:
             print(f"mail-archive: error: {error}", file=sys.stderr)
             return 1
+        verified = next(
+            (
+                each.items.get("verified", 0)
+                for each in job_summaries(vault_db)
+                if each.job.id == job.id
+            ),
+            0,
+        )
     print(
         f"Cancelled job {job.id}: it won't run again. What it archived stays in the vault, and "
         "mail it hadn't deleted stays on the server."
     )
+    if job.kind == ARCHIVE_DELETE and verified:
+        print(
+            f"  Verified but not deleted: {_count(verified, 'message')}. A run that lost its "
+            "connection while deleting may have left such mail flagged \\Deleted on the server, "
+            "where another mail client's expunge or compact could still remove it; each has a "
+            "verified copy in your vault."
+        )
     return 0
 
 
