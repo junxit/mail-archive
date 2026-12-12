@@ -7,5 +7,6 @@
 - Added: `mail-archive send FILE`, `outbox list|retry|discard` and `smtp password NAME`; `--demo` records what it sends in a send sink (#18)
 - Added: vault migration 0016 records the outbox, each message's state moving only forward; identities' addresses count as "me" (#18)
 - Changed: `account remove` also removes the identities that send from the account, keeping the file's comments; the SMTP servers stay (#18)
+- Changed: an account's outbox counts as its mail in the vault, so `account remove` retires its id, and another account can't take it (#18)
 - Added: aiosmtpd 1.4.6 (Apache-2.0), a dev dependency, for the SMTP tests over real TLS (#18)
 - Changed: README.md and docs/PLAN.md (§2, §5, §7) describe sending, the outbox and its files, and the new config keys (#18)

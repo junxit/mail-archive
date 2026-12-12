@@ -13,8 +13,17 @@ import pytest
 
 from mail_archive import cli
 from mail_archive.cli import main
-from mail_archive.config import config_path, data_dir, default_vault, load_config
+from mail_archive.config import (
+    ConfigError,
+    add_account,
+    config_path,
+    data_dir,
+    default_vault,
+    load_config,
+    make_account,
+)
 from mail_archive.core.send import Failure, SendError
+from mail_archive.core.vault import retired_accounts
 from mail_archive.credentials import SERVICE
 from mail_archive.demo import MIN_SIZE
 from mail_archive.demo.fake_server import FakeImapServer
@@ -352,6 +361,30 @@ def test_the_demo_records_what_it_sends_and_sends_nothing(
     out = capsys.readouterr().out
     assert "Recorded by the demo's send sink; nothing was sent" in out
     assert "Added it to Sent on work" in out
+
+
+def test_an_account_whose_only_vault_mail_is_its_outbox_keeps_its_id_retired(
+    eml: Path, smtp: FakeSmtp, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Its outbox is the account's mail in the vault (D7): removing it retires its id, so another
+    account can't take the id, and that outbox with it (#461)."""
+    write_config(CONFIG.format(undo=15))
+
+    def interrupt(seconds: float) -> None:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(cli, "sleep", interrupt)
+    assert main(["send", str(eml)]) == 130
+    capsys.readouterr()
+    assert main(["account", "remove", "work"]) == 0
+    assert "the id 'work' is retired" in capsys.readouterr().out
+    assert "work" in retired_accounts(default_vault())
+    other = make_account(
+        {"id": "work", "email": "jade@new-job.example", "host": "imap.new-job.example"}
+    )
+    with pytest.raises(ConfigError, match="the id is retired"):
+        add_account(other, config_path(), default_vault=default_vault())
+    assert smtp.sent == []
 
 
 def test_removing_the_account_removes_its_identity_and_says_so(

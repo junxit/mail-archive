@@ -1631,8 +1631,9 @@ archived (decision D7).
   Its mail stays in the vault at /Users/me/MailArchive, and the id 'work' is retired: an account added with that id again, for the same user on the same server, carries on with it.
   ```
 
-  The vault holds an account's mail once `vault.db` records a file or an archive of it, or its
-  directory in `Maildir/` holds anything, such as files an interrupted archive left. When it
+  The vault holds an account's mail once `vault.db` records a file, an archive or an outbox
+  message of it (mail its identities sent, or were to send), or its directory in `Maildir/` or
+  `Local/` holds anything, such as files an interrupted archive left. When it
   can't tell, `account remove` refuses, rather than leave the id neither listed nor retired:
   while the vault's drive isn't connected (a folder on the drive, the drive's top such as
   `/Volumes/Backup`, or a symbolic link to either); while nothing is mounted at the drive's
