@@ -1,0 +1,5 @@
+- Added: B opens bulk operations: a folder's mail by year, preset or custom range of days in your time zone, then Archive, Delete or Archive & delete (#15)
+- Added: each bulk action's review shows the engine's dry run; a delete starts only once DELETE is typed, and Esc backs out before anything is sent (#15)
+- Added: D archives, verifies, then takes off the server the selection, or the message or conversation, after the same review (#15)
+- Added: Bulk Delete is a plain delete in the account's server_delete mode, each message written down in the deleted-mail bin, which needs no vault copy (#15)
+- Added: as the TUI starts, a banner offers to resume or cancel each job a crash or a kill left unfinished, of every kind (#15)

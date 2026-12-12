@@ -589,6 +589,8 @@ The TUI:
 | `backspace` | Up a level, in Explorer: from a group's messages back to the tree | `explorer_up` |
 | `b` | Browse by date, sender or conversation, in Explorer | `browse_by` |
 | `d` | Date groups down to days, or back to months, in Explorer | `date_detail` |
+| `B` | Bulk operations on the folder shown: pick its mail by year, preset or custom range of days, then Archive, Delete or Archive & delete, then review it (see Bulk operations, below) | `bulk` |
+| `D` | Archive & delete: archive, verify, then take off the server the selection, else the message or conversation, after its review and `DELETE` typed. In the reader or the list | `archive_delete` |
 | `tab`, `shift+tab`, `h`, `l` | The next or previous pane; the pane to the left or right | `next_pane`, `previous_pane`, `left_pane`, `right_pane` |
 | `\` | Show or hide the sidebar | `toggle_sidebar` |
 | `,` | Settings: the files, the theme and glyphs, the accounts, and adding one | `settings` |
@@ -915,6 +917,35 @@ reason), 1 when nothing could be done, and 130 when interrupted.
   expunge mode or on a server without MOVE; the command says so, since another mail client's
   expunge could still remove it.
 
+In the TUI, bulk operations (`B`) and `D` do the same, on thread workers, so the screen never
+waits:
+
+- **Bulk operations** work on the folder shown. Pick its mail by the date the server received
+  it, in your time zone: a year, each listed with how many messages it holds; a preset (Today;
+  Yesterday; Last week, the last 7 days with today; Last 30 days and Last 90 days, the same;
+  This year; Last year; All); or a custom range of days, both ends included. Then pick Archive,
+  Delete or Archive & delete, and `enter` shows the review. Moving the focus picks nothing: the
+  arrow keys, `space` or a click do.
+- **The review** counts what the action would do, as `--dry-run` does, changing nothing: the
+  messages and their size on the server, how many your vault holds, how many it will archive
+  first, how many become only copy, where the server's copies go, and how each copy is checked
+  (tick re-fetch to fetch each message again too, as `--verify refetch` does). Archive starts
+  on `enter`; Delete and Archive & delete only once `DELETE` is typed. `esc` goes back a step,
+  before anything is sent. On a server without MOVE or UIDPLUS, the delete actions say why, and
+  start nothing.
+- **Delete** is a plain delete: it keeps no copy, and its review says how many of the messages
+  your vault doesn't hold. The mail goes where `server_delete` sends archive & delete's, to
+  Trash by default, and always to Trash on Gmail; each message is written down in the
+  deleted-mail bin, with a copy in the vault bin of mail you opened but never archived, as `#`
+  does. `u` doesn't undo it, and Trash still holds it unless the account expunges.
+- **`D`** reviews archive & delete of the list's selection, else the message or conversation.
+- **Progress** shows in the status bar, and `ctrl+x` stops the job between batches, with
+  nothing more sent. Archive & delete the same mail again to carry on a job a lost connection
+  stopped.
+- **Unfinished jobs.** As the TUI starts, a banner lists each job a crash or a kill left
+  unfinished, archives too: `r` resumes the one highlighted, as `jobs resume` does, `c` cancels
+  it for good, as `jobs cancel` does, and `esc` leaves them for the next start.
+
 Search:
 
 ```bash
@@ -1200,13 +1231,15 @@ behind your back while the server still has it:
 
 ### The deleted-mail bin
 
-Every delete you make (`#` in the TUI) is written down in the vault, in `vault.db`'s
-`deleted_mail` table, whether or not your vault has a copy: which account and folder the mail
-came from, its UID there, who it was from and its subject, when it went, and the folder and UID
-the server gave it in Trash. So a delete is never silent, and the mail can be found again in the
-server's Trash while the server keeps it. The copy of the bytes, for mail that was never
-archived, is an entry of the vault bin above, which `bin restore` can put back. `u` in the TUI
-undoes the last delete, and the row then says it was undone rather than disappearing.
+Every delete you make (`#` in the TUI, and bulk operations' Delete) is written down in the
+vault, in `vault.db`'s `deleted_mail` table, whether or not your vault has a copy: which account
+and folder the mail came from, its UID there, who it was from and its subject, when it went, and
+the folder and UID the server gave it in Trash; for mail expunged, as on an account set to
+`server_delete = "expunge"`, no Trash at all. So a delete is never silent, and the mail can be
+found again in the server's Trash while the server keeps it. The copy of the bytes, for mail
+that was never archived, is an entry of the vault bin above, which `bin restore` can put back.
+`u` in the TUI undoes the last `#`, and the row then says it was undone rather than
+disappearing.
 
 ---
 
@@ -1260,7 +1293,7 @@ email = "me@work.example"
 host = "mail.work.example"
 tls = "starttls"
 password_cmd = "security find-generic-password -s work-imap -w"
-server_delete = "expunge" # archive-delete expunges, rather than moving mail to Trash
+server_delete = "expunge" # archive & delete, and B's Delete, expunge rather than move to Trash
 
 [keys]                   # the names are in the table under The TUI, above
 next_message = "n, down" # replaces j and the down arrow
@@ -1284,7 +1317,7 @@ go_to_sent = "g t"       # a chord: g, then t within a second
 | `accounts[].tls` | `implicit` (TLS from the start) or `starttls`. Unencrypted IMAP isn't offered | `implicit` |
 | `accounts[].username` | The IMAP login, with no control characters or line breaks | the email address |
 | `accounts[].password_cmd` | A command that prints the password (see Passwords) | none: the keychain |
-| `accounts[].server_delete` | Where `archive-delete` puts the server's copy of mail it has archived and verified: `"trash"`, the server's Trash, where it still counts as on the server until Trash is emptied; or `"expunge"`, gone for good, which needs UIDPLUS. On Gmail, deleting moves mail to Trash either way | `"trash"` |
+| `accounts[].server_delete` | Where archive & delete (`archive-delete`, and `D` and `B` in the TUI) puts the server's copy of mail it has archived and verified, and where `B`'s Delete puts the mail it deletes: `"trash"`, the server's Trash, where it still counts as on the server until Trash is emptied; or `"expunge"`, gone for good, which needs UIDPLUS. On Gmail, deleting moves mail to Trash either way. `#` always moves mail to Trash | `"trash"` |
 | `sync_minutes` | How often the open TUI syncs every account, in minutes, from 1 to 1,440. New INBOX mail comes sooner, through IDLE | 5 |
 | `bin_retention_days` | How many days the vault bin (`.bin/` in the vault) keeps what leaves the vault before it is purged, from 1 to 36,500 (see The vault bin) | 30 |
 | `mark_read_on_open` | `true` to set `\Seen` on the server for each message you open in the TUI, as other mail clients do; `false` leaves the server alone, and `U` is then the only thing that marks mail read | `true` |
@@ -1711,7 +1744,9 @@ mail-archive/
 │   ├── credentials.py   passwords: the keychain, or a password_cmd
 │   ├── core/            the library under the TUI and CLI; never imports Textual
 │   │   ├── body_cache.py  the On Demand cache, bodies/: fetched mail, least recently used out first
-│   │   ├── clearing.py  archive & delete's delete step: verified mail off the server, by UID alone
+│   │   ├── bulk.py      bulk operations' date ranges: years, presets and custom days, in your zone
+│   │   ├── clearing.py  archive & delete's delete step: verified mail off the server, by UID alone,
+│   │   │                and Bulk Delete's plain delete through it
 │   │   ├── db.py        SQLite connections, transactions and the migration runner
 │   │   ├── exchange.py  export as MBOX or .eml files, and import from them as a resumable job
 │   │   ├── files.py     replacing a file in one step
@@ -1750,9 +1785,11 @@ mail-archive/
 │       ├── work.py      jobs: work on the network or the disk, on threads of their own, with
 │       │                their progress, notifications and cancel
 │       ├── archiving.py archiving with e, and indexing for search, as jobs
+│       ├── clearing.py  archive & delete with D and B, their reviews, and the recovery banner's
+│       │                resume and cancel, as jobs
 │       ├── exporting.py exporting with X, as a job
 │       ├── syncing.py   syncing with ctrl+r, as a job
-│       ├── writing.py   changing mail on the server with U, s, m, # and u, as jobs
+│       ├── writing.py   changing mail on the server with U, s, m, # and u, and B's Delete, as jobs
 │       ├── live.py      live updates: a watcher per account, the periodic sync, the status bar's live
 │       ├── configuring.py  saving the settings, and testing and adding an account, as jobs
 │       ├── text.py      how senders, subjects and dates are shown
@@ -1762,7 +1799,9 @@ mail-archive/
 │       └── screens/     the keys screen (?), the settings (,) and the add-account form; a
 │                        message's links, its source, and saving an attachment; the form
 │                        that saves a view (N, E); the folder picker (m) and the
-│                        delete's confirmation (#); and the export dialog (X)
+│                        delete's confirmation (#); the export dialog (X); bulk
+│                        operations' two steps (B) and the review (D); and the
+│                        recovery banner
 ├── tests/               pytest suite: core/, demo/, tui/, the IMAP contract suite in contract/, the benchmarks in bench/, and the Dovecot harness in integration/
 ├── docs/                design and decisions
 ├── .github/             CI workflow and Dependabot configuration

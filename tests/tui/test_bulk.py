@@ -14,6 +14,7 @@ from contextlib import closing, contextmanager
 from datetime import UTC
 
 import pytest
+import tomlkit
 from textual.pilot import Pilot
 from textual.widgets import Input, Static
 
@@ -491,3 +492,64 @@ async def test_cancel_in_the_banner_stops_the_job_for_good(demo: DemoMailbox) ->
     async with again.run_test(size=SIZE) as pilot:
         await settle(pilot)
         assert not isinstance(again.screen, RecoveryBanner)
+
+
+def expunging(demo: DemoMailbox) -> None:
+    """Have the work account expunge rather than move to Trash, in its config file."""
+    path = demo.backends.config_path
+    document = tomlkit.parse(path.read_text())
+    for table in document["accounts"]:  # type: ignore[union-attr]
+        if table["id"] == WORK:
+            table["server_delete"] = "expunge"
+    path.write_text(tomlkit.dumps(document))
+
+
+async def test_on_an_account_that_expunges_bulk_delete_says_so_and_expunges(
+    demo: DemoMailbox,
+) -> None:
+    """With ``server_delete = "expunge"``, Delete's review says the server copies are expunged,
+    and Bulk Delete expunges them, nothing in Trash, each written down with no Trash folder."""
+    expunging(demo)
+    trash = server_uids(demo, "Trash")
+    with opened(demo) as (cache, _):
+        ((_, number), *_) = years(cache, WORK, folder="INBOX", tz=UTC)
+    app = app_on(demo)
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot)
+        await open_bulk(pilot, app)
+        await pick(pilot, app, "actions", 1)
+        screen = await review(pilot, app)
+        assert screen.review.server_delete == jobs_module.EXPUNGE
+        text = "\n".join(screen_text(app))
+        assert "Server copies are expunged: gone from the server for good." in text
+        await type_and_enter(pilot, "DELETE")
+        await until(pilot, lambda: not isinstance(app.screen, BulkScreen | ReviewScreen), "start")
+        await until(pilot, lambda: writing.KIND not in app.jobs, "the job", 120)
+        await settle(pilot)
+    assert server_uids(demo, "Trash") == trash
+    rows = deleted_mail(demo)
+    assert len(rows) == number
+    assert {row[3] for row in rows} == {None}
+
+
+async def test_a_server_without_move_or_uidplus_has_the_delete_actions_disabled(
+    demo: DemoMailbox,
+) -> None:
+    """On a server that offers neither MOVE nor UIDPLUS, a delete action's review says why it
+    can't delete and that Archive still works, asks for no DELETE, and starts nothing."""
+    server = demo.servers[WORK]
+    server._capabilities -= {"MOVE", "UIDPLUS"}  # The demo's server, as one without them.
+    app = app_on(demo)
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot)
+        await open_bulk(pilot, app)
+        await pick(pilot, app, "actions", 2)
+        screen = await review(pilot, app)
+        text = "\n".join(screen_text(app))
+        assert "Deleting is disabled here:" in text
+        assert "Archive still saves the mail to your vault." in text
+        assert "Type DELETE" not in text and not screen.query("#review-confirm")
+        await pilot.press("enter")
+        await pilot.pause()
+        assert app.screen is screen and writing.KIND not in app.jobs
+    assert archive_delete_jobs(demo) == []

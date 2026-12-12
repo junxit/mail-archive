@@ -625,15 +625,20 @@ def bulk_delete(
         for batch in _bulk_batches(copies, batch_size):
             if reporter.stopping:
                 break
-            done = delete_plainly(
-                remover,
-                cache,
-                held.vault,
-                held.vault_db,
-                batch,
-                bodies=bodies,
-                now=datetime.now(UTC),
-            )
+            try:
+                done = delete_plainly(
+                    remover,
+                    cache,
+                    held.vault,
+                    held.vault_db,
+                    batch,
+                    bodies=bodies,
+                    now=datetime.now(UTC),
+                )
+            except ImapError as error:  # Said with what went before it, which stays deleted.
+                words, _ = _bulk_said(request.label, tally, mode, trash, stopped=True)
+                reporter.note(f"{words} It stopped: {error}; a sync shows what is left.", "error")
+                return
             tally.add(done, len(batch))
             reporter.progress(_bulk_progress(request.short, tally))
         reporter.note(*_bulk_said(request.label, tally, mode, trash, stopped=reporter.stopping))
