@@ -1,0 +1,1 @@
+- Changed: D6 names each thread the app starts of its own, and why: the live watchers, the cache.db checkpoint thread, the foreground logout and the hangup watch (#439)

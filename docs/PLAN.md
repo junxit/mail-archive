@@ -1646,10 +1646,14 @@ message from a label folder only removes the label, so the mail stays in All Mai
   renames for flags find the lock held owes them, and whoever finds it free next makes them, on
   its own thread, the end of the TUI's job that held it included (§5.5, step 8a, #420).
 - **The UI thread never touches the network or the disk.** Network and disk writes run in Textual
-  thread workers, and the watchers' on their threads (above). The TUI's reads of SQLite run on a
-  data thread of its own (`tui/data.py`, one thread worker with one connection), since an
-  attached `vault.db`, in rollback-journal mode, can make a reader wait on a writer's commit; the
-  UI thread only renders.
+  thread workers, and on threads of their own where a worker doesn't fit (D6): the watchers'
+  (above), the `cache.db` checkpoints (below), and the foreground connections' logout as the app
+  ends, on a daemon thread, since the run waits for its workers' threads and a slow server would
+  hold up its exit. The TUI's reads of SQLite run on a data thread of its own
+  (`tui/data.py`, one thread worker with one connection), since an attached `vault.db`, in
+  rollback-journal mode, can make a reader wait on a writer's commit; the UI thread only renders.
+  The hangup watch (#93) has a thread of its own too, which waits on the terminal, neither
+  network nor disk.
 - **Garbage collection (#115).** A full collection walks every object the collector tracks, and
   its pause falls on the UI thread, in whatever callback is running. Once the TUI's panes are
   laid out, before any mail is read, the app collects the young generations, which hold the

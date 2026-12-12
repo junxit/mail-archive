@@ -197,12 +197,22 @@ the trigram tokenizer, `hashlib` and `tomllib`.
 
 - **One process.** `mail_archive.core` never imports Textual. The TUI and the command line both
   drive it.
-- **No network or disk work on the UI thread.** That work runs in Textual thread workers, except
-  a live-updates watcher: it holds an account's background connection for the whole run, so it
-  runs on a thread of its own and never takes a worker that a sync, an archive or opening mail
-  needs.
+- **No network or disk work on the UI thread.** That work runs in Textual thread workers. The app
+  starts a thread of its own only where a worker doesn't fit:
+  - a live-updates watcher, one per account, holds the account's background connection for the
+    whole run, so it never takes a worker that a sync, an archive or opening mail needs;
+  - the `cache.db` checkpoint thread checkpoints the log every 30 seconds, so the data thread's
+    commits never do (#439); it runs as long as the data thread, so it never takes a worker
+    either;
+  - the foreground connections log out on a daemon thread as the app ends: the run waits for its
+    workers' threads, so on a worker a slow server would hold up the exit;
+  - the hangup watch (#93) waits on the terminal, neither network nor disk, from before the app
+    starts until after it stops.
   - Changed 2026-11-18, for #112, as the owner approved. Watchers used to run in thread workers
     too, and enough accounts could use up the pool (#101).
+  - Changed 2026-12-11, as the owner approved. It used to name only the live watcher; #439 added
+    the checkpoint thread, and the foreground logout (#8) and the hangup watch (#93) were there
+    before that text was written.
 - **Separate IMAP connections per account.** A background connection handles sync and IDLE. A
   foreground connection opens messages, so a sync never delays a click. Both only read, as does
   the one an archive opens for its job. A flag change, a move, a plain delete or an undo (#9),
