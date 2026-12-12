@@ -119,6 +119,7 @@ from mail_archive.core.imap import (
     refuse_writable,
 )
 from mail_archive.core.models import RawMessage, SelectInfo
+from mail_archive.core.state import SERVER_IN_VAULT, VAULT_SCHEMA
 from mail_archive.core.text import safe_line
 from mail_archive.core.vault import (
     CachedFolder,
@@ -1160,6 +1161,228 @@ def _take_back(
     return removed_mail(vault_db, account)
 
 
+#: The header cache's rows a selection may take, over ``server_messages m`` and ``folders f``:
+#: the account's present rows, not superseded, of folders sync lists, has swept and can open;
+#: on Gmail All Mail's alone, where its mail is archived from (D2); of the folder asked for, and
+#: of the rows asked for by id, if any. Bulk operations' counts and Bulk Delete (#15) read the
+#: same rows (:func:`selection_counts`, :func:`selected_ids`), so they are what archive & delete
+#: would take.
+_SELECTABLE = """m.account = :account AND m.present = 1 AND m.superseded = 0
+    AND f.listed = 1 AND f.swept = 1 AND f.selectable = 1
+    AND (m.gm_msgid IS NULL OR f.special_use = :all)
+    AND (:folder IS NULL OR f.name = :folder)
+    AND (:ids IS NULL OR m.id IN (SELECT value FROM json_each(:ids)))"""
+
+#: And of those, the rows a selection's dates take: an INTERNALDATE from ``:after`` on, and
+#: before ``:before``, each when given (D18).
+_DATED = """AND (:after IS NULL OR m.internal_date >= :after)
+    AND (:before IS NULL OR m.internal_date < :before)"""
+
+
+def _selectable(account: str, params: Mapping[str, object]) -> dict[str, object]:
+    """Bind :data:`_SELECTABLE` and :data:`_DATED` for a selection: its folder, dates and ids, as
+    a job's params hold them (:func:`_delete_params`).
+
+    Args:
+        account: The account id.
+        params: The selection.
+
+    Returns:
+        The statement's parameters.
+    """
+    ids = params.get("ids")
+    return {
+        "account": account,
+        "all": "\\All",
+        "folder": params.get("folder"),
+        "after": params.get("after"),
+        "before": params.get("before"),
+        "ids": None if ids is None else json.dumps(ids),
+    }
+
+
+def _selection(
+    folder: str | None,
+    after: datetime | None,
+    before: datetime | None,
+    ids: Collection[int] | None,
+) -> dict[str, object]:
+    """Write a selection as archive & delete's params hold it: a folder named INBOX in any
+    case as INBOX, the dates in Unix seconds, and the ids sorted.
+
+    Raises:
+        ValueError: If ``after`` or ``before`` has no time zone.
+    """
+    params = _delete_params(
+        folder, after, before, ids, verify=HASH, server_delete=TRASH, trash=None
+    )
+    return {key: params[key] for key in ("folder", "after", "before", "ids") if key in params}
+
+
+def selection_counts(
+    cache: sqlite3.Connection,
+    account: str,
+    ranges: Sequence[tuple[int | None, int | None]],
+    *,
+    folder: str | None = None,
+    ids: Collection[int] | None = None,
+) -> list[int]:
+    """Count the messages archive & delete would match in each of some ranges of dates, in one
+    statement however many ranges there are, as Explorer counts its date groups (#162), for bulk
+    operations (#15).
+
+    The count is of the rows the selection matches (:attr:`DeletePlan.matched`): the vault's
+    copies and the mail removed from the vault among them.
+
+    Args:
+        cache: The header cache.
+        account: The account id.
+        ranges: Each range's first moment and the first moment after it, in Unix seconds; None
+            for no start, or no end.
+        folder: Only this folder, as sync lists it.
+        ids: Only these rows of the header cache's ``server_messages``.
+
+    Returns:
+        Each range's count, in their order.
+    """
+    params = _selectable(account, _selection(folder, None, None, ids))
+    params["ranges"] = json.dumps([{"after": after, "before": before} for after, before in ranges])
+    statement = f"""
+        SELECT (SELECT count(*) FROM server_messages m JOIN folders f ON f.id = m.folder_id
+            WHERE {_SELECTABLE}
+                AND (r.value ->> 'after' IS NULL OR m.internal_date >= r.value ->> 'after')
+                AND (r.value ->> 'before' IS NULL OR m.internal_date < r.value ->> 'before'))
+        FROM json_each(:ranges) r ORDER BY r.key
+        """  # noqa: S608 - built from constants
+    return [number for (number,) in cache.execute(statement, params)]
+
+
+def selection_span(
+    cache: sqlite3.Connection,
+    account: str,
+    *,
+    folder: str | None = None,
+    ids: Collection[int] | None = None,
+) -> tuple[int, int] | None:
+    """Find the first and the last INTERNALDATE of the messages archive & delete would match,
+    for the years bulk operations offer (#15).
+
+    Args:
+        cache: The header cache.
+        account: The account id.
+        folder: Only this folder, as sync lists it.
+        ids: Only these rows of the header cache's ``server_messages``.
+
+    Returns:
+        The two moments, in Unix seconds; None when no message with a date matches.
+    """
+    params = _selectable(account, _selection(folder, None, None, ids))
+    statement = f"""SELECT min(m.internal_date), max(m.internal_date)
+        FROM server_messages m JOIN folders f ON f.id = m.folder_id
+        WHERE {_SELECTABLE}"""  # noqa: S608 - built from constants
+    first, last = cache.execute(statement, params).fetchone()
+    return None if first is None or last is None else (first, last)
+
+
+def selected_ids(
+    cache: sqlite3.Connection,
+    account: str,
+    *,
+    folder: str | None = None,
+    after: datetime | None = None,
+    before: datetime | None = None,
+    ids: Collection[int] | None = None,
+) -> list[int]:
+    """List the header cache's rows archive & delete would match, for Bulk Delete (#15): every
+    one, the vault's copies and the mail removed from the vault among them, since a plain
+    delete needs no copy (D9, invariant 1).
+
+    Args:
+        cache: The header cache.
+        account: The account id.
+        folder: Only this folder, as sync lists it.
+        after: Only messages whose INTERNALDATE is at or after this.
+        before: Only messages whose INTERNALDATE is before this.
+        ids: Only these rows of the header cache's ``server_messages``.
+
+    Returns:
+        The ``server_messages`` ids, by folder and UID.
+
+    Raises:
+        ValueError: If ``after`` or ``before`` has no time zone.
+    """
+    params = _selectable(account, _selection(folder, after, before, ids))
+    statement = f"""SELECT m.id FROM server_messages m JOIN folders f ON f.id = m.folder_id
+        WHERE {_SELECTABLE} {_DATED} ORDER BY f.name, m.uid"""  # noqa: S608
+    return [row_id for (row_id,) in cache.execute(statement, params)]
+
+
+@dataclass(frozen=True, slots=True)
+class PlainDeletePlan:
+    """What Bulk Delete would take off the server (#15): its dry run, by the rows it would
+    delete (:func:`selected_ids`) and the List's own test of a vault copy, so that it says of
+    each what the List says of it.
+
+    Attributes:
+        messages: How many messages.
+        size: Their total RFC822.SIZE, as sync cached it: the size on the server.
+        in_vault: How many of them the vault holds a copy of: those stay there, as each one's
+            only copy once the server's is gone.
+    """
+
+    messages: int
+    size: int
+    in_vault: int
+
+    @property
+    def not_in_vault(self) -> int:
+        """How many the vault holds no copy of: Delete keeps none of them (D9, invariant 1)."""
+        return self.messages - self.in_vault
+
+
+def plan_plain_delete(
+    cache: sqlite3.Connection,
+    account: str,
+    *,
+    folder: str | None = None,
+    after: datetime | None = None,
+    before: datetime | None = None,
+    ids: Collection[int] | None = None,
+) -> PlainDeletePlan:
+    """Work out what Bulk Delete would take off the server, changing nothing: its dry run (#15).
+
+    Args:
+        cache: The header cache, with ``vault.db`` attached
+            (:func:`~mail_archive.core.state.attach_vault`), or without one when there's no
+            vault, so the vault holds nothing.
+        account: The account id.
+        folder: Only this folder, as sync lists it.
+        after: Only messages whose INTERNALDATE is at or after this.
+        before: Only messages whose INTERNALDATE is before this.
+        ids: Only these rows of the header cache's ``server_messages``.
+
+    Returns:
+        The plan.
+
+    Raises:
+        ValueError: If ``after`` or ``before`` has no time zone.
+    """
+    params = _selectable(account, _selection(folder, after, before, ids))
+    attached = any(name == VAULT_SCHEMA for _, name, _ in cache.execute("PRAGMA database_list"))
+    # The List's test reads s and f (core.state): the selection's rows, as m, are those rows.
+    in_vault = (
+        f"""sum(EXISTS (SELECT 1 FROM server_messages s JOIN folders f ON f.id = s.folder_id
+            WHERE s.id = m.id AND {SERVER_IN_VAULT}))"""  # noqa: S608 - built from constants
+        if attached
+        else "0"
+    )
+    statement = f"""SELECT count(*), coalesce(sum(m.size), 0), coalesce({in_vault}, 0)
+        FROM server_messages m JOIN folders f ON f.id = m.folder_id
+        WHERE {_SELECTABLE} {_DATED}"""  # noqa: S608 - built from constants
+    messages, size, copies = cache.execute(statement, params).fetchone()
+    return PlainDeletePlan(messages, size, copies)
+
+
 def _select(
     cache: sqlite3.Connection,
     account: str,
@@ -1189,31 +1412,17 @@ def _select(
     Returns:
         What it matched: the messages to work on, by folder and UID.
     """
-    ids = params.get("ids")
     rows = cache.execute(
-        """
+        f"""
         SELECT f.name, f.delimiter, m.uidvalidity, m.uid, m.gm_msgid, m.size, m.internal_date,
             m.labels,
             -- Only beside an X-GM-MSGID, as vault.db keeps it (#157).
             CASE WHEN m.gm_msgid IS NOT NULL THEN coalesce(m.gm_thrid, m.minimal_gm_thrid) END
         FROM server_messages m JOIN folders f ON f.id = m.folder_id
-        WHERE m.account = :account AND m.present = 1 AND m.superseded = 0
-            AND f.listed = 1 AND f.swept = 1 AND f.selectable = 1
-            AND (m.gm_msgid IS NULL OR f.special_use = :all)
-            AND (:folder IS NULL OR f.name = :folder)
-            AND (:after IS NULL OR m.internal_date >= :after)
-            AND (:before IS NULL OR m.internal_date < :before)
-            AND (:ids IS NULL OR m.id IN (SELECT value FROM json_each(:ids)))
+        WHERE {_SELECTABLE} {_DATED}
         ORDER BY f.name, m.uid
-        """,
-        {
-            "account": account,
-            "all": "\\All",
-            "folder": params["folder"],
-            "after": params["after"],
-            "before": params["before"],
-            "ids": None if ids is None else json.dumps(ids),
-        },
+        """,  # noqa: S608 - built from constants
+        _selectable(account, params),
     ).fetchall()
     selection = _Selection(matched=len(rows))
     gmail_ids: set[int] = set()

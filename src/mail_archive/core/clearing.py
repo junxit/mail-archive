@@ -33,6 +33,12 @@ the copy fallback; expunge mode needs UIDPLUS, whose ``UID EXPUNGE`` it sends. W
 command line refuses archive & delete, with the reason, before anything is journaled, and
 archiving still works (PLAN §5.6); the TUI's delete actions say the same (#15).
 
+**Bulk Delete (#15)** is a plain delete, which needs no vault copy (D9, invariant 1), and it
+goes through the same step, in the account's mode: :func:`delete_plainly` takes a batch off the
+server with :meth:`Remover.remove`, then writes it down in the deleted-mail bin, with the vault
+bin's copy of cached mail that was never archived, as ``#``'s plain delete does
+(:func:`~mail_archive.core.writes.write_down_plain_deletes`).
+
 Nothing here imports Textual, and nothing runs on the UI thread (D6). Folder names and server
 messages are untrusted text (D20).
 """
@@ -40,11 +46,15 @@ messages are untrusted text (D20).
 import logging
 import sqlite3
 from collections.abc import Collection, Mapping, Sequence
+from dataclasses import dataclass, field
+from datetime import datetime
 
+from mail_archive.core.body_cache import BodyCache
 from mail_archive.core.imap import NO_UID_EXPUNGE, NO_UIDPLUS, ImapCommandError, WritableSession
 from mail_archive.core.jobs import EXPUNGE, TRASH, Removal
 from mail_archive.core.state import TRASH as TRASH_USE
-from mail_archive.core.writes import record_removed
+from mail_archive.core.vault import Vault
+from mail_archive.core.writes import ServerCopy, record_removed, write_down_plain_deletes
 
 logger = logging.getLogger(__name__)
 
@@ -193,6 +203,11 @@ class Remover:
         self._server_delete = server_delete
         self._trash = trash if server_delete == TRASH else None
 
+    @property
+    def trash(self) -> str | None:
+        """The Trash folder mail goes to, in trash mode; None in expunge mode."""
+        return self._trash
+
     def remove(self, folder: str, uidvalidity: int, uids: Sequence[int]) -> Removal:
         """Take verified messages off the server, and confirm it with ``UID SEARCH``.
 
@@ -268,3 +283,87 @@ class Remover:
             gone: Each UID, with its Trash UIDVALIDITY and UID, where known.
         """
         record_removed(self._cache, self._account, folder, uidvalidity, gone, trash=self._trash)
+
+
+@dataclass(frozen=True, slots=True)
+class PlainDeleted:
+    """What a plain delete of one batch did (Bulk Delete, #15).
+
+    Attributes:
+        deleted: How many messages left the server, as ``UID SEARCH`` confirmed.
+        in_vault: Of those, how many the vault holds a copy of.
+        kept: Of those, how many had their cached bytes copied into the vault bin.
+        left: The UIDs the server still has, each with why. Untrusted text (D20).
+        absent: How many weren't in the folder any more, so nothing was sent for them.
+    """
+
+    deleted: int = 0
+    in_vault: int = 0
+    kept: int = 0
+    left: Mapping[int, str] = field(default_factory=dict)
+    absent: int = 0
+
+
+def delete_plainly(
+    remover: Remover,
+    cache: sqlite3.Connection,
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+    copies: Sequence[ServerCopy],
+    *,
+    bodies: BodyCache | None,
+    now: datetime,
+) -> PlainDeleted:
+    """Take a batch of mail the user chose to delete off the server: Bulk Delete's step (#15).
+
+    A plain delete needs no vault copy (D9, invariant 1). It goes as archive & delete's delete
+    step goes (:meth:`Remover.remove`): ``SELECT``, a check that the folder's UIDVALIDITY is
+    the one the rows were read under, ``UID SEARCH``, the move to Trash or the expunge of those
+    UIDs alone, then ``UID SEARCH`` again, whose answer says what left. Then what left is
+    written down: the header cache's rows (:meth:`Remover.written_down`), then the deleted-mail
+    bin (:func:`~mail_archive.core.writes.write_down_plain_deletes`). The caller holds the
+    vault's lock.
+
+    Args:
+        remover: The delete step, on the job's writable session, in the account's mode.
+        cache: The header cache, with ``vault.db`` attached.
+        vault: The vault.
+        vault_db: ``vault.db``.
+        copies: The messages, all of one folder, under one UIDVALIDITY.
+        bodies: The On Demand cache, whose bytes are kept for mail never archived; or None.
+        now: When they are deleted.
+
+    Returns:
+        What it did.
+
+    Raises:
+        ValueError: If ``copies`` is empty, or spans folders or UIDVALIDITYs.
+        ImapConnectionError: If the connection is lost; what the server took before then is
+            found gone by the next sync.
+    """
+    places = {(copy.folder, copy.uidvalidity) for copy in copies}
+    if len(places) != 1:
+        raise ValueError("a batch is of one folder, under one UIDVALIDITY")
+    ((folder, uidvalidity),) = places
+    removal = remover.remove(folder, uidvalidity, [copy.uid for copy in copies])
+    if removal.refused is not None:
+        return PlainDeleted(left=dict.fromkeys((copy.uid for copy in copies), removal.refused))
+    if removal.gone:
+        remover.written_down(folder, uidvalidity, removal.gone)
+    gone = [copy for copy in copies if copy.uid in removal.gone]
+    _, kept = write_down_plain_deletes(
+        vault,
+        vault_db,
+        gone,
+        trash=remover.trash,
+        places=removal.gone,
+        bodies=bodies,
+        now=now,
+    )
+    return PlainDeleted(
+        deleted=len(gone),
+        in_vault=sum(1 for copy in gone if copy.in_vault),
+        kept=kept,
+        left=dict(removal.kept),
+        absent=len(removal.absent),
+    )

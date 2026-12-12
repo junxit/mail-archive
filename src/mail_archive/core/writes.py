@@ -2468,10 +2468,86 @@ def _record_deletes(
         Each message's ``deleted_mail`` row, by the UID it had before the move: the Trash UID
         is missing for a message the move gave no ``COPYUID`` for, so it can't key these.
     """
+    places = {uid: (moved.uidvalidity, new) for uid, new in moved.new_uids.items()}
+    return _record_plain(vault_db, copies, trash.name, places, kept, when)
+
+
+def write_down_plain_deletes(
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+    copies: Sequence[ServerCopy],
+    *,
+    trash: str | None,
+    places: Mapping[int, tuple[int, int] | None],
+    bodies: BodyCache | None,
+    now: datetime,
+) -> tuple[int, int]:
+    """Write down mail a plain delete took off the server by UID (Bulk Delete, #15), as
+    :func:`plain_delete` writes down its own (D9, invariant 1): the bytes of mail cached but
+    never archived copied into the vault bin, then a deleted-mail row for each message, with
+    where it went in Trash. In expunge mode (``trash`` None) each message's own vault row, the
+    one archived from its folder, UIDVALIDITY and UID, or on Gmail its X-GM-MSGID's, then reads
+    as only copy at once, as archive & delete's expunge mode has it (D9, invariant 3).
+
+    The caller holds the vault's lock, and has written the header cache down
+    (:func:`record_removed`).
+
+    Args:
+        vault: The vault.
+        vault_db: ``vault.db``.
+        copies: The messages the server no longer has, all of one account and folder.
+        trash: The Trash folder they went to; None when they were expunged.
+        places: Each UID's Trash UIDVALIDITY and UID, as the server's ``COPYUID`` named them;
+            a UID without one has None, or none at all.
+        bodies: The On Demand cache, whose bytes are copied to the vault bin for mail that was
+            never archived; None copies none.
+        now: When they were deleted.
+
+    Returns:
+        How many deleted-mail rows were written, and how many copies the vault bin kept.
+    """
+    if not copies:
+        return 0, 0
+    kept = _keep_bytes(vault, vault_db, copies, bodies, now=now)
+    known = {uid: where for uid, where in places.items() if where is not None}
+    rows = _record_plain(vault_db, copies, trash, known, kept, int(now.timestamp()))
+    if trash is None:
+        when = int(now.timestamp())
+        with transaction(vault_db):
+            vault_db.executemany(
+                "UPDATE messages SET server_gone_at = ? WHERE id = ? AND server_gone_at IS NULL",
+                [(when, copy.vault_row) for copy in copies if copy.vault_row is not None],
+            )
+    return len(rows), len(kept)
+
+
+def _record_plain(
+    vault_db: sqlite3.Connection,
+    copies: Sequence[ServerCopy],
+    trash: str | None,
+    places: Mapping[int, tuple[int | None, int]],
+    kept: Mapping[int, int],
+    when: int,
+) -> dict[int, int]:
+    """Write a deleted-mail row for each message: :func:`_record_deletes`, for a move or an
+    expunge.
+
+    Args:
+        vault_db: ``vault.db``.
+        copies: The messages.
+        trash: The Trash folder they went to; None when they were expunged.
+        places: Each UID's Trash UIDVALIDITY and UID, where the server named them.
+        kept: Each UID's vault bin entry.
+        when: When they were deleted, in Unix seconds.
+
+    Returns:
+        Each message's ``deleted_mail`` row, by the UID it had before the delete.
+    """
     rows: dict[int, int] = {}
     with transaction(vault_db):
         for copy in copies:
-            new_uid = moved.new_uids.get(copy.uid)
+            where = places.get(copy.uid)
+            new_uid = None if where is None else where[1]
             cursor = vault_db.execute(
                 """INSERT INTO deleted_mail (
                     account, folder, uidvalidity, uid, message_id, identity, gm_msgid, flags,
@@ -2498,8 +2574,8 @@ def _record_deletes(
                     "internal_date": copy.internal_date,
                     "size": copy.size,
                     "deleted_at": when,
-                    "trash_folder": trash.name,
-                    "trash_uidvalidity": None if new_uid is None else moved.uidvalidity,
+                    "trash_folder": trash,
+                    "trash_uidvalidity": None if where is None or new_uid is None else where[0],
                     "trash_uid": new_uid,
                     "bin_entry": kept.get(copy.uid),
                     "in_vault": int(copy.in_vault),
