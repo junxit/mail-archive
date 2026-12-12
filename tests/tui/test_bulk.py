@@ -9,7 +9,7 @@ demo servers; those that start a job have a demo of their own, whose servers it 
 """
 
 import sqlite3
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import closing, contextmanager
 from datetime import UTC
 
@@ -25,6 +25,7 @@ from mail_archive.core.db import CACHE, CACHE_FILE, connect
 from mail_archive.core.jobs import (
     TRASH,
     ArchiveProgress,
+    DeletePlan,
     JobState,
     job_summaries,
     job_summary,
@@ -34,17 +35,29 @@ from mail_archive.core.jobs import (
     selection_counts,
     start_archive_delete,
 )
+from mail_archive.core.models import RawMessage
 from mail_archive.core.state import attach_vault
 from mail_archive.core.vault import open_vault
+from mail_archive.demo.fake_server import FakeImapSession
 from mail_archive.demo.mailbox import DemoMailbox
 from mail_archive.tui import writing
 from mail_archive.tui.app import MailArchiveApp
+from mail_archive.tui.archiving import ArchiveRequest
+from mail_archive.tui.clearing import Action, Review
 from mail_archive.tui.screens.bulk import BulkScreen, Choices, ReviewScreen
 from mail_archive.tui.screens.recovery import RecoveryBanner
 from mail_archive.tui.widgets.message_list import MessageList
 from mail_archive.tui.work import Job, JobProgress, Reporter
 from tests.tui.helpers import NOW, SIZE, app_on, config_of, screen_text, settle
-from tests.tui.test_writes import WORK, deleted_mail, demo, server_uids, to_folder, until
+from tests.tui.test_writes import (
+    WORK,
+    deleted_mail,
+    demo,
+    notes,
+    server_uids,
+    to_folder,
+    until,
+)
 
 __all__ = ["demo"]  # The fixture of a demo of the test's own, from test_writes.
 
@@ -553,3 +566,111 @@ async def test_a_server_without_move_or_uidplus_has_the_delete_actions_disabled(
         await pilot.pause()
         assert app.screen is screen and writing.KIND not in app.jobs
     assert archive_delete_jobs(demo) == []
+
+
+async def test_the_review_draws_names_and_server_words_as_text(demo_mailbox: DemoMailbox) -> None:
+    """A folder's name and a server's refusal that look like markup, or hold a bidirectional
+    control, show as they read, the control taken out, in the title and the lines (D20)."""
+    app = app_on(demo_mailbox)
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot)
+        account = config_of(demo_mailbox.backends).accounts[0]
+        name = f"[b]Old{chr(0x202E)}[/b]"
+        request = ArchiveRequest(account, f"{name} · Work", name, folder=name)
+        plan = DeletePlan(job=None, pending=1, pending_bytes=10, server_only=1)
+        refused = f"no [red]MOVE[/red]{chr(0x2066)}"
+        review = Review(request, Action.ARCHIVE_DELETE, "2024", plan=plan, refused=refused)
+        app.push_screen(ReviewScreen(review, app.glyphs))
+        await settle(pilot, jobs=False)
+        text = "\n".join(screen_text(app))
+    assert "Archive & delete · 2024 · [b]Old[/b] · Work" in text
+    assert "Deleting is disabled here: no [red]MOVE[/red]. Archive still saves" in text
+    assert chr(0x202E) not in text and chr(0x2066) not in text
+
+
+async def test_mail_whose_server_copy_changed_fails_and_the_progress_and_note_say_why(
+    demo: DemoMailbox, progress: list[str | None], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A message archived earlier whose server copy has other bytes now, as from a server that
+    rebuilds MIME, never passes the check: it stays on the server, the status bar's progress
+    counts it as failed, and the note at the end says how many failed, and why."""
+    index, changed = an_archived_message(demo)
+    real = FakeImapSession.fetch_messages
+
+    def rebuilt(session: FakeImapSession, uids: Iterable[int]) -> list[RawMessage]:
+        sent = []
+        for raw in real(session, uids):
+            if raw.uid == changed:  # The job fetches INBOX alone, and nothing else runs.
+                data = raw.data.replace(b"\r\n\r\n", b"\r\nX-Rebuilt: yes\r\n\r\n", 1)
+                raw = RawMessage(raw.uid, raw.flags, len(data), data)
+            sent.append(raw)
+        return sent
+
+    monkeypatch.setattr(FakeImapSession, "fetch_messages", rebuilt)
+    app = app_on(demo)
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot)
+        await open_bulk(pilot, app)
+        await pick(pilot, app, "years", index)
+        await pick(pilot, app, "actions", 2)
+        await review(pilot, app)
+        await type_and_enter(pilot, "DELETE")
+        await until(pilot, lambda: not isinstance(app.screen, BulkScreen | ReviewScreen), "start")
+        await until(pilot, lambda: writing.KIND not in app.jobs, "the archive & delete", 120)
+        await settle(pilot)
+        said = notes(app)
+    assert changed in server_uids(demo, "INBOX")
+    assert any(text is not None and text.endswith(" · 1 failed") for text in progress)
+    (note,) = [each for each in said if each.startswith("Archive & delete: ")]
+    assert "; 1 failed (1 because the server's copy has other bytes than your vault's" in note
+
+
+def an_archived_message(demo: DemoMailbox) -> tuple[int, int]:
+    """Find a message of the work account's INBOX that the vault holds, by the newest year that
+    has one.
+
+    Returns:
+        The year's place in the dialog's row of years, and the message's UID.
+    """
+    with opened(demo) as (cache, vault_db):
+        archived = {
+            uid
+            for (uid,) in vault_db.execute(
+                "SELECT m.uid FROM messages m JOIN folders f ON f.id = m.folder_id "
+                "WHERE f.account = ? AND f.name = 'INBOX'",
+                (WORK,),
+            )
+        }
+        for index, (year, _) in enumerate(years(cache, WORK, folder="INBOX", tz=UTC)):
+            span = year_range(year, UTC)
+            in_year = {
+                uid
+                for (uid,) in cache.execute(
+                    "SELECT s.uid FROM server_messages s JOIN folders f ON f.id = s.folder_id "
+                    "WHERE f.account = ? AND f.name = 'INBOX' AND s.present = 1 "
+                    "AND s.internal_date >= ? AND s.internal_date < ?",
+                    (WORK, span.after, span.before),
+                )
+            }
+            if in_year & archived:
+                return index, min(in_year & archived)
+    raise AssertionError("no year of the demo's INBOX has archived mail")
+
+
+async def test_a_login_the_server_refused_stops_the_review_before_any_login(
+    demo_mailbox: DemoMailbox, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A delete action's review of an account whose password the server refused says so, in the
+    reader's words, logs nothing in, and starts nothing (#151)."""
+    app = app_on(demo_mailbox)
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot)
+        await open_bulk(pilot, app)
+        monkeypatch.setattr(app.logins, "refuses", lambda account: True)
+        logins: list[str] = []
+        monkeypatch.setattr(app.logins, "log_in", lambda account, **_: logins.append(account.id))
+        await pick(pilot, app, "actions", 1)
+        screen = await review(pilot, app)
+        problem = screen.review.problem
+    assert problem is not None and problem.startswith("Can't check the server: ")
+    assert not screen.review.startable and logins == []

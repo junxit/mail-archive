@@ -229,8 +229,12 @@ def review(
     account = request.account
     base = Review(request, action, words)
     try:
-        return _review(backends, config, base, logins)
-    except LoginRefused:
+        # Asked before anything is opened, so a refusal that stands logs nothing in (#151).
+        if action in DELETES and logins.refuses(account):
+            problem = f"Can't check the server: {logins.problem(account.id)}"
+        else:
+            return _review(backends, config, base, logins)
+    except LoginRefused:  # Refused as the review's own login was made.
         problem = f"Can't check the server: {logins.problem(account.id)}"
     except (ImapError, CredentialError) as error:
         problem = f"Can't ask the server what it can delete: {error}"
@@ -247,8 +251,6 @@ def _review(backends: Backends, config: Config, base: Review, logins: Logins) ->
     account = request.account
     capabilities: frozenset[str] | None = None
     if action in DELETES:
-        if logins.refuses(account):
-            raise LoginRefused(logins.problem(account.id))
         with logins.log_in(account) as session:  # Read-only: it only asks what it offers.
             capabilities = session.capabilities()
     mode = deletes_by(account.server_delete, capabilities or frozenset())
@@ -450,7 +452,10 @@ def _delete_with(
     reporter.progress(_progress(short, 0, plan.pending))
 
     def show(event: ArchiveProgress) -> None:
-        reporter.progress(_progress(short, event.done, event.total))
+        # How many failed so far, as the job's journal has it: the engine calls this between
+        # its transactions, on the job's thread (D6), so the read waits for no write.
+        failed = job_summary(vault_db, event.job).items.get("failed", 0)
+        reporter.progress(_progress(short, event.done, event.total, failed))
 
     with writing.log_in(backends, logins, account, waits=False) as writer:
         remover = Remover(
@@ -468,11 +473,12 @@ def _delete_with(
         )
 
 
-def _progress(label: str, done: int, total: int) -> str:
-    """Say how far an archive & delete has got, such as ``Archiving & deleting INBOX 53%
-    (128/240)``."""
+def _progress(label: str, done: int, total: int, failed: int = 0) -> str:
+    """Say how far an archive & delete has got, and how many failed so far, such as
+    ``Archiving & deleting INBOX 53% (128/240) · 2 failed``; the note at its end says why."""
     percent = done * 100 // total if total else 100
-    return f"{WORDS} {label} {percent}% ({done:,}/{total:,})"
+    tail = f" · {failed:,} failed" if failed else ""
+    return f"{WORDS} {label} {percent}% ({done:,}/{total:,}){tail}"
 
 
 def _said(label: str, result: DeleteResult) -> tuple[str, Severity]:

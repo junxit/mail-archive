@@ -271,7 +271,8 @@ class BulkScreen(ModalScreen[None]):
             The box.
         """
         with Vertical() as box:
-            box.border_title = f"Bulk operations · {self.label}"
+            # As Text, never markup: the label names a folder (D20).
+            box.border_title = Text(f"Bulk operations · {one_line(self.label)}")
             with Horizontal(classes="bulk-row"):
                 yield Static(Text("By year"), classes="bulk-label")
                 if self._years:
@@ -458,7 +459,8 @@ class ReviewScreen(Confirmation[Started | None]):
         review = self.review
         title = [review.action.value, review.words, review.request.label]
         with Vertical() as box:
-            box.border_title = " · ".join(part for part in title if part)
+            # As Text, never markup: the label names a folder (D20).
+            box.border_title = Text(one_line(" · ".join(part for part in title if part)))
             for line, classes in self._lines():
                 yield Static(line, classes=classes)
             if review.action is Action.ARCHIVE_DELETE and review.startable:
