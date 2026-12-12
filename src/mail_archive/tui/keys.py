@@ -117,7 +117,9 @@ ACTIONS: tuple[Action, ...] = (
     Action("date_detail", (("d",),), "Date groups down to months or to days", "Explorer"),
     # Phase 3 (#15): uppercase B and D, as b and d are Explorer's.
     Action("bulk", (("B",),), "Bulk operations: a folder's mail by date"),
-    Action("archive_delete", (("D",),), "Archive & delete: archive, verify, delete", "Reader, list"),
+    Action(
+        "archive_delete", (("D",),), "Archive & delete: archive, verify, delete", "Reader, list"
+    ),
     Action("next_pane", (("tab",),), "Next pane"),
     Action("previous_pane", (("shift+tab",),), "Previous pane"),
     Action("left_pane", (("h",),), "The pane to the left"),
