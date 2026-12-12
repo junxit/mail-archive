@@ -19,8 +19,10 @@ from one that may already have gone:
 - :attr:`Failure.PERMANENT`: nothing was handed over, and trying again won't help as things
   are, as when the login is refused, a recipient is refused with ``5xx``, or the certificate
   doesn't verify;
-- :attr:`Failure.UNKNOWN`: the connection was lost once the message was being handed over, so
-  the server may have taken it. Only the user decides whether to send it again.
+- :attr:`Failure.UNKNOWN`: the connection was lost once the message was being handed over, or
+  the server's answer to it was neither 250 nor a refusal (a ``4xx`` or ``5xx``), as an answer
+  that can't be read, so the server may have taken it. Only the user decides whether to send it
+  again.
 
 A refused recipient stops the whole message before its content is sent: no one gets a message
 that some of its recipients can't (``RSET``).
@@ -66,7 +68,8 @@ class Failure(StrEnum):
     """Nothing was handed over, and trying again won't help as things are."""
 
     UNKNOWN = "unknown"
-    """The connection was lost while the message was being handed over: it may have been sent."""
+    """The connection was lost while the message was being handed over, or the server answered
+    it with neither 250 nor a refusal: it may have been sent."""
 
 
 class SendError(Exception):
@@ -297,9 +300,18 @@ class SmtpLibConnection:
                 f"({_why(error)}), so it may have been sent",
                 Failure.UNKNOWN,
             ) from None
-        if code != 250:
+        if code == 250:
+            return _text(reply)
+        if 400 <= code < 600:  # Three digits, so a reply smtplib could read: a refusal.
             raise _refused(code, reply, f"{where} didn't take the message")
-        return _text(reply)
+        # Neither taken nor refused, as a reply smtplib can't read (code -1): it may have gone.
+        answer = f"{code} {_text(reply)}" if code >= 0 else f"a reply it can't read, {_text(reply)}"
+        raise SendError(
+            f"{where} answered the message with {answer}, which neither takes nor refuses it, "
+            "so it may have been sent",
+            Failure.UNKNOWN,
+            code=code if code >= 0 else None,
+        )
 
     def close(self) -> None:
         """Say ``QUIT`` and close the connection, or just close it if that fails."""

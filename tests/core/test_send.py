@@ -171,6 +171,26 @@ def test_a_message_the_server_doesnt_take_was_not_sent(
     assert caught.value.code == int(reply[:3])
 
 
+@pytest.mark.parametrize(
+    ("reply", "code"),
+    [("OK: queued as GARBLED", None), ("252 2.0.0 Taken, maybe", 252), ("354 Go on", 354)],
+    ids=["unreadable", "252", "354"],
+)
+def test_a_reply_to_the_message_that_neither_takes_nor_refuses_it_may_have_sent_it(
+    smtp_certificates: Certificates, reply: str, code: int | None
+) -> None:
+    """After the message, only 250 takes it and only a 4xx or 5xx refuses it: any other answer,
+    one smtplib can't read included, leaves it unknown, never "nothing was sent" (#461)."""
+    with SmtpTestServer(smtp_certificates, handler=Handler(data_reply=reply)) as server:
+        with connect_smtp(server.config, password=PASSWORD, ssl_context=server.client) as smtp:
+            with pytest.raises(SendError, match="may have been sent") as caught:
+                smtp.submit(ENVELOPE, MESSAGE)
+    assert caught.value.failure is Failure.UNKNOWN
+    assert caught.value.code == code
+    assert "nothing was sent" not in str(caught.value)
+    assert len(server.handler.received) == 1
+
+
 def test_a_connection_lost_while_the_message_is_handed_over_may_have_sent_it(
     smtp_certificates: Certificates,
 ) -> None:

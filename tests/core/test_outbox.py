@@ -35,7 +35,7 @@ from mail_archive.core.outbox import (
 from mail_archive.core.send import Envelope, Failure, SendError, connect_smtp
 from mail_archive.core.vault import Vault, open_vault
 from mail_archive.demo.fake_server import FakeImapServer
-from tests.smtp_server import PASSWORD, SmtpTestServer
+from tests.smtp_server import PASSWORD, Handler, SmtpTestServer
 from tests.tls_imap import Certificates
 
 NOW = datetime(2026, 12, 11, 15, 0, tzinfo=UTC)
@@ -550,3 +550,27 @@ def test_bcc_recipients_get_it_the_header_doesnt_name_them_and_the_copies_do(
     assert b"Bcc: secret@example.com" in copy.data
     assert copy.data == vault_copy
     assert received.data == transmitted(vault_copy)
+
+
+def test_a_reply_that_cant_be_read_after_the_message_never_sends_it_twice(
+    vault: Vault, vault_db: sqlite3.Connection, smtp_certificates: Certificates
+) -> None:
+    """A server that took the message but answered "OK: queued", which smtplib can't read, may
+    have sent it: the message stays sending, and a plain retry refuses to send it again (#461)."""
+    number = staged(vault, vault_db, undo_seconds=0)
+    handler = Handler(data_reply="OK: queued as GARBLED")
+    with SmtpTestServer(smtp_certificates, handler=handler) as server:
+
+        def connect(*, timeout: float) -> object:
+            return connect_smtp(
+                server.config, password=PASSWORD, timeout=timeout, ssl_context=server.client
+            )
+
+        clock = Clock()
+        first = send_staged(vault, vault_db, number, connect=connect, sleep=clock.sleep)
+        assert (first.state, first.attempts) == (State.SENDING, 1)
+        assert "may have been sent" in (first.error or "")
+        with pytest.raises(OutboxError, match="may have been sent already"):
+            send_staged(vault, vault_db, number, connect=connect, sleep=clock.sleep)
+    assert len(handler.received) == 1
+    assert clock.waits == []
