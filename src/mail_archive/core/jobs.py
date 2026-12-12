@@ -1325,6 +1325,92 @@ def selected_ids(
 
 
 @dataclass(frozen=True, slots=True)
+class Reviewed:
+    """A message a delete action's review counted (#15): its header cache row, and the folder,
+    UIDVALIDITY and UID the row named then.
+
+    The run takes it only while that row is still on the server, as the last sync found it,
+    under the same folder, UIDVALIDITY and UID (:func:`still_selected`): so mail a sync brings
+    in after the review is never taken, and a folder renumbered since has nothing taken, since
+    its UIDs may name other mail (D9, invariant 4).
+
+    Attributes:
+        row: Its ``server_messages`` row.
+        folder: Its folder then, as sync listed it. Untrusted text (D20).
+        uidvalidity: That folder's UIDVALIDITY then.
+        uid: Its UID then.
+    """
+
+    row: int
+    folder: str
+    uidvalidity: int
+    uid: int
+
+
+def selected_rows(
+    cache: sqlite3.Connection,
+    account: str,
+    *,
+    folder: str | None = None,
+    after: datetime | None = None,
+    before: datetime | None = None,
+    ids: Collection[int] | None = None,
+) -> tuple[Reviewed, ...]:
+    """List the rows :func:`selected_ids` lists, each with the folder, UIDVALIDITY and UID it
+    names: what a delete action's review counts, and what its run may take (#15).
+
+    Args:
+        cache: The header cache.
+        account: The account id.
+        folder: Only this folder, as sync lists it.
+        after: Only messages whose INTERNALDATE is at or after this.
+        before: Only messages whose INTERNALDATE is before this.
+        ids: Only these rows of the header cache's ``server_messages``.
+
+    Returns:
+        The rows, by folder and UID.
+
+    Raises:
+        ValueError: If ``after`` or ``before`` has no time zone.
+    """
+    params = _selectable(account, _selection(folder, after, before, ids))
+    statement = f"""SELECT m.id, f.name, m.uidvalidity, m.uid FROM server_messages m
+        JOIN folders f ON f.id = m.folder_id
+        WHERE {_SELECTABLE} {_DATED} ORDER BY f.name, m.uid"""  # noqa: S608
+    return tuple(Reviewed(*row) for row in cache.execute(statement, params))
+
+
+def still_selected(
+    cache: sqlite3.Connection, account: str, reviewed: Iterable[Reviewed]
+) -> list[int]:
+    """Find which of the rows a review counted a delete action may take now (#15): those the
+    last sync still found on the server, in a folder archive & delete selects from, under the
+    folder, UIDVALIDITY and UID the review saw. Nothing else: not mail a sync brought in since,
+    and not a row of a folder renumbered since, whose UIDs may name other mail (D9, invariant 4).
+
+    Args:
+        cache: The header cache.
+        account: The account id.
+        reviewed: The rows the review counted.
+
+    Returns:
+        Their ids, by folder and UID.
+    """
+    wanted = {each.row: (each.folder, each.uidvalidity, each.uid) for each in reviewed}
+    if not wanted:
+        return []
+    params = _selectable(account, _selection(None, None, None, wanted))
+    statement = f"""SELECT m.id, f.name, m.uidvalidity, m.uid FROM server_messages m
+        JOIN folders f ON f.id = m.folder_id
+        WHERE {_SELECTABLE} ORDER BY f.name, m.uid"""  # noqa: S608
+    return [
+        row_id
+        for row_id, name, uidvalidity, uid in cache.execute(statement, params)
+        if wanted.get(row_id) == (name, uidvalidity, uid)
+    ]
+
+
+@dataclass(frozen=True, slots=True)
 class PlainDeletePlan:
     """What Bulk Delete would take off the server (#15): its dry run, by the rows it would
     delete (:func:`selected_ids`) and the List's own test of a vault copy, so that it says of

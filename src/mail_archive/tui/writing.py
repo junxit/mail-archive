@@ -84,7 +84,7 @@ messages and folder names are untrusted text (D20), which the reporter draws on 
 import itertools
 import logging
 import sqlite3
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Collection, Iterable, Sequence
 from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -108,8 +108,8 @@ from mail_archive.core.clearing import (
 from mail_archive.core.db import CACHE, CACHE_FILE, DatabaseError
 from mail_archive.core.db import connect as connect_database
 from mail_archive.core.imap import ImapError, WritableSession
-from mail_archive.core.jobs import BATCH_SIZE, EXPUNGE, TRASH, selected_ids
-from mail_archive.core.listing import SERVER, Folder, Row, server_ids
+from mail_archive.core.jobs import BATCH_SIZE, EXPUNGE, TRASH, Reviewed, still_selected
+from mail_archive.core.listing import SERVER, Folder, Row
 from mail_archive.core.logins import LoginInFlight, LoginRefused, RefusedLogins
 from mail_archive.core.state import Detail, Place, attach_vault
 from mail_archive.core.sync import LOCK_DIR
@@ -564,11 +564,13 @@ def bulk_delete(
     config: Config,
     request: ArchiveRequest,
     *,
+    rows: Collection[Reviewed],
     logins: Logins,
     batch_size: int = BATCH_SIZE,
 ) -> None:
     """Bulk Delete: a plain delete of the mail a request names, by its dates (#15): a job's
-    body (D9, invariant 1).
+    body (D9, invariant 1). It takes only the messages its review counted that the last sync
+    still finds under the same folder, UIDVALIDITY and UID, never mail a sync brought in since.
 
     It needs no vault copy. It takes the rows archive & delete would select, the mail removed
     from the vault among them (:func:`~mail_archive.core.jobs.selected_ids`), off the server in
@@ -600,20 +602,14 @@ def bulk_delete(
             why = clearing.no_trash(capabilities)
         if why is not None:
             raise WriteRefused(f"deleting is disabled on this server: {why}.")
-        ids = server_ids(cache, request.view) if request.view is not None else request.ids
-        rows = selected_ids(
-            cache,
-            account.id,
-            folder=request.folder,
-            after=request.after,
-            before=request.before,
-            ids=ids,
-        )
-        copies = [copy for row in rows if (copy := server_copy(cache, SERVER, row)) is not None]
+        # Only what the review counted, still under the same folder, UIDVALIDITY and UID (#15).
+        ids = still_selected(cache, account.id, rows)
+        copies = [copy for row in ids if (copy := server_copy(cache, SERVER, row)) is not None]
         if not copies:
             reporter.note(
-                f"Nothing to take off the server in {request.label}: the last sync found no "
-                "mail there."
+                f"Nothing deleted from {request.label}: the mail you reviewed has left the "
+                "server, or its folder was renumbered, since the review; review it again.",
+                "warning",
             )
             return
         if trash is not None and any(copy.folder == trash for copy in copies):

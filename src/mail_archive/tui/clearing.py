@@ -80,6 +80,7 @@ from mail_archive.core.jobs import (
     JobState,
     JobSummary,
     PlainDeletePlan,
+    Reviewed,
     cancel_job,
     job_summaries,
     job_summary,
@@ -89,7 +90,9 @@ from mail_archive.core.jobs import (
     resume_job,
     run_archive,
     run_archive_delete,
+    selected_rows,
     start_archive_delete,
+    still_selected,
 )
 from mail_archive.core.logins import LoginInFlight, LoginRefused, RefusedLogins
 from mail_archive.core.state import attach_vault
@@ -172,6 +175,10 @@ class Review:
             Trash all the same (D2).
         refused: Why the server can't delete, for the user; then the review starts nothing.
         problem: Why the dry run couldn't be made; then it shows nothing else.
+        rows: For a delete action, the messages its dry run counted: all its run may take, and
+            each only while the last sync still finds it under the same folder, UIDVALIDITY and
+            UID (:func:`~mail_archive.core.jobs.still_selected`). Empty for Archive, which takes
+            what its dates select when it runs, as nothing leaves the server.
     """
 
     request: ArchiveRequest
@@ -184,6 +191,7 @@ class Review:
     overridden: bool = False
     refused: str | None = None
     problem: str | None = None
+    rows: tuple[Reviewed, ...] = ()
 
     @property
     def messages(self) -> int:
@@ -269,6 +277,19 @@ def _review(backends: Backends, config: Config, base: Review, logins: Logins) ->
             if refused is None and mode == TRASH and trash is not None and request.folder == trash:
                 refused = FROM_TRASH
         ids = _ids(cache, request)
+        rows: tuple[Reviewed, ...] = ()
+        if action in DELETES:
+            # The rows the review counts, by id: all its run may take (#15), so the counts below
+            # are of these rows, and mail a sync brings in later is never among them.
+            rows = selected_rows(
+                cache,
+                account.id,
+                folder=request.folder,
+                after=request.after,
+                before=request.before,
+                ids=ids,
+            )
+            ids = [row.row for row in rows]
         plan = plain = None
         if action is Action.DELETE:
             with attach_vault(cache, vault):
@@ -304,6 +325,7 @@ def _review(backends: Backends, config: Config, base: Review, logins: Logins) ->
         overridden=capabilities is not None
         and overridden_on_gmail(account.server_delete, capabilities),
         refused=refused,
+        rows=rows,
     )
 
 
@@ -321,19 +343,24 @@ def archive_delete(
     config: Config,
     request: ArchiveRequest,
     *,
+    rows: Collection[Reviewed],
     verify: str = HASH,
     logins: Logins,
     batch_size: int = BATCH_SIZE,
 ) -> None:
     """Archive, verify, then take off the server what a request names: a job's body (#14, D9).
 
-    Every error it can expect becomes a notification that gives the reason.
+    It takes only the messages its review counted that the last sync still finds under the same
+    folder, UIDVALIDITY and UID (:func:`~mail_archive.core.jobs.still_selected`), so the review's
+    counts are what it takes, or fewer, never mail a sync brought in since (#15). Every error it
+    can expect becomes a notification that gives the reason.
 
     Args:
         reporter: The job's reporter.
         backends: What the run works on.
         config: The run's config.
         request: What to archive and delete.
+        rows: The messages the review counted (:attr:`Review.rows`).
         verify: HASH, the copy re-read from the disk; or REFETCH, the message fetched again too.
         logins: How the run logs in (#151, #238).
         batch_size: The most messages in a batch; the engine's own by default.
@@ -341,7 +368,9 @@ def archive_delete(
     _guarded(
         reporter,
         "archive and delete",
-        lambda: _archive_delete(reporter, backends, config, request, verify, logins, batch_size),
+        lambda: _archive_delete(
+            reporter, backends, config, request, rows, verify, logins, batch_size
+        ),
     )
 
 
@@ -350,6 +379,7 @@ def _archive_delete(
     backends: Backends,
     config: Config,
     request: ArchiveRequest,
+    rows: Collection[Reviewed],
     verify: str,
     logins: Logins,
     batch_size: int,
@@ -366,6 +396,10 @@ def _archive_delete(
             with vault_lock(backends.data_dir / LOCK_DIR, vault), closing(vault.open_db()) as db:
                 if not _listed(backends, account):
                     reporter.note(_unlisted(request.label), "error")
+                    return
+                ids = still_selected(cache, account.id, rows)
+                if not ids:
+                    reporter.note(_changed(request.label), "warning")
                     return
                 try:
                     with logins.log_in(account, waits=False) as session:
@@ -384,7 +418,7 @@ def _archive_delete(
                             folder=request.folder,
                             after=request.after,
                             before=request.before,
-                            ids=_ids(cache, request),
+                            ids=ids,
                             verify=verify,
                             server_delete=mode,
                             trash=trash,
@@ -542,6 +576,15 @@ def _nothing(label: str, plan: DeletePlan) -> str:
 def _refused(logins: Logins, label: str, account: Account) -> str:
     """Say that a refused login stopped work on an account, in the reader's words (#151)."""
     return f"Nothing archived or deleted from {label}: {logins.problem(account.id)}"
+
+
+def _changed(label: str) -> str:
+    """Say that none of the mail the review counted is still where it was, so nothing was done:
+    it left the server, or its folder was renumbered, since the review (#15)."""
+    return (
+        f"Nothing archived or deleted from {label}: the mail you reviewed has left the server, "
+        "or its folder was renumbered, since the review; review it again"
+    )
 
 
 def _unlisted(label: str) -> str:

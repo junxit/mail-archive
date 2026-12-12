@@ -11,7 +11,7 @@ demo servers; those that start a job have a demo of their own, whose servers it 
 import sqlite3
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import closing, contextmanager
-from datetime import UTC
+from datetime import UTC, timedelta
 
 import pytest
 import tomlkit
@@ -37,18 +37,20 @@ from mail_archive.core.jobs import (
 )
 from mail_archive.core.models import RawMessage
 from mail_archive.core.state import attach_vault
+from mail_archive.core.sync import sync_account
 from mail_archive.core.vault import open_vault
 from mail_archive.demo.fake_server import FakeImapSession
 from mail_archive.demo.mailbox import DemoMailbox
 from mail_archive.tui import writing
 from mail_archive.tui.app import MailArchiveApp
 from mail_archive.tui.archiving import ArchiveRequest
-from mail_archive.tui.clearing import Action, Review
+from mail_archive.tui.clearing import ACTIONS, Action, Review
 from mail_archive.tui.screens.bulk import BulkScreen, Choices, ReviewScreen
 from mail_archive.tui.screens.recovery import RecoveryBanner
 from mail_archive.tui.widgets.explorer import ExplorerTree
 from mail_archive.tui.widgets.message_list import MessageList
 from mail_archive.tui.work import Job, JobProgress, Reporter
+from tests.messages import note
 from tests.tui.helpers import NOW, SIZE, app_on, config_of, screen_text, settle
 from tests.tui.test_writes import (
     WORK,
@@ -712,3 +714,103 @@ async def test_d_in_explorer_reviews_the_groups_server_mail(demo_mailbox: DemoMa
     assert request.ids is not None and set(request.ids) == wanted
     assert request.label == f"{year} · Work"
     assert screen.review.plan is not None and screen.review.plan.matched == len(wanted)
+
+
+# --- What the review counted is what the run takes -------------------------------------------
+
+
+def synced(demo: DemoMailbox) -> None:
+    """Sync the work account into the header cache, as a sync behind the review would: the
+    live watcher's, the periodic one, or ``mail-archive sync`` in another terminal."""
+    server = demo.servers[WORK]
+    cache_path = demo.backends.data_dir / CACHE_FILE
+    with closing(connect(cache_path, CACHE)) as cache, server.connect() as reader:
+        sync_account(reader, cache, WORK)
+
+
+def arrives(demo: DemoMailbox) -> None:
+    """New mail comes into the work account's INBOX, dated inside every range picked here."""
+    demo.servers[WORK].add_message("INBOX", ARRIVAL, internal_date=NOW - timedelta(hours=1))
+
+
+#: The message that comes in while a review is open.
+ARRIVAL = note(4242)
+
+
+def arrived(demo: DemoMailbox) -> bool:
+    """Whether the message that came in is still in INBOX."""
+    with demo.servers[WORK].connect() as session:
+        session.examine("INBOX")
+        fetched = session.fetch_messages(session.search_all_uids())
+    return any(raw.data == ARRIVAL for raw in fetched)
+
+
+async def review_then_type(
+    demo: DemoMailbox, action: Action, meanwhile: Callable[[DemoMailbox], None]
+) -> tuple[Review, int, list[str]]:
+    """Review a delete action of all of INBOX's mail, let something happen while the review is
+    open, then type DELETE and wait for the job.
+
+    Returns:
+        The review, how many messages INBOX held before, and what the app's notes said.
+    """
+    app = app_on(demo)
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot)
+        await open_bulk(pilot, app)
+        await pick(pilot, app, "presets", list(Preset).index(Preset.ALL))
+        await pick(pilot, app, "actions", ACTIONS.index(action))
+        screen = await review(pilot, app)
+        before = len(server_uids(demo, "INBOX"))
+        meanwhile(demo)
+        await type_and_enter(pilot, "DELETE")
+        await until(pilot, lambda: not isinstance(app.screen, BulkScreen | ReviewScreen), "start")
+        await until(pilot, lambda: writing.KIND not in app.jobs, "the job", 120)
+        await settle(pilot)
+        said = notes(app)
+    return screen.review, before, said
+
+
+@pytest.mark.parametrize(
+    ("action", "expunge"),
+    [(Action.DELETE, False), (Action.DELETE, True), (Action.ARCHIVE_DELETE, False)],
+    ids=["delete-to-trash", "delete-expunged", "archive-and-delete"],
+)
+async def test_mail_a_sync_brings_in_after_the_review_is_never_taken(
+    demo: DemoMailbox, action: Action, expunge: bool
+) -> None:
+    """A message that comes in, and is synced, while the review is open, in a range with no
+    end, is left on the server once DELETE is typed: the run takes the messages the review
+    counted, every one, and nothing it never showed (#15's review, 2026-12-12)."""
+    if expunge:
+        expunging(demo)
+
+    def meanwhile(demo: DemoMailbox) -> None:
+        arrives(demo)
+        synced(demo)
+
+    shown, before, _ = await review_then_type(demo, action, meanwhile)
+    assert shown.messages > 0
+    assert arrived(demo)
+    assert len(server_uids(demo, "INBOX")) == before + 1 - shown.messages
+    if action is Action.DELETE:
+        assert len(deleted_mail(demo)) == shown.messages
+
+
+@pytest.mark.parametrize("action", [Action.DELETE, Action.ARCHIVE_DELETE])
+async def test_a_folder_renumbered_and_synced_after_the_review_has_nothing_deleted(
+    demo: DemoMailbox, action: Action
+) -> None:
+    """INBOX's UIDVALIDITY changes, and a sync sees it, while the review is open: once DELETE
+    is typed nothing is deleted, since the UIDs the review counted may now name other mail
+    (D9, invariant 4), and the note says so."""
+
+    def meanwhile(demo: DemoMailbox) -> None:
+        demo.servers[WORK].reset_uidvalidity("INBOX")
+        synced(demo)
+
+    shown, before, said = await review_then_type(demo, action, meanwhile)
+    assert shown.messages > 0
+    assert len(server_uids(demo, "INBOX")) == before
+    assert deleted_mail(demo) == []
+    assert "renumbered" in said[-1] and "review it again" in said[-1]

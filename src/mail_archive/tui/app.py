@@ -3112,6 +3112,7 @@ class MailArchiveApp(App[None]):
                 backends=self.backends,
                 config=self.config,
                 request=request,
+                rows=review.rows,
                 logins=self.logins,
                 batch_size=self.archive_batch_size,
             )
@@ -3122,6 +3123,7 @@ class MailArchiveApp(App[None]):
             backends=self.backends,
             config=self.config,
             request=request,
+            rows=review.rows,
             verify=started.verify,
             logins=self.logins,
             batch_size=self.archive_batch_size,
