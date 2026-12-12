@@ -1,0 +1,4 @@
+- Fixed: the TUI's data thread no longer checkpoints cache.db's log in an opened message's indexing; a thread of its own does, every 30 seconds (#439)
+- Changed: the j/k step and thumb-move benchmarks bound each step's and move's middle time over three passes, so one pass's spike can't fail them (#439)
+- Changed: the lock benchmark opens mail as the data thread does, and allows for the time a slow disk takes to flush the plan's commits (#439)
+- Changed: docs/PLAN.md says how cache.db's log is checkpointed off the data thread, and what the lock and thread benchmarks bound, with #439's figures (#439)
