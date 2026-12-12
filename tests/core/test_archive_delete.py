@@ -487,6 +487,32 @@ def test_a_job_resumes_from_its_journal_after_a_lost_connection(
     assert load_job(vault_db, summary.job.id).state is JobState.DONE
 
 
+def test_an_item_a_dead_run_verified_is_checked_on_the_disk_again_before_its_delete(
+    cache: sqlite3.Connection, vault: Vault, vault_db: sqlite3.Connection
+) -> None:
+    """A run verified both copies and lost its connection at the delete; one file changed before
+    the next run. Verified is no pass for the next run: it reads each file from the disk again,
+    so the changed copy's message stays on the server."""
+    server = plain_server(2)
+    sync(server, cache)
+    server.fail("UID MOVE")
+    stopped = clear(server, cache, vault, vault_db)
+    assert stopped is not None and stopped.error is not None
+    assert item_states(vault_db) == [(1, "verified"), (2, "verified")]
+    changed = vault_file(vault, 1)
+    changed.write_bytes(changed.read_bytes() + b"changed between the runs\r\n")
+
+    (summary,) = job_summaries(vault_db)
+    plan = resume_job(vault, vault_db, cache, summary.job.id, host=HOST, username=USERNAME)
+    with server.connect() as session, server.connect_writable() as writer:
+        remover = Remover(writer, cache, ACCOUNT, server_delete=TRASH, trash="Trash")
+        again = run_archive_delete(session, vault, vault_db, plan, remover)  # type: ignore[arg-type]
+
+    assert (again.deleted, again.failed) == (1, 1)
+    assert list(contents(server, "INBOX")) == [1]
+    assert item_states(vault_db) == [(1, "failed"), (2, "done")]
+
+
 def test_on_gmail_deleting_moves_mail_from_all_mail_to_trash(
     cache: sqlite3.Connection, vault: Vault, vault_db: sqlite3.Connection
 ) -> None:
