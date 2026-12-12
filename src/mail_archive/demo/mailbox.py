@@ -517,24 +517,10 @@ class DemoMailbox:
             document.add(tomlkit.comment(line))
         document.add(tomlkit.nl())
         document["vault"] = str(self.vault_root)
-        tables = tomlkit.aot()
-        for demo in ACCOUNTS:
-            account = make_account(
-                {
-                    "id": demo.id,
-                    "name": demo.name,
-                    "email": account_spec(demo.shape).owner_address,
-                    "color": demo.color,
-                    "host": demo.host,
-                }
-            )
-            fields = dataclasses.asdict(account)
-            tables.append({name: value for name, value in fields.items() if value is not None})
-        document["accounts"] = tables
         # One SMTP server, the send sink's, and an identity for the work account, so that the
-        # demo sends as an account of your own would, and records what it sends (#18, D12). The
-        # personal account has none, so that it can be removed, as an account an identity sends
-        # from can't be.
+        # demo sends as an account of your own would, records what it sends, and adds it to the
+        # work server's Sent folder (#18, D12). They come before the accounts, so that work's
+        # table stays the file's last, where a key written at the end goes.
         servers = tomlkit.aot()
         fields = dataclasses.asdict(SMTP_SERVER)
         servers.append({name: value for name, value in fields.items() if value is not None})
@@ -552,6 +538,20 @@ class DemoMailbox:
         fields = dataclasses.asdict(identity)
         identities.append({name: value for name, value in fields.items() if value is not None})
         document["identities"] = identities
+        tables = tomlkit.aot()
+        for demo in ACCOUNTS:
+            account = make_account(
+                {
+                    "id": demo.id,
+                    "name": demo.name,
+                    "email": account_spec(demo.shape).owner_address,
+                    "color": demo.color,
+                    "host": demo.host,
+                }
+            )
+            fields = dataclasses.asdict(account)
+            tables.append({name: value for name, value in fields.items() if value is not None})
+        document["accounts"] = tables
         write_atomically(self.backends.config_path, tomlkit.dumps(document).encode(), mode=0o600)
         self._config_written = True
 

@@ -122,7 +122,7 @@ def test_send_stages_sends_and_files_the_message(
     out, err = capsys.readouterr()
     assert "Staged message 1 in the outbox" in out
     assert 'from jade@work.example to 2 recipients, "Lunch"' in out
-    assert "It had no Message-ID or Date, so the outbox's copy has one." in out
+    assert "It had no Message-ID or Date: the staged copy has them now." in out
     assert "Sending in 2 s; Ctrl-C cancels it." in err
     assert "Sent message 1: the server said '250 2.0.0 queued'." in out
     assert "Added it to Sent on work" in out
@@ -332,3 +332,16 @@ def test_the_demo_records_what_it_sends_and_sends_nothing(
     out = capsys.readouterr().out
     assert "Recorded by the demo's send sink; nothing was sent" in out
     assert "Added it to Sent on work" in out
+
+
+def test_removing_the_account_removes_its_identity_and_says_so(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """An identity can't outlive its account in the file, so account remove takes it too."""
+    write_config(CONFIG.format(undo=0))
+    assert main(["account", "remove", "work"]) == 0
+    out = capsys.readouterr().out
+    assert "Removed the identities that sent from it too: jade@work.example." in out
+    config = load_config(config_path(), default_vault=default_vault())
+    assert (config.accounts, config.identities) == ((), ())
+    assert [server.name for server in config.smtp_servers] == ["work"]

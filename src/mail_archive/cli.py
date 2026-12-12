@@ -47,6 +47,11 @@ Typical usage example:
     mail-archive bin list            # what was removed from the vault, oldest first
     mail-archive bin restore 12
     mail-archive bin purge --older-than 7
+    mail-archive smtp password work  # an SMTP server's password, saved in the keychain
+    mail-archive send ~/Desktop/lunch.eml    # through the outbox, after the undo window
+    mail-archive outbox list
+    mail-archive outbox retry 3
+    mail-archive outbox discard 3
 """
 
 import argparse
@@ -1205,7 +1210,8 @@ def _account_list(args: argparse.Namespace, backends: Backends) -> int:
 def _account_remove(args: argparse.Namespace, backends: Backends) -> int:
     path = backends.config_path
     config = _load(backends, check_vault=False)
-    # Retires its id if the vault holds its mail (D7).
+    senders = [identity.email for identity in config.identities if identity.account == args.id]
+    # Retires its id if the vault holds its mail (D7), and removes its identities (#18).
     account, retired = remove_account(
         args.id,
         path,
@@ -1214,6 +1220,8 @@ def _account_remove(args: argparse.Namespace, backends: Backends) -> int:
         required=backends.config_required,
     )
     print(f"Removed account {account.id!r} from {path}.")
+    if senders:
+        print(f"Removed the identities that sent from it too: {', '.join(senders)}.")
     if account.password_cmd is None:
         where = backends.passwords.where
         if backends.passwords.delete(account.id):
@@ -3352,7 +3360,8 @@ def _send(args: argparse.Namespace, backends: Backends) -> int:
             )
         )
         if prepared.added:
-            print(f"  It had no {' or '.join(prepared.added)}, so the outbox's copy has one.")
+            them = "them" if len(prepared.added) > 1 else "one"
+            print(f"  It had no {' or '.join(prepared.added)}: the staged copy has {them} now.")
         if not _count_down(config.undo_send_seconds):
             print(
                 f"Cancelled: message {message.id} wasn't sent, and waits in the outbox. "

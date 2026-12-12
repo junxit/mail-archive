@@ -399,7 +399,6 @@ def stage(
     identity: SenderIdentity,
     *,
     undo_seconds: int,
-    server: str | None = None,
     now: datetime | None = None,
 ) -> OutboxMessage:
     """Stage a message in its identity's account's outbox, ready to send.
@@ -415,7 +414,6 @@ def stage(
         prepared: The message, from :func:`prepare`.
         identity: The identity it is sent from: its From address must be the identity's.
         undo_seconds: How long its undo window is.
-        server: The SMTP server it goes through, by name; the identity's when None.
         now: When it is staged; the current time when None.
 
     Returns:
@@ -454,7 +452,7 @@ def stage(
             (
                 identity.account,
                 identity.email,
-                server or identity.smtp_server,
+                identity.smtp_server,
                 json.dumps(list(prepared.recipients)),
                 written.name,
                 sha256,
@@ -767,6 +765,8 @@ def send_staged(
         try:
             with connect(timeout=timeout) as connection:
                 reply = connection.submit(envelope, wire)
+                # Recorded before the connection closes, since saying QUIT can take a while.
+                sent = _record(vault_db, message, clock(), state=State.SENT, reply=reply)
         except SendError as error:
             if error.failure is Failure.UNKNOWN:
                 logger.warning("outbox message %d may have been sent: %s", message.id, error)
@@ -787,8 +787,8 @@ def send_staged(
             sleep(wait)
             wait *= 2
             continue
-        logger.info("outbox message %d was sent", message.id)
-        return _record(vault_db, message, clock(), state=State.SENT, reply=reply)
+        logger.info("outbox message %d was sent", sent.id)
+        return sent
     raise AssertionError("unreachable: the last attempt returns")  # pragma: no cover
 
 

@@ -251,14 +251,26 @@ def test_a_password_in_the_file_is_refused_without_repeating_it() -> None:
     assert "hunter2" not in str(caught.value)
 
 
-def test_removing_an_account_an_identity_sends_from_is_refused() -> None:
-    """The file would no longer load, so it is left as it was, and nothing is retired."""
+def test_removing_an_account_removes_the_identities_that_send_from_it() -> None:
+    """The file can't name an account it doesn't list, so they go together; the other
+    account's identity and every SMTP server stay, and so do the file's comments."""
     path = write_config(SENDING)
-    with pytest.raises(ConfigError) as caught:
-        remove_account("work", path, lock_dir=path.parent / LOCK_DIR, default_vault=default_vault())
-    assert caught.value.key == "identities[1].account"
-    assert "remove that identity, or give it another account" in caught.value.problem
-    assert path.read_text() == SENDING
+    remove_account("work", path, lock_dir=path.parent / LOCK_DIR, default_vault=default_vault())
+    config = load_config(path, default_vault=default_vault())
+    assert [account.id for account in config.accounts] == ["personal"]
+    assert [identity.email for identity in config.identities] == ["jade@example.com"]
+    assert [server.name for server in config.smtp_servers] == ["work", "gmail"]
+    assert "# Shared by both work identities." in path.read_text()
+
+
+def test_removing_the_last_identitys_account_leaves_no_identities() -> None:
+    """With its only identity gone, the file has no [[identities]] left, and loads."""
+    path = write_config(ACCOUNT + SERVER + IDENTITY)
+    remove_account("a", path, lock_dir=path.parent / LOCK_DIR, default_vault=default_vault())
+    config = load_config(path, default_vault=default_vault())
+    assert (config.accounts, config.identities) == ((), ())
+    assert [server.name for server in config.smtp_servers] == ["s"]
+    assert "[[identities]]" not in path.read_text()
 
 
 def test_edits_keep_the_sending_settings_as_they_are() -> None:

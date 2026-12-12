@@ -1102,7 +1102,9 @@ def remove_account(
     which loading refuses, as one added while the vault's drive wasn't connected, never
     archived any mail: it is taken out, and the retirement stays as it was recorded. The
     vault's lock is held meanwhile, so an archive under way can't write the account's first
-    records between the check and the save.
+    records between the check and the save. The identities that send from the account are
+    removed with it, since the file can't name an account it doesn't list (#18); the SMTP
+    servers stay.
 
     Args:
         account_id: The id of the account to remove.
@@ -1120,8 +1122,7 @@ def remove_account(
         it: the account's own, or, when it doesn't match the account, another's that stays.
 
     Raises:
-        ConfigError: If the file isn't valid, has no account with this id, has an identity
-            that sends from the account (#18), or can't be
+        ConfigError: If the file isn't valid, has no account with this id, or can't be
             written; if it can't be told whether the vault holds the account's mail, as when
             the vault's drive isn't connected or mounted, ``/etc/fstab`` can't be read, or
             ``vault.db`` is lost; if another command is using the vault; or, when ``required``,
@@ -1134,15 +1135,9 @@ def remove_account(
     if index is None:
         raise ConfigError(path, "accounts", f"there's no account with the id {account_id!r}")
     removed = config.accounts[index]
+    # The identities that send from it go with it, as the file can't name an account it doesn't
+    # list (#18). An SMTP server they used stays, for any other identity to share.
     linked = [n for n, identity in enumerate(config.identities) if identity.account == account_id]
-    if linked:
-        # Checked before anything changes: the file would no longer load without the account.
-        raise ConfigError(
-            path,
-            f"identities[{linked[0]}].account",
-            f"sends from account {account_id!r}: remove that identity, or give it another "
-            "account, before removing this one",
-        )
     try:
         with hold_vault_lock(config.vault, lock_dir):
             # Retired before the file is saved, so the id is never both unlisted and not retired.
@@ -1160,7 +1155,9 @@ def remove_account(
                 # Else the id is retired for another account, whose mail the vault keeps under
                 # it: this entry, which loading refuses, never archived any, so it goes, and
                 # the record stays as it is.
-            _remove_account_entry(document, index)
+            _remove_entry(document, "accounts", index)
+            for number in reversed(linked):
+                _remove_entry(document, "identities", number)
             expected = dict(before)
             if "accounts" in document:
                 expected["accounts"] = [
@@ -1169,6 +1166,12 @@ def remove_account(
                 ]
             else:
                 del expected["accounts"]
+            if linked:
+                kept = [table for n, table in enumerate(before["identities"]) if n not in linked]
+                if kept:
+                    expected["identities"] = kept
+                else:
+                    del expected["identities"]
             _save(document, path, expected, existed, default_vault=default_vault)
     except (VaultError, VaultBusy) as error:
         raise ConfigError(path, "vault", f"can't remove account {account_id!r}: {error}") from None
@@ -1179,6 +1182,8 @@ def remove_account(
             f"{config.vault / DB_FILE} can't be read or written: {error}{records_advice(error)}",
         ) from None
     logger.info("removed account %s (%s) from %s", removed.id, removed.email, path)
+    if linked:
+        logger.info("removed %d identities that sent from account %s", len(linked), removed.id)
     return removed, retired
 
 
@@ -1661,9 +1666,10 @@ def _append_account(document: TOMLDocument, fields: Mapping[str, object]) -> Non
         accounts.append(dict(fields))
 
 
-def _remove_account_entry(document: TOMLDocument, index: int) -> None:
-    """Remove an account's header, keys and the comments between them, and nothing else."""
-    accounts = document["accounts"]
+def _remove_entry(document: TOMLDocument, key: str, index: int) -> None:
+    """Remove an entry of an array of tables, such as an account (``key`` is ``"accounts"``) or
+    an identity: its header, keys and the comments between them, and nothing else."""
+    accounts = document[key]
     if not isinstance(accounts, AoT):  # accounts = [{...}, ...], whose line may have a comment
         del accounts[index]
         return
@@ -1693,7 +1699,7 @@ def _remove_account_entry(document: TOMLDocument, index: int) -> None:
         following = next(later, None)
         if isinstance(following, AoT):
             following = following[0]
-        del document["accounts"]
+        del document[key]
     if following is not None:
         following.trivia.indent = (
             "".join(item.as_string() for item in lines) + following.trivia.indent
