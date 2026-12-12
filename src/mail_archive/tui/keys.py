@@ -96,6 +96,13 @@ ACTIONS: tuple[Action, ...] = (
     Action("star", (("s",),), "Star or unstar, on the server", "Reader, list"),
     Action("move", (("m",),), "Move to another folder, on the server", "Reader, list"),
     Action("delete", (("number_sign",),), "Delete: to the server's Trash", "Reader, list"),
+    Action(
+        "archive_delete",
+        (("D",),),
+        "Archive & delete: archive, verify, then delete",
+        "Reader, list",
+    ),
+    Action("bulk", (("B",),), "Bulk operations: a folder's mail by date"),
     Action("undo", (("u",),), "Undo the last change to the server"),
     Action("remove_from_vault", (("R",),), "Remove from vault, to the vault bin", "Reader, list"),
     Action("export", (("X",),), "Export as MBOX or .eml files"),

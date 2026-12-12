@@ -147,6 +147,7 @@ WRITABLE = frozenset(
         "move_messages",
         "Remover",  # Archive & delete's delete step, on its writable session (#14).
         "record_removed",
+        "delete_plainly",  # Bulk Delete's step, through a Remover (#15).
     }
 )
 
@@ -217,6 +218,12 @@ EXCEPTIONS: dict[tuple[str, str, str, str], str] = {
     ): (
         "the writable session the delete step above takes mail off the server through, opened "
         "for the job alone and logged out at its end (D6)"
+    ),
+    ("tui/clearing.py", "_delete_with", "argument", "Remover in run_archive_delete's argument 5"): (
+        "the TUI's archive & delete (#15), as cli._delete_with's: the one writer "
+        "run_archive_delete is handed, on the job's own writable session from the same account, "
+        "which only sends the delete of what the run verified; the run's archive and verify "
+        "steps take the read-only session, as refuse_writable checks when it starts"
     ),
 }
 

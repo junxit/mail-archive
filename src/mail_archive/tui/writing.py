@@ -18,6 +18,10 @@ actions use: sync and archive take the read-only one (D9, invariants 1 and 7).
   deleted-mail bin, with a copy of the bytes in the vault bin when they were cached but never
   archived. Its confirmation has already said whether the vault holds a copy (D9, invariant 1).
 - :func:`undo` reverses the last of them (``u``), newest first, from the run's in-memory stack.
+- :func:`bulk_delete` is bulk operations' Delete (#15): a plain delete of a folder's mail by
+  its dates, in the account's mode, as archive & delete takes mail off (``server_delete``),
+  each batch written down in the deleted-mail bin. Its review has already said how many of the
+  messages the vault doesn't hold (D9, invariant 1). ``u`` doesn't undo it.
 
 **Logging in (#238).** A write logs in as every other login of the run does, by the reader's
 rules (#125): through the run's one :class:`~mail_archive.core.logins.RefusedLogins`, which the
@@ -77,11 +81,13 @@ Every error a job can expect becomes a notification with the reason, never a tra
 messages and folder names are untrusted text (D20), which the reporter draws on one line.
 """
 
+import itertools
 import logging
 import sqlite3
 from collections.abc import Callable, Iterable, Sequence
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from functools import partial
 from typing import Protocol
 
@@ -89,13 +95,21 @@ from textual.message import Message
 
 from mail_archive.backends import Backends, WritableSessionOpener
 from mail_archive.config import Account, Config
-from mail_archive.core import writes
+from mail_archive.core import clearing, writes
 from mail_archive.core.bin import BinError
 from mail_archive.core.body_cache import BODIES_DIR, BodyCache
+from mail_archive.core.clearing import (
+    PlainDeleted,
+    Remover,
+    delete_plainly,
+    deletes_by,
+    why_no_delete,
+)
 from mail_archive.core.db import CACHE, CACHE_FILE, DatabaseError
 from mail_archive.core.db import connect as connect_database
 from mail_archive.core.imap import ImapError, WritableSession
-from mail_archive.core.listing import Folder, Row
+from mail_archive.core.jobs import BATCH_SIZE, EXPUNGE, TRASH, selected_ids
+from mail_archive.core.listing import SERVER, Folder, Row, server_ids
 from mail_archive.core.logins import LoginInFlight, LoginRefused, RefusedLogins
 from mail_archive.core.state import Detail, Place, attach_vault
 from mail_archive.core.sync import LOCK_DIR
@@ -116,8 +130,9 @@ from mail_archive.core.writes import (
     server_copy,
 )
 from mail_archive.credentials import CredentialError
+from mail_archive.tui.archiving import ArchiveRequest
 from mail_archive.tui.text import one_line, subject
-from mail_archive.tui.work import Job, Reporter
+from mail_archive.tui.work import Job, Reporter, Severity
 
 logger = logging.getLogger(__name__)
 
@@ -539,6 +554,165 @@ def delete(
     )
 
 
+#: What the status bar calls Bulk Delete while it runs.
+BULK_WORDS = "Deleting"
+
+
+def bulk_delete(
+    reporter: Reporter,
+    backends: Backends,
+    config: Config,
+    request: ArchiveRequest,
+    *,
+    logins: Logins,
+    batch_size: int = BATCH_SIZE,
+) -> None:
+    """Bulk Delete: a plain delete of the mail a request names, by its dates (#15): a job's
+    body (D9, invariant 1).
+
+    It needs no vault copy. It takes the rows archive & delete would select, the mail removed
+    from the vault among them (:func:`~mail_archive.core.jobs.selected_ids`), off the server in
+    the account's mode, as archive & delete would (``server_delete``; on Gmail, to Trash), in
+    batches of one folder and UIDVALIDITY, each confirmed by ``UID SEARCH`` and written down in
+    the deleted-mail bin (:func:`~mail_archive.core.clearing.delete_plainly`), with the bytes of
+    cached mail never archived kept in the vault bin, as ``#`` keeps them. It holds the vault's
+    lock throughout, as an archive does; ``ctrl+x`` stops it between batches. ``u`` doesn't undo
+    it: the mail is in Trash, or expunged, and the bin says what went.
+
+    Args:
+        reporter: The job's reporter.
+        backends: What the run works on.
+        config: The run's config.
+        request: What to delete: a folder, or a Gmail view, with its dates.
+        logins: How the run logs in (#238).
+        batch_size: The most messages each delete names.
+    """
+    account = request.account
+
+    def body(session: WritableSession, cache: sqlite3.Connection, held: _Held) -> None:
+        if held.vault is None or held.vault_db is None:  # create=True made it, so this is a bug.
+            raise VaultError("the vault is needed to write a delete down, and it isn't there")
+        capabilities = session.capabilities()
+        mode = deletes_by(account.server_delete, capabilities)
+        trash = clearing.trash_folder(cache, account.id) if mode == TRASH else None
+        why = why_no_delete(capabilities, mode)
+        if why is None and mode == TRASH and trash is None:
+            why = clearing.no_trash(capabilities)
+        if why is not None:
+            raise WriteRefused(f"deleting is disabled on this server: {why}.")
+        ids = server_ids(cache, request.view) if request.view is not None else request.ids
+        rows = selected_ids(
+            cache,
+            account.id,
+            folder=request.folder,
+            after=request.after,
+            before=request.before,
+            ids=ids,
+        )
+        copies = [copy for row in rows if (copy := server_copy(cache, SERVER, row)) is not None]
+        if not copies:
+            reporter.note(
+                f"Nothing to take off the server in {request.label}: the last sync found no "
+                "mail there."
+            )
+            return
+        if trash is not None and any(copy.folder == trash for copy in copies):
+            raise WriteRefused(f"{one_line(trash)} is where deleting moves mail to.")
+        remover = Remover(session, cache, account.id, server_delete=mode, trash=trash)
+        bodies = BodyCache(backends.data_dir / BODIES_DIR, limit=config.body_cache_bytes)
+        tally = _Tally(total=len(copies))
+        reporter.progress(_bulk_progress(request.short, tally))
+        for batch in _bulk_batches(copies, batch_size):
+            if reporter.stopping:
+                break
+            done = delete_plainly(
+                remover,
+                cache,
+                held.vault,
+                held.vault_db,
+                batch,
+                bodies=bodies,
+                now=datetime.now(UTC),
+            )
+            tally.add(done, len(batch))
+            reporter.progress(_bulk_progress(request.short, tally))
+        reporter.note(*_bulk_said(request.label, tally, mode, trash, stopped=reporter.stopping))
+
+    _run(
+        reporter,
+        backends,
+        config,
+        logins,
+        account,
+        body,
+        vault=True,
+        create=True,
+        what=f"delete mail from {request.label}",
+    )
+
+
+@dataclass(slots=True)
+class _Tally:
+    """What Bulk Delete has done so far.
+
+    Attributes:
+        total: How many messages it set out to delete.
+        done: How many batches' messages it has sent, or found gone.
+        deleted: How many left the server.
+        in_vault: Of those, how many the vault holds.
+        absent: How many were gone already.
+        left: Why the server kept the others, with how many of each.
+    """
+
+    total: int
+    done: int = 0
+    deleted: int = 0
+    in_vault: int = 0
+    absent: int = 0
+    left: dict[str, int] = field(default_factory=dict)
+
+    def add(self, batch: PlainDeleted, size: int) -> None:
+        """Count a batch in."""
+        self.done += size
+        self.deleted += batch.deleted
+        self.in_vault += batch.in_vault
+        self.absent += batch.absent
+        for why in batch.left.values():
+            self.left[why] = self.left.get(why, 0) + 1
+
+
+def _bulk_batches(copies: Sequence[ServerCopy], size: int) -> Iterable[list[ServerCopy]]:
+    """Split messages into batches of at most ``size``, each of one folder and UIDVALIDITY, in
+    their order."""
+    for _, place in itertools.groupby(copies, key=lambda copy: (copy.folder, copy.uidvalidity)):
+        for batch in itertools.batched(place, size, strict=False):
+            yield list(batch)
+
+
+def _bulk_progress(label: str, tally: _Tally) -> str:
+    """Say how far Bulk Delete has got, such as ``Deleting INBOX 53% (128/240)``."""
+    percent = tally.done * 100 // tally.total if tally.total else 100
+    return f"{BULK_WORDS} {label} {percent}% ({tally.done:,}/{tally.total:,})"
+
+
+def _bulk_said(
+    label: str, tally: _Tally, mode: str, trash: str | None, *, stopped: bool
+) -> tuple[str, Severity]:
+    """Say what Bulk Delete did, and how sure the notification is."""
+    where = "expunged" if mode == EXPUNGE else f"in {one_line(trash or 'Trash')}"
+    words = f"{tally.deleted:,} of {tally.total:,} deleted from {label}, {where}"
+    if tally.in_vault:
+        words += f"; {tally.in_vault:,} stay in your vault"
+    if tally.absent:
+        words += f"; {tally.absent:,} had gone already"
+    for why, number in sorted(tally.left.items(), key=lambda pair: -pair[1])[:3]:
+        words += f"; {number:,} still on the server: {why}"
+    words += ". The deleted-mail bin records each."
+    if stopped:
+        return f"Delete stopped: {words} The rest stays on the server.", "warning"
+    return f"Deleted: {words}", "warning" if tally.left else "information"
+
+
 def undo(
     reporter: Reporter,
     backends: Backends,
@@ -881,6 +1055,25 @@ def _log_in(
         partial(_open_with, backends.open_writable_session, account),
         waits=waits,
     )
+
+
+def log_in(
+    backends: Backends, logins: Logins, account: Account, *, waits: bool = True
+) -> WritableSession:
+    """Log in to change an account's mail, as a write does (:func:`_log_in`): for archive &
+    delete's delete step (#15), on the session of its job's own, which the engine hands only the
+    UIDs whose vault copies it has verified (D9, invariant 1).
+
+    Args:
+        backends: What the run works on.
+        logins: How the run logs in.
+        account: The account: the one the job was journaled for.
+        waits: Wait for the account's turn; one made under the vault's lock doesn't (#320).
+
+    Returns:
+        The session, to be used in a ``with`` block.
+    """
+    return _log_in(backends, logins, account, waits=waits)
 
 
 def _open_with(

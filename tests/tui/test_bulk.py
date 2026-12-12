@@ -1,0 +1,493 @@
+"""Bulk operations and archive & delete in the TUI (#15): ``B``'s two steps, ``D``, the typed
+confirmation, and the recovery banner, against the demo's in-memory servers.
+
+The counts each step shows are checked against the engine's own, made here from the same
+selection: the years' and the picks' (:func:`~mail_archive.core.jobs.selection_counts`), and the
+review's dry run (:func:`~mail_archive.core.jobs.plan_archive_delete`,
+:func:`~mail_archive.core.jobs.plan_plain_delete`). The tests that only read share the session's
+demo servers; those that start a job have a demo of their own, whose servers it changes.
+"""
+
+import sqlite3
+from collections.abc import Callable, Iterator
+from contextlib import closing, contextmanager
+from datetime import UTC
+
+import pytest
+from textual.pilot import Pilot
+from textual.widgets import Input, Static
+
+from mail_archive.core import jobs as jobs_module
+from mail_archive.core.bulk import Preset, preset_range, today, year_range, years
+from mail_archive.core.clearing import Remover, trash_folder
+from mail_archive.core.db import CACHE, CACHE_FILE, connect
+from mail_archive.core.jobs import (
+    TRASH,
+    ArchiveProgress,
+    JobState,
+    job_summaries,
+    job_summary,
+    plan_archive_delete,
+    plan_plain_delete,
+    run_archive_delete,
+    selection_counts,
+    start_archive_delete,
+)
+from mail_archive.core.state import attach_vault
+from mail_archive.core.vault import open_vault
+from mail_archive.demo.mailbox import DemoMailbox
+from mail_archive.tui import writing
+from mail_archive.tui.app import MailArchiveApp
+from mail_archive.tui.screens.bulk import BulkScreen, Choices, ReviewScreen
+from mail_archive.tui.screens.recovery import RecoveryBanner
+from mail_archive.tui.widgets.message_list import MessageList
+from mail_archive.tui.work import Job, JobProgress, Reporter
+from tests.tui.helpers import NOW, SIZE, app_on, config_of, screen_text, settle
+from tests.tui.test_writes import WORK, deleted_mail, demo, server_uids, to_folder, until
+
+__all__ = ["demo"]  # The fixture of a demo of the test's own, from test_writes.
+
+
+@contextmanager
+def opened(demo: DemoMailbox) -> Iterator[tuple[sqlite3.Connection, sqlite3.Connection]]:
+    """The demo's header cache, with the vault attached, and its vault.db, to read."""
+    vault = open_vault(demo.vault_root)
+    cache_path = demo.backends.data_dir / CACHE_FILE
+    with closing(connect(cache_path, CACHE)) as cache, closing(vault.open_db()) as vault_db:
+        with attach_vault(cache, vault):
+            yield cache, vault_db
+
+
+def bulk_screen(app: MailArchiveApp) -> BulkScreen:
+    """The first step, open."""
+    screen = app.screen
+    assert isinstance(screen, BulkScreen)
+    return screen
+
+
+def count_line(app: MailArchiveApp) -> str:
+    """What the first step says it picked."""
+    return str(bulk_screen(app).query_one("#bulk-count", Static).render())
+
+
+async def open_bulk(pilot: Pilot[None], app: MailArchiveApp) -> BulkScreen:
+    """Open the work account's INBOX, then bulk operations on it, and wait for its count."""
+    await to_folder(pilot, app, WORK, "INBOX")
+    await pilot.press("B")
+    await until(pilot, lambda: isinstance(app.screen, BulkScreen), "the bulk dialog")
+    await until(pilot, lambda: "selected" in count_line(app), "the count")
+    return bulk_screen(app)
+
+
+async def pick(pilot: Pilot[None], app: MailArchiveApp, row: str, index: int) -> None:
+    """Pick a choice of one of the first step's rows, by its keys: the focus to the row, then
+    home and right as far as the choice."""
+    screen = bulk_screen(app)
+    choices = screen.query_one(f"#bulk-{row}", Choices)
+    while app.focused is not choices:
+        await pilot.press("tab")
+    await pilot.press("home", *["right"] * index)
+    await pilot.pause()
+
+
+async def review(pilot: Pilot[None], app: MailArchiveApp) -> ReviewScreen:
+    """Ask for the review of what the first step picked, and wait for it."""
+    await pilot.press("enter")
+    await until(pilot, lambda: isinstance(app.screen, ReviewScreen), "the review")
+    await settle(pilot, jobs=False)
+    screen = app.screen
+    assert isinstance(screen, ReviewScreen)
+    return screen
+
+
+async def type_and_enter(pilot: Pilot[None], text: str) -> None:
+    """Type a word into the review's box, then press Enter."""
+    await pilot.press(*text, "enter")
+    await pilot.pause()
+
+
+def record_jobs(app: MailArchiveApp) -> list[Job]:
+    """Keep each job the app starts."""
+    started: list[Job] = []
+    start = app.start_job
+
+    def keep(job: Job, body: Callable[[Reporter], None]) -> None:
+        started.append(job)
+        start(job, body)
+
+    app.start_job = keep  # type: ignore[method-assign]
+    return started
+
+
+@pytest.fixture
+def progress(monkeypatch: pytest.MonkeyPatch) -> list[str | None]:
+    """Keep each progress a job tells the app, which the status bar shows, in order."""
+    told: list[str | None] = []
+    made = JobProgress.__init__
+
+    def keep(message: JobProgress, job: Job, text: str | None) -> None:
+        told.append(text)
+        made(message, job, text)
+
+    monkeypatch.setattr(JobProgress, "__init__", keep)
+    return told
+
+
+def archive_delete_jobs(demo: DemoMailbox) -> list[tuple[int, str]]:
+    """Each archive & delete job's id and state."""
+    with closing(open_vault(demo.vault_root).open_db()) as vault_db:
+        return [
+            (summary.job.id, summary.job.state)
+            for summary in job_summaries(vault_db, finished=100)
+            if summary.job.kind == jobs_module.ARCHIVE_DELETE
+        ]
+
+
+async def test_b_offers_the_folders_years_counted_as_archive_and_delete_selects(
+    demo_mailbox: DemoMailbox,
+) -> None:
+    """``B`` on a folder lists its years, newest first, each with the engine's count, picks the
+    newest, and counts each pick again: a year, a preset by the app's clock in its time zone,
+    then a custom range; ``Esc`` closes it, with nothing journaled."""
+    app = app_on(demo_mailbox)
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot)
+        screen = await open_bulk(pilot, app)
+        with opened(demo_mailbox) as (cache, _):
+            found = years(cache, WORK, folder="INBOX", tz=UTC)
+            wanted = [f"{year} ({number:,})" for year, number in found]
+            assert screen.query_one("#bulk-years", Choices).items == wanted
+            newest, number = found[0]
+            assert count_line(app) == f"{number:,} emails selected: {newest}"
+            for _ in range(4):  # Through the presets and the custom days to the actions.
+                await pilot.press("tab")
+            assert app.focused is screen.query_one("#bulk-actions", Choices)
+            assert count_line(app) == f"{number:,} emails selected: {newest}"
+
+            await pick(pilot, app, "presets", list(Preset).index(Preset.LAST_90_DAYS))
+            await until(pilot, lambda: "Last 90 days" in count_line(app), "the preset's count")
+            await until(pilot, lambda: "Counting" not in count_line(app), "the preset's count")
+            span = preset_range(Preset.LAST_90_DAYS, today(NOW, UTC), UTC)
+            (expected,) = selection_counts(cache, WORK, [(span.after, span.before)], folder="INBOX")
+            assert count_line(app).startswith(f"{expected:,} email")
+
+            first = year_range(newest, UTC)
+            screen.query_one("#bulk-from", Input).focus()
+            await pilot.press(*f"{newest}-01-01")
+            app.screen.query_one("#bulk-to", Input).focus()
+            await pilot.press(*f"{newest}-12-31")
+            await until(
+                pilot,
+                lambda: "to" in count_line(app) and "Counting" not in count_line(app),
+                "the custom count",
+            )
+            (custom,) = selection_counts(cache, WORK, [(first.after, first.before)], folder="INBOX")
+            assert (
+                count_line(app) == f"{custom:,} emails selected: {newest}-01-01 to {newest}-12-31"
+            )
+            await pilot.press("backspace", "x")
+            await until(pilot, lambda: "YYYY-MM-DD" in count_line(app), "the custom range's error")
+            await pilot.press("enter")  # Nothing picked: it rings the bell, and stays.
+            await pilot.pause()
+            assert isinstance(app.screen, BulkScreen)
+        await pilot.press("escape")
+        await pilot.pause()
+        assert not isinstance(app.screen, BulkScreen)
+    assert archive_delete_jobs(demo_mailbox) == []
+
+
+async def test_the_reviews_counts_are_the_engines_dry_run(demo_mailbox: DemoMailbox) -> None:
+    """Archive & delete's review shows what the engine's dry run finds for the same selection:
+    how many messages, their size on the server, how many the vault holds and how many it will
+    archive first, and how many become only copy; and where server copies go."""
+    app = app_on(demo_mailbox)
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot)
+        await open_bulk(pilot, app)
+        await pick(pilot, app, "presets", list(Preset).index(Preset.ALL))
+        await pick(pilot, app, "actions", 2)
+        screen = await review(pilot, app)
+        text = "\n".join(screen_text(app))
+        with opened(demo_mailbox) as (cache, vault_db):
+            plan = plan_archive_delete(
+                vault_db,
+                cache,
+                WORK,
+                folder="INBOX",
+                server_delete=TRASH,
+                trash=trash_folder(cache, WORK),
+            )
+    assert screen.review.plan is not None
+    shown = screen.review.plan
+    assert (shown.pending, shown.pending_bytes, shown.in_vault, shown.server_only) == (
+        plan.pending,
+        plan.pending_bytes,
+        plan.in_vault,
+        plan.server_only,
+    )
+    assert f"{plan.pending:,} emails" in text
+    assert f"{plan.in_vault:,} already in your vault" in text
+    assert f"{plan.server_only:,} will be archived and verified first" in text
+    assert f"only copy once Trash is emptied: {plan.pending:,}" in text
+    assert "Server copies go to Trash" in text
+    assert "Type DELETE to start" in text
+
+
+async def test_deletes_review_says_how_many_arent_in_the_vault(demo_mailbox: DemoMailbox) -> None:
+    """Delete's review says how many of the messages the vault doesn't hold, and that Delete
+    keeps no copy of them, by the engine's dry run of the delete (D9, invariant 1)."""
+    app = app_on(demo_mailbox)
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot)
+        await open_bulk(pilot, app)
+        await pick(pilot, app, "presets", list(Preset).index(Preset.ALL))
+        await pick(pilot, app, "actions", 1)
+        screen = await review(pilot, app)
+        text = "\n".join(screen_text(app))
+        with opened(demo_mailbox) as (cache, _):
+            plan = plan_plain_delete(cache, WORK, folder="INBOX")
+    assert screen.review.plain == plan
+    assert plan.not_in_vault > 0 and plan.in_vault > 0
+    assert f"{plan.not_in_vault:,} not in your vault: Delete keeps no copy of them" in text
+    assert f"{plan.in_vault:,} in your vault" in text
+    assert "deleted-mail bin" in text
+
+
+async def test_nothing_starts_until_delete_is_typed_and_esc_sends_nothing(
+    demo: DemoMailbox,
+) -> None:
+    """A delete action's review starts nothing on Enter alone, on a word other than DELETE, or
+    on delete in lowercase; Esc goes back a step, then closes, with nothing journaled and no
+    command sent to the server but the review's read-only login."""
+    before = server_uids(demo, "INBOX")
+    app = app_on(demo)
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot)
+        await open_bulk(pilot, app)
+        await pick(pilot, app, "actions", 2)
+        server = demo.servers[WORK]
+        server.calls.clear()
+        screen = await review(pilot, app)
+        assert screen.review.startable, (screen.review.problem, screen.review.refused)
+        for typed in ("", "DELET", "delete"):
+            box = screen.query_one("#review-confirm", Input)
+            box.value = ""
+            await type_and_enter(pilot, typed)
+            assert app.screen is screen
+            assert writing.KIND not in app.jobs
+        assert "Type DELETE, in capitals." in "\n".join(screen_text(app))
+        await pilot.press("escape")
+        await pilot.pause()
+        assert isinstance(app.screen, BulkScreen)
+        await pilot.press("escape")
+        await settle(pilot)
+    assert archive_delete_jobs(demo) == []
+    assert server_uids(demo, "INBOX") == before
+    assert not [call for call in server.calls if call.method == "select"]  # No writable one.
+
+
+async def test_delete_typed_archives_verifies_then_deletes_the_year(
+    demo: DemoMailbox, progress: list[str | None]
+) -> None:
+    """Archive & delete of a year, once DELETE is typed: its progress shows in the status bar,
+    its messages leave INBOX for Trash, each with a verified copy in the vault, and the job is
+    done."""
+    with opened(demo) as (cache, _):
+        ((newest, number), *_) = years(cache, WORK, folder="INBOX", tz=UTC)
+        span = year_range(newest, UTC)
+        in_year = {
+            uid
+            for (uid,) in cache.execute(
+                "SELECT s.uid FROM server_messages s JOIN folders f ON f.id = s.folder_id "
+                "WHERE f.account = ? AND f.name = 'INBOX' AND s.present = 1 "
+                "AND s.internal_date >= ? AND s.internal_date < ?",
+                (WORK, span.after, span.before),
+            )
+        }
+    assert len(in_year) == number
+    app = app_on(demo)
+    started = record_jobs(app)
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot)
+        await open_bulk(pilot, app)
+        await pick(pilot, app, "actions", 2)
+        await review(pilot, app)
+        await type_and_enter(pilot, "DELETE")
+        await until(pilot, lambda: not isinstance(app.screen, BulkScreen | ReviewScreen), "start")
+        await until(pilot, lambda: writing.KIND not in app.jobs, "the archive & delete", 120)
+        await settle(pilot)
+    (job,) = started
+    assert (job.kind, job.words) == (writing.KIND, "Archiving & deleting")
+    assert f"Archiving & deleting INBOX 0% (0/{number:,})" in progress
+    assert f"Archiving & deleting INBOX 100% ({number:,}/{number:,})" in progress
+    assert not in_year & set(server_uids(demo, "INBOX"))
+    ((_, state),) = archive_delete_jobs(demo)
+    assert state is JobState.DONE
+    with opened(demo) as (_, vault_db):
+        (done,) = vault_db.execute(
+            "SELECT count(*) FROM job_items WHERE state = 'done'"
+            " AND job_id = (SELECT max(id) FROM jobs)"
+        ).fetchone()
+    assert done == number
+
+
+async def test_bulk_delete_moves_the_year_to_trash_and_writes_each_down(demo: DemoMailbox) -> None:
+    """Delete of a year, once DELETE is typed: a plain delete, its messages to Trash, each with
+    a deleted-mail row; nothing is journaled as a job."""
+    with opened(demo) as (cache, _):
+        ((newest, number), *_) = years(cache, WORK, folder="INBOX", tz=UTC)
+    before = set(server_uids(demo, "INBOX"))
+    app = app_on(demo)
+    started = record_jobs(app)
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot)
+        await open_bulk(pilot, app)
+        await pick(pilot, app, "actions", 1)
+        await review(pilot, app)
+        await type_and_enter(pilot, "DELETE")
+        await until(pilot, lambda: not isinstance(app.screen, BulkScreen | ReviewScreen), "start")
+        await until(pilot, lambda: writing.KIND not in app.jobs, "the job", 120)
+        await settle(pilot)
+    (job,) = started
+    assert job.progress == f"Deleting INBOX 100% ({number:,}/{number:,})"
+    after = set(server_uids(demo, "INBOX"))
+    assert len(before - after) == number
+    rows = deleted_mail(demo)
+    assert len(rows) == number
+    assert {row[3] for row in rows} == {"Trash"}
+    assert archive_delete_jobs(demo) == []
+
+
+async def test_d_reviews_the_cursors_message_then_archives_and_deletes_it(
+    demo: DemoMailbox,
+) -> None:
+    """``D`` opens the review for the row under the cursor, a conversation's standing for each
+    of its messages, as for ``e``, titled for them; once DELETE is typed it takes them off the
+    server, each with a verified copy in the vault."""
+    app = app_on(demo)
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot)
+        await to_folder(pilot, app, WORK, "INBOX")
+        await pilot.press("l")
+        await settle(pilot)
+        row = app.query_one(MessageList).current
+        assert row is not None
+        ids = tuple(sorted(row_id for _, row_id in row.keys))
+        await pilot.press("D")
+        await until(pilot, lambda: isinstance(app.screen, ReviewScreen), "the review")
+        await settle(pilot, jobs=False)
+        screen = app.screen
+        assert isinstance(screen, ReviewScreen)
+        assert screen.review.request.ids == ids
+        words = "the message" if len(ids) == 1 else f"{len(ids)} messages"
+        assert f"Archive & delete · {words} · Work" in "\n".join(screen_text(app))
+        before = server_uids(demo, "INBOX")
+        await type_and_enter(pilot, "DELETE")
+        await until(pilot, lambda: app.screen is not screen, "the start")
+        await until(pilot, lambda: writing.KIND not in app.jobs, "the job", 120)
+        await settle(pilot)
+    ((job_id, state),) = archive_delete_jobs(demo)
+    assert state is JobState.DONE
+    with opened(demo) as (_, vault_db):
+        assert job_summary(vault_db, job_id).items == {"done": len(ids)}
+    assert len(server_uids(demo, "INBOX")) < len(before)  # A reply of it may be in Sent.
+
+
+class Killed(BaseException):
+    """The app killed in the middle of a job, as SIGKILL would: nothing after it runs."""
+
+
+def killed_after_a_batch(demo: DemoMailbox) -> int:
+    """Start an archive & delete of the work account's INBOX, as the app would, and kill it
+    after its first batch of five, leaving the job active in the journal.
+
+    Returns:
+        The job's id.
+    """
+    account = next(each for each in config_of(demo.backends).accounts if each.id == WORK)
+    vault = open_vault(demo.vault_root)
+    server = demo.servers[WORK]
+    with opened(demo) as (cache, vault_db):
+        trash = trash_folder(cache, WORK)
+        plan = start_archive_delete(
+            vault,
+            vault_db,
+            cache,
+            WORK,
+            host=account.host,
+            port=account.port,
+            username=account.username,
+            folder="INBOX",
+            server_delete=TRASH,
+            trash=trash,
+        )
+        assert plan.job is not None
+
+        def kill(event: ArchiveProgress) -> None:
+            raise Killed
+
+        with server.connect() as session, server.connect_writable() as writer:
+            remover = Remover(writer, cache, WORK, server_delete=TRASH, trash=trash)
+            with pytest.raises(Killed):
+                run_archive_delete(
+                    session, vault, vault_db, plan, remover, progress=kill, batch_size=5
+                )
+        assert job_summary(vault_db, plan.job.id).job.state is JobState.ACTIVE
+        return plan.job.id
+
+
+async def test_a_job_killed_midway_brings_up_the_banner_and_resume_finishes_it(
+    demo: DemoMailbox,
+) -> None:
+    """A job the app was killed in the middle of shows in the recovery banner at the next
+    start; ``r`` carries it on, and the job finishes: every item is done, and none of its
+    messages is left in INBOX."""
+    job_id = killed_after_a_batch(demo)
+    with opened(demo) as (_, vault_db):
+        journaled = {
+            uid
+            for (uid,) in vault_db.execute("SELECT uid FROM job_items WHERE job_id = ?", (job_id,))
+        }
+    assert journaled & set(server_uids(demo, "INBOX"))
+    app = app_on(demo)
+    async with app.run_test(size=SIZE) as pilot:
+        await until(pilot, lambda: isinstance(app.screen, RecoveryBanner), "the banner")
+        await settle(pilot, jobs=False)
+        text = "\n".join(screen_text(app))
+        assert "A job didn't finish when mail-archive last stopped." in text
+        assert f"Archive & delete · {WORK} · INBOX · to Trash" in text
+        await pilot.press("r")
+        await until(pilot, lambda: not isinstance(app.screen, RecoveryBanner), "the banner gone")
+        await until(pilot, lambda: writing.KIND not in app.jobs, "the resume", 120)
+        await settle(pilot)
+    assert not journaled & set(server_uids(demo, "INBOX"))
+    with opened(demo) as (_, vault_db):
+        summary = job_summary(vault_db, job_id)
+    assert summary.job.state is JobState.DONE
+    assert set(summary.items) == {"done"}
+
+
+async def test_cancel_in_the_banner_stops_the_job_for_good(demo: DemoMailbox) -> None:
+    """``c`` in the banner cancels the job: it never runs again, and the mail it hadn't deleted
+    stays on the server; the next start shows no banner."""
+    job_id = killed_after_a_batch(demo)
+    left = server_uids(demo, "INBOX")
+    app = app_on(demo)
+    async with app.run_test(size=SIZE) as pilot:
+        await until(pilot, lambda: isinstance(app.screen, RecoveryBanner), "the banner")
+        await settle(pilot, jobs=False)
+        await pilot.press("c")
+        await until(
+            pilot,
+            lambda: writing.KIND not in app.jobs and not isinstance(app.screen, RecoveryBanner),
+            "the cancel",
+            60,
+        )
+        await settle(pilot)
+    assert server_uids(demo, "INBOX") == left
+    with opened(demo) as (_, vault_db):
+        assert job_summary(vault_db, job_id).job.state is JobState.CANCELLED
+    again = app_on(demo)
+    async with again.run_test(size=SIZE) as pilot:
+        await settle(pilot)
+        assert not isinstance(again.screen, RecoveryBanner)
