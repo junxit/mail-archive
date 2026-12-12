@@ -68,13 +68,21 @@ from collections.abc import Callable, Iterable, Iterator
 from contextlib import closing, contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
-from types import FrameType
-from typing import NoReturn
+from types import FrameType, TracebackType
+from typing import NoReturn, Self
 
 import tomlkit
 
 from mail_archive.backends import Backends
-from mail_archive.config import COLORS, Account, load_config, make_account
+from mail_archive.config import (
+    COLORS,
+    Account,
+    SmtpServer,
+    load_config,
+    make_account,
+    make_identity,
+    make_smtp_server,
+)
 from mail_archive.core.db import CACHE, CACHE_FILE
 from mail_archive.core.db import connect as connect_database
 from mail_archive.core.files import write_atomically
@@ -82,6 +90,7 @@ from mail_archive.core.imap import ImapConnectionError, ImapSession, WritableSes
 from mail_archive.core.jobs import ArchiveProgress, run_archive, start_archive
 from mail_archive.core.links import link_by_bytes
 from mail_archive.core.models import SPECIAL_USE
+from mail_archive.core.send import Envelope
 from mail_archive.core.state import attach_vault, record_server_gone
 from mail_archive.core.sync import (
     GMAIL_FOLDER_LIMITS,
@@ -100,6 +109,12 @@ from mail_archive.demo import MAX_SIZE as MAX_SIZE
 from mail_archive.demo import MIN_SIZE as MIN_SIZE
 from mail_archive.demo.fake_server import FakeImapServer
 from mail_archive.demo.generator import AccountShape, GeneratedMessage, account_spec, generate
+
+#: The demo's SMTP server, which both of its identities send through (#18). Its host is a
+#: reserved name, and nothing connects to it: the demo's send sink records what is sent.
+SMTP_SERVER = make_smtp_server(
+    {"name": "demo", "host": "smtp.example.com", "username": "robin.ashdown@fennick.test"}
+)
 
 #: The most messages archived from each account as the demo starts: few enough to start in a few
 #: seconds, since each file is flushed to the disk itself as it is written. A small demo
@@ -158,6 +173,9 @@ ACCOUNTS = (
     DemoAccount("personal", "Personal", AccountShape.GMAIL, "imap.example.com", COLORS[0]),
     DemoAccount("work", "Work", AccountShape.IMAP, "imap.fennick.test", COLORS[1]),
 )
+
+#: The account the demo's identity sends from, through the send sink (#18).
+SENDING_ACCOUNT = ACCOUNTS[1]
 
 
 class MemoryPasswords:
@@ -220,6 +238,97 @@ def _no_password(account: Account) -> str:
     return ""
 
 
+def _no_smtp_password(server: SmtpServer) -> str:
+    """Read the demo's SMTP password: there is none, since its send sink asks for none, so
+    nothing reads the keychain or runs a ``password_cmd`` (D12).
+
+    Args:
+        server: The SMTP server.
+
+    Returns:
+        The empty string.
+    """
+    return ""
+
+
+@dataclass(frozen=True, slots=True)
+class SentMail:
+    """A message the demo's send sink recorded instead of sending it (D12, #18).
+
+    Attributes:
+        server: The SMTP server it would have gone through, by name.
+        envelope: Who it would have gone from and to.
+        data: The bytes that would have been handed over.
+    """
+
+    server: str
+    envelope: Envelope
+    data: bytes = dataclasses.field(repr=False)
+
+
+class SendSink:
+    """The demo's SMTP opener (:class:`~mail_archive.core.send.SmtpOpener`): its connections
+    record what they are handed, and send nothing, so a demo run never sends mail (D12).
+
+    Attributes:
+        sent: What was handed over, in order.
+    """
+
+    def __init__(self) -> None:
+        """Start with nothing recorded."""
+        self.sent: list[SentMail] = []
+
+    def __call__(self, server: SmtpServer, *, password: str, timeout: float) -> _SinkConnection:
+        """Open a connection that records what it is handed.
+
+        Args:
+            server: The SMTP server, by which what is recorded is named.
+            password: Asked for by no server here, and kept in no frame (D16).
+            timeout: Unused: nothing is waited for.
+
+        Returns:
+            The connection.
+        """
+        del password
+        return _SinkConnection(self.sent, server.name)
+
+
+class _SinkConnection:
+    """A connection of the demo's send sink: it records each message, and sends none."""
+
+    def __init__(self, sent: list[SentMail], server: str) -> None:
+        self._sent = sent
+        self._server = server
+
+    def submit(self, envelope: Envelope, data: bytes) -> str:
+        """Record a message instead of sending it.
+
+        Args:
+            envelope: Who it would go from and to.
+            data: Its bytes.
+
+        Returns:
+            What a server says once it takes a message, naming the sink.
+        """
+        self._sent.append(SentMail(self._server, envelope, data))
+        return "2.0.0 Recorded by the demo's send sink; nothing was sent"
+
+    def close(self) -> None:
+        """Nothing to close."""
+
+    def __enter__(self) -> Self:
+        """Use the connection in a ``with`` block."""
+        return self
+
+    def __exit__(
+        self,
+        kind: type[BaseException] | None,
+        error: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        """Nothing to close."""
+
+
 def account_sizes(size: int) -> dict[str, int]:
     """Share a demo size between the accounts.
 
@@ -242,7 +351,9 @@ class DemoMailbox:
         servers: Each account's in-memory server, by account id, once :meth:`build` has made
             them. Tests may change their mail as another client would.
         backends: What a run on the demo works on: its config file, its app data dir, sessions
-            on its servers, which :func:`describe_server` names, and passwords kept in memory.
+            on its servers, which :func:`describe_server` names, passwords kept in memory, and
+            its send sink.
+        sink: The send sink, which records the mail the demo sends instead of sending it.
     """
 
     def __init__(self, root: Path, *, size: int = DEFAULT_SIZE, seed: int = DEFAULT_SEED) -> None:
@@ -261,6 +372,7 @@ class DemoMailbox:
         self.size = check_size(size)
         self.seed = seed
         self.servers: dict[str, FakeImapServer] = {}
+        self.sink = SendSink()
         self.backends = Backends(
             config_path=root / CONFIG_FILE,
             # The config file always names the vault, and a demo run refuses one that doesn't;
@@ -277,6 +389,8 @@ class DemoMailbox:
             # doesn't matter: making it and searching it don't read /etc/fstab (#89).
             check_mounts=False,
             demo=True,
+            open_smtp=self.sink,
+            read_smtp_password=_no_smtp_password,
         )
         self._config_written = False
 
@@ -417,6 +531,27 @@ class DemoMailbox:
             fields = dataclasses.asdict(account)
             tables.append({name: value for name, value in fields.items() if value is not None})
         document["accounts"] = tables
+        # One SMTP server, the send sink's, and an identity for the work account, so that the
+        # demo sends as an account of your own would, and records what it sends (#18, D12). The
+        # personal account has none, so that it can be removed, as an account an identity sends
+        # from can't be.
+        servers = tomlkit.aot()
+        fields = dataclasses.asdict(SMTP_SERVER)
+        servers.append({name: value for name, value in fields.items() if value is not None})
+        document["smtp_servers"] = servers
+        spec = account_spec(SENDING_ACCOUNT.shape)
+        identity = make_identity(
+            {
+                "email": spec.owner_address,
+                "name": spec.owner_name,
+                "account": SENDING_ACCOUNT.id,
+                "smtp_server": SMTP_SERVER.name,
+            }
+        )
+        identities = tomlkit.aot()
+        fields = dataclasses.asdict(identity)
+        identities.append({name: value for name, value in fields.items() if value is not None})
+        document["identities"] = identities
         write_atomically(self.backends.config_path, tomlkit.dumps(document).encode(), mode=0o600)
         self._config_written = True
 

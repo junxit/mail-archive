@@ -36,7 +36,7 @@ def test_a_message_goes_over_tls_byte_for_byte(
     byte as it was handed over, and the reply comes back for the record."""
     with SmtpTestServer(smtp_certificates, starttls=starttls) as server:
         with connect_smtp(server.config, password=PASSWORD, ssl_context=server.client) as smtp:
-            reply = smtp.send(ENVELOPE, MESSAGE)
+            reply = smtp.submit(ENVELOPE, MESSAGE)
     assert reply == "2.0.0 Ok: queued as TEST1"
     assert server.handler.logins == [(USERNAME, PASSWORD, True)]
     [received] = server.handler.received
@@ -54,8 +54,8 @@ def test_8bit_mail_says_so_and_utf8_addresses_ask_for_smtputf8(
     utf8 = MESSAGE.replace(b"Subject: Lunch", "Subject: Café".encode()) + body
     with SmtpTestServer(smtp_certificates) as server:
         with connect_smtp(server.config, password=PASSWORD, ssl_context=server.client) as smtp:
-            smtp.send(ENVELOPE, MESSAGE + body)
-            smtp.send(Envelope("sender@example.com", ("josé@example.com",)), utf8)
+            smtp.submit(ENVELOPE, MESSAGE + body)
+            smtp.submit(Envelope("sender@example.com", ("josé@example.com",)), utf8)
     first, second = server.handler.received
     assert first.options == ["BODY=8BITMIME"]
     assert first.data == MESSAGE + body
@@ -71,7 +71,7 @@ def test_utf8_without_smtputf8_is_refused_before_anything_is_sent(
     with SmtpTestServer(smtp_certificates, smtputf8=False) as server:
         with connect_smtp(server.config, password=PASSWORD, ssl_context=server.client) as smtp:
             with pytest.raises(SendError, match="doesn't offer SMTPUTF8") as caught:
-                smtp.send(ENVELOPE, utf8)
+                smtp.submit(ENVELOPE, utf8)
     assert caught.value.failure is Failure.PERMANENT
     assert server.handler.received == []
 
@@ -148,7 +148,7 @@ def test_a_refused_recipient_stops_the_message_for_everyone(
     with SmtpTestServer(smtp_certificates, handler=handler) as server:
         with connect_smtp(server.config, password=PASSWORD, ssl_context=server.client) as smtp:
             with pytest.raises(SendError, match="refused 1 recipient: them@example.com") as caught:
-                smtp.send(ENVELOPE, MESSAGE)
+                smtp.submit(ENVELOPE, MESSAGE)
     assert caught.value.failure is failure
     assert "nothing was sent to anyone" in str(caught.value)
     assert server.handler.received == []
@@ -166,7 +166,7 @@ def test_a_message_the_server_doesnt_take_was_not_sent(
     with SmtpTestServer(smtp_certificates, handler=Handler(data_reply=reply)) as server:
         with connect_smtp(server.config, password=PASSWORD, ssl_context=server.client) as smtp:
             with pytest.raises(SendError, match="didn't take the message") as caught:
-                smtp.send(ENVELOPE, MESSAGE)
+                smtp.submit(ENVELOPE, MESSAGE)
     assert caught.value.failure is failure
     assert caught.value.code == int(reply[:3])
 
@@ -179,7 +179,7 @@ def test_a_connection_lost_while_the_message_is_handed_over_may_have_sent_it(
     with SmtpTestServer(smtp_certificates, handler=Handler(drop_after_data=True)) as server:
         smtp = connect_smtp(server.config, password=PASSWORD, ssl_context=server.client)
         with smtp, pytest.raises(SendError, match="may have been sent") as caught:
-            smtp.send(ENVELOPE, MESSAGE)
+            smtp.submit(ENVELOPE, MESSAGE)
     assert caught.value.failure is Failure.UNKNOWN
     assert len(server.handler.received) == 1
 

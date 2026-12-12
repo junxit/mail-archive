@@ -31,7 +31,7 @@ Nothing here logs a password or a message's content (D16).
 Typical usage example:
 
     with connect_smtp(server, password=password) as connection:
-        reply = connection.send(Envelope("me@example.com", ("you@example.com",)), data)
+        reply = connection.submit(Envelope("me@example.com", ("you@example.com",)), data)
 """
 
 import logging
@@ -106,7 +106,7 @@ class Envelope:
 class SmtpConnection(Protocol):
     """A logged-in SMTP connection, or the demo's send sink (D12), used in a ``with`` block."""
 
-    def send(self, envelope: Envelope, data: bytes) -> str:
+    def submit(self, envelope: Envelope, data: bytes) -> str:
         """Hand a message over to the server.
 
         Args:
@@ -246,7 +246,7 @@ class SmtpLibConnection:
         self._smtp = smtp
         self._where = where
 
-    def send(self, envelope: Envelope, data: bytes) -> str:
+    def submit(self, envelope: Envelope, data: bytes) -> str:
         """Hand a message over: ``MAIL FROM``, a ``RCPT TO`` for each recipient, then ``DATA``.
 
         Mail with bytes outside ASCII goes with ``BODY=8BITMIME``, and mail whose addresses or
