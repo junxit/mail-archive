@@ -311,7 +311,7 @@ def migrate(
             connection.execute(f"PRAGMA user_version = {current:d}")
 
 
-def connect(path: Path, schema: Schema) -> sqlite3.Connection:
+def connect(path: Path, schema: Schema, *, checkpoints: bool = True) -> sqlite3.Connection:
     """Open a database, set it up, and migrate it to the newest schema.
 
     The connection is in autocommit mode, with foreign keys enforced and a busy timeout of
@@ -320,9 +320,18 @@ def connect(path: Path, schema: Schema) -> sqlite3.Connection:
     vault's, uses ``synchronous = FULL`` and ``fullfsync``, so a commit that returns is on the
     disk itself; on macOS a plain fsync only reaches the drive's cache.
 
+    A WAL database's log is checkpointed, as SQLite does by default, by the commit that leaves
+    it over 1,000 pages, whichever connection's that is: the commit copies the log's pages into
+    the database and flushes both to the disk before it returns, which on CI's runners took 2 to
+    15 ms, and up to 590 ms on a slow disk (#439). A connection whose commits nothing should wait
+    on, such as the TUI's data thread's, leaves that to another connection.
+
     Args:
         path: The file. Its directory must exist; the file is created if it doesn't.
         schema: Which kind of database it is.
+        checkpoints: Whether this connection's commits checkpoint a WAL database's log. With
+            False, another connection must, or the log grows until the last connection to the
+            database closes.
 
     Returns:
         The connection, usable only by the thread that opened it.
@@ -339,6 +348,8 @@ def connect(path: Path, schema: Schema) -> sqlite3.Connection:
             raise DatabaseError(f"{path} can't use the {schema.journal_mode} journal mode")
         if schema.journal_mode == "wal":
             connection.execute("PRAGMA synchronous = NORMAL")
+            if not checkpoints:
+                connection.execute("PRAGMA wal_autocheckpoint = 0")
         else:
             connection.execute("PRAGMA synchronous = FULL")
             connection.execute("PRAGMA fullfsync = ON")  # Does nothing off macOS.
