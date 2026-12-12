@@ -1252,8 +1252,9 @@ uv run mail-archive outbox discard 3
   twice, so sending one file twice by mistake is refused.
 - **Filing.** Once sent, the message is added to the account's Sent folder, the one the server
   marks `\Sent` or one named Sent, as it was staged, Bcc and all, on a connection of its own.
-  Gmail files sent mail itself, so nothing is added there. If filing fails, `outbox retry` tries
-  it again, and never sends the message again.
+  Gmail files what its own SMTP server (`smtp.gmail.com`) sends for a Gmail account itself, so
+  then nothing is added; sent through any other server, it is added to Sent Mail. If filing
+  fails, `outbox retry` tries it again, and never sends the message again.
 - **Exit codes.** `send` exits 0 once the message is sent and filed, 2 if it was sent but not
   filed, 1 if it wasn't sent, or may not have been, and 130 if you cancelled it.
 - **The demo.** With `--demo`, a send sink records the message instead of sending it, and the

@@ -730,7 +730,8 @@ def _add_sending(commands: argparse._SubParsersAction) -> None:
             "staged in the account's outbox in the vault first, Local/<account>/Outbox/, with a "
             "Message-ID and a Date added if it has none; after undo_send_seconds (15 by "
             "default) it is sent, unless Ctrl-C cancels it first, and then added to the "
-            "account's Sent folder, which Gmail does itself. Bcc recipients get it, but no Bcc "
+            "account's Sent folder, which Gmail does itself when its own SMTP server sent it. "
+            "Bcc recipients get it, but no Bcc "
             "field goes out; the Sent copy and the vault's keep it. Exits 0 once the message is "
             "sent and filed, 2 if it was sent but couldn't be added to the Sent folder, 1 if it "
             "wasn't sent, and 130 if it was cancelled."
@@ -3473,7 +3474,7 @@ def _deliver(
         )
         return 1
     print(f"Sent message {number}: the server said {safe_line(message.reply or '')!r}.")
-    return _file(backends, vault, vault_db, number, account, lock_dir=lock_dir)
+    return _file(backends, vault, vault_db, number, account, server, lock_dir=lock_dir)
 
 
 def _file(
@@ -3482,11 +3483,13 @@ def _file(
     vault_db: sqlite3.Connection,
     number: int,
     account: Account,
+    server: SmtpServer,
     *,
     lock_dir: Path,
 ) -> int:
     """Add a sent message to its account's Sent folder, on a writable connection of its own
-    that logs out at the end (D6).
+    that logs out at the end (D6), unless Gmail files it itself, as it does with what its own
+    SMTP server sends for a Gmail account.
 
     Returns:
         The exit code: 0 once it is filed, and 2 if it couldn't be.
@@ -3495,7 +3498,7 @@ def _file(
         password = backends.read_password(account)
         with backends.open_writable_session(account, password=password) as session:
             del password  # Keep it out of tracebacks that show local variables.
-            message = file_sent(vault, vault_db, number, session)
+            message = file_sent(vault, vault_db, number, session, smtp_host=server.host)
     except (ImapError, CredentialError) as error:
         problem = f"couldn't add it to the Sent folder: {error}"
         note_problem(vault_db, number, problem)
@@ -3503,7 +3506,7 @@ def _file(
     except OutboxError as error:
         return _not_filed(number, str(error))
     if message.sent_folder is None:
-        print(f"  The provider files it in Sent itself; the vault keeps it, {message.path}.")
+        print(f"  Gmail files it in Sent Mail itself; the vault keeps it, {message.path}.")
     else:
         print(
             safe_line(
@@ -3591,7 +3594,7 @@ def _outbox_retry(args: argparse.Namespace, backends: Backends) -> int:
             raise OutboxError(f"message {message.id} was discarded, so it won't be sent")
         server, account = _sender_parts(config, message.smtp_server, message.account)
         if message.state is State.SENT:
-            return _file(backends, vault, vault_db, message.id, account, lock_dir=lock_dir)
+            return _file(backends, vault, vault_db, message.id, account, server, lock_dir=lock_dir)
         if message.state is State.SENDING and not args.resend:
             raise OutboxError(
                 f"message {message.id} may have been sent already: mail-archive stopped, or "

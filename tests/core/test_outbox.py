@@ -40,6 +40,7 @@ from tests.tls_imap import Certificates
 
 NOW = datetime(2026, 12, 11, 15, 0, tzinfo=UTC)
 IDENTITY = SenderIdentity(email="jade@example.com", account="work", smtp_server="work")
+SMTP_HOST = "smtp.example.com"  # Not Gmail's.
 
 MESSAGE = (
     b"From: Jade <jade@example.com>\n"
@@ -461,7 +462,7 @@ def test_a_sent_message_is_added_to_sent_byte_for_byte_with_bcc(
     server.add_folder("Sent Items", special_use="\\Sent")
     number = sent_message(vault, vault_db)
     with server.connect_writable() as session:
-        message = file_sent(vault, vault_db, number, session, clock=Clock())
+        message = file_sent(vault, vault_db, number, session, smtp_host=SMTP_HOST, clock=Clock())
     [copy] = sent_folder_messages(server, "Sent Items")
     vault_copy = (vault.root / message.path).read_bytes()
     assert copy.data == vault_copy
@@ -474,15 +475,36 @@ def test_a_sent_message_is_added_to_sent_byte_for_byte_with_bcc(
     )
 
 
-def test_gmail_files_sent_mail_itself(vault: Vault, vault_db: sqlite3.Connection) -> None:
-    """On Gmail nothing is added: its SMTP server put the message in Sent Mail already."""
+@pytest.mark.parametrize("smtp_host", ["smtp.gmail.com", "SMTP.GoogleMail.com."])
+def test_gmail_files_what_its_own_smtp_server_sent_itself(
+    vault: Vault, vault_db: sqlite3.Connection, smtp_host: str
+) -> None:
+    """On Gmail, sent through Gmail's SMTP server, nothing is added: it is in Sent Mail already."""
     server = FakeImapServer(gmail=True)
     number = sent_message(vault, vault_db)
     with server.connect_writable() as session:
-        message = file_sent(vault, vault_db, number, session, clock=Clock())
+        message = file_sent(vault, vault_db, number, session, smtp_host=smtp_host, clock=Clock())
     assert (message.state, message.sent_folder) == (State.FILED, None)
     assert server.calls.count("append") == 0
     assert sent_folder_messages(server, "[Gmail]/Sent Mail") == []
+
+
+def test_a_gmail_accounts_mail_sent_through_another_smtp_server_is_added_to_sent_mail(
+    vault: Vault, vault_db: sqlite3.Connection
+) -> None:
+    """Gmail files only what its own SMTP server sends: through any other, the message is added
+    to Sent Mail as on any server, or the account would have no Sent copy (#461)."""
+    server = FakeImapServer(gmail=True)
+    number = sent_message(vault, vault_db)
+    with server.connect_writable() as session:
+        message = file_sent(vault, vault_db, number, session, smtp_host=SMTP_HOST, clock=Clock())
+    [copy] = sent_folder_messages(server, "[Gmail]/Sent Mail")
+    assert copy.data == (vault.root / message.path).read_bytes()
+    assert (message.state, message.sent_folder, message.sent_uid) == (
+        State.FILED,
+        "[Gmail]/Sent Mail",
+        copy.uid,
+    )
 
 
 def test_a_server_without_a_sent_folder_leaves_it_sent_with_the_problem(
@@ -492,13 +514,14 @@ def test_a_server_without_a_sent_folder_leaves_it_sent_with_the_problem(
     server = FakeImapServer()
     number = sent_message(vault, vault_db)
     with server.connect_writable() as session, pytest.raises(OutboxError, match="no Sent folder"):
-        file_sent(vault, vault_db, number, session, clock=Clock())
+        file_sent(vault, vault_db, number, session, smtp_host=SMTP_HOST, clock=Clock())
     message = outbox_message(vault_db, number)
     assert message.state is State.SENT
     assert "couldn't add it to the Sent folder" in (message.error or "")
     server.add_folder("Sent")
     with server.connect_writable() as session:
-        assert file_sent(vault, vault_db, number, session).state is State.FILED
+        filed = file_sent(vault, vault_db, number, session, smtp_host=SMTP_HOST)
+    assert filed.state is State.FILED
 
 
 # --- Discarding ---------------------------------------------------------------------------------
@@ -558,7 +581,7 @@ def test_bcc_recipients_get_it_the_header_doesnt_name_them_and_the_copies_do(
     assert b"Bcc" not in received.data.split(b"\r\n\r\n")[0]
     assert b"secret@example.com" not in received.data
     with imap.connect_writable() as session:
-        filed = file_sent(vault, vault_db, number, session)
+        filed = file_sent(vault, vault_db, number, session, smtp_host=server.config.host)
     [copy] = sent_folder_messages(imap, "Sent")
     vault_copy = (vault.root / filed.path).read_bytes()
     assert b"Bcc: secret@example.com" in copy.data

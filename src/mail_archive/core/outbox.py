@@ -19,9 +19,9 @@ Only :func:`send_staged` sends, and only a message the caller names, which the u
 tried again after a wait that doubles each time, within that same call.
 
 **Filing.** :func:`file_sent` adds a sent message to the account's Sent folder with ``APPEND``,
-on a writable session the caller opened for the job (D6), unless the server is Gmail's, which
-files sent mail itself. The vault keeps the staged file as the sent message's copy, byte for
-byte what was filed.
+on a writable session the caller opened for the job (D6), unless Gmail's own SMTP server sent
+a Gmail account's message, which Gmail then files itself. The vault keeps the staged file as
+the sent message's copy, byte for byte what was filed.
 
 **Discarding.** :func:`discard` moves a message that wasn't sent, or may not have been, to the
 vault bin, the only way a vault file leaves (D9, invariant 5), on the user's request.
@@ -52,7 +52,7 @@ import re
 import secrets
 import sqlite3
 import time
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -104,6 +104,10 @@ SLOWEST_UPLOAD = 50_000
 
 #: The names a Sent folder goes by on servers that don't mark it ``\Sent`` (RFC 6154).
 SENT_NAMES = ("sent", "sent items", "sent messages", "sent mail", "inbox.sent", "inbox/sent")
+
+#: Gmail's own SMTP servers for its users' mail, which put what they send for a Gmail account
+#: in its Sent Mail themselves (:func:`files_itself`). Through any other, the message is added.
+GMAIL_SMTP_HOSTS = frozenset({"smtp.gmail.com", "smtp.googlemail.com"})
 
 _LINE_BREAK = re.compile(rb"\r\n|\r|\n")
 _FIELD_NAME = re.compile(rb"[!-9;-~]+")
@@ -894,25 +898,43 @@ def sent_folder(folders: Sequence[FolderInfo]) -> str | None:
     return next((named[name] for name in SENT_NAMES if name in named), None)
 
 
+def files_itself(capabilities: Iterable[str], smtp_host: str) -> bool:
+    """Say whether the provider files a sent message in Sent itself: a Gmail account's message
+    that Gmail's own SMTP server sent. Sent through any other server, a Gmail account's message
+    is added to its Sent Mail as any account's is.
+
+    Args:
+        capabilities: The account's IMAP server's capabilities.
+        smtp_host: The host of the SMTP server the message went through.
+
+    Returns:
+        True if nothing is to be added.
+    """
+    return "X-GM-EXT-1" in capabilities and smtp_host.lower().rstrip(".") in GMAIL_SMTP_HOSTS
+
+
 def file_sent(
     vault: Vault,
     vault_db: sqlite3.Connection,
     message_id: int,
     session: WritableSession,
     *,
+    smtp_host: str,
     clock: Callable[[], datetime] = _now,
 ) -> OutboxMessage:
     """Add a sent message to its account's Sent folder, and record it as filed.
 
     The staged bytes go as they are, Bcc and all, with ``\\Seen`` and the time it was sent, so
-    the Sent copy is byte for byte the vault's. A Gmail server files sent mail itself, so on one
-    nothing is added. The session is the account's, writable, opened for this job (D6).
+    the Sent copy is byte for byte the vault's. Gmail files what its own SMTP server sends for a
+    Gmail account itself, so then nothing is added (:func:`files_itself`). The session is the
+    account's, writable, opened for this job (D6).
 
     Args:
         vault: The vault.
         vault_db: ``vault.db``.
         message_id: The message's number.
         session: A writable session on the account's server.
+        smtp_host: The host of the SMTP server the message went through.
         clock: The current time.
 
     Returns:
@@ -929,7 +951,7 @@ def file_sent(
     if message.state is not State.SENT:
         raise OutboxError(f"message {message_id} is {message.state}, so it can't be filed")
     try:
-        if "X-GM-EXT-1" in session.capabilities():
+        if files_itself(session.capabilities(), smtp_host):
             folder, uidvalidity, uid = None, None, None
         else:
             data = staged_bytes(vault, message)
