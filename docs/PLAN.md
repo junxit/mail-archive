@@ -239,7 +239,8 @@ mail-archive/
 │   ├── demo/                   in-memory fake IMAP server, mail generator and the demo mailbox,
 │   │                           which --demo makes in a temporary directory (D12; tests too)
 │   └── tui/
-│       ├── app.py              App, key chords, SIGTERM and SIGHUP
+│       ├── app.py              App, key chords, SIGTERM and SIGHUP; the foreground connections'
+│       │                       logout as the app ends, on a thread of its own
 │       ├── hangup.py           the terminal going away without a SIGHUP, watched on a thread
 │       │                       of its own with poll(), which ends the app as a SIGHUP does
 │       ├── live.py             live updates: each watcher on a thread of its own, the periodic
@@ -248,7 +249,8 @@ mail-archive/
 │       ├── keys.py             the key table: every action, its keys, [keys] overrides
 │       ├── commands.py         the command palette's provider: every action
 │       ├── data.py             reads of cache.db and vault.db, on a thread worker of their own;
-│       │                       the data_version poll that spots other processes' writes
+│       │                       the data_version poll that spots other processes' writes;
+│       │                       cache.db's checkpoints, on a thread of their own
 │       ├── work.py             jobs: network and disk work on thread workers, their progress,
 │       │                       notes and cancel; archiving.py, syncing.py, configuring.py
 │       │                       (the settings' saves, a new account's login test and add),

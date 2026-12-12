@@ -32,7 +32,8 @@ Status lives on the GitHub milestones, not in these docs.
 
 - **Process model.**
   - `mail_archive.core` never imports Textual; the TUI and CLI both drive core.
-  - Network and disk work never runs on the UI thread. It goes in Textual thread workers.
+  - Network and disk work never runs on the UI thread. It goes in Textual thread workers, or
+    on a thread of its own only where D6 names one.
 - **Safety (decisions D9).**
   - Archive & delete, and anything automatic, removes mail from the server only after a vault
     copy is verified in the same job.

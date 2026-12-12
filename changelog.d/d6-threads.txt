@@ -1,1 +1,1 @@
-- Changed: D6 names each thread the app starts of its own, and why: the live watchers, the cache.db checkpoint thread, the foreground logout and the hangup watch (#439)
+- Changed: D6 and PLAN.md name the app's own threads (watchers, cache.db checkpoints, foreground logout, hangup watch); CLAUDE.md defers to D6 (#439)
