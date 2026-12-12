@@ -22,6 +22,7 @@ from mail_archive.core.listing import Row
 from mail_archive.demo.mailbox import DemoMailbox
 from mail_archive.tui.app import MailArchiveApp
 from mail_archive.tui.screens.add_account import AddAccountScreen
+from mail_archive.tui.screens.bulk import BulkScreen, ReviewScreen
 from mail_archive.tui.screens.export import ExportScreen
 from mail_archive.tui.screens.help import HelpScreen
 from mail_archive.tui.screens.settings import SettingsScreen
@@ -33,6 +34,7 @@ from tests.conftest import copy_demo
 from tests.test_autodetect import ISPDB, FakeLookups, document
 from tests.tui.helpers import NARROW_SIZE, SIZE, app_on, body_laid_out_late, settle
 from tests.tui.test_actions import until
+from tests.tui.test_bulk import count_line, pick
 from tests.tui.test_conversations import app_of, made_backends
 from tests.tui.test_export import to_folder
 from tests.tui.test_long_conversations import scrolled_to
@@ -417,3 +419,52 @@ def test_the_export_dialog(demo_mailbox: DemoMailbox, snap_compare: Callable[...
         await settle(pilot)
 
     assert snap_compare(app_on(demo_mailbox), terminal_size=SIZE, run_before=export_a_folder)
+
+
+#: The sizes bulk operations' two steps are pinned at (#15).
+BULK_SIZES = pytest.mark.parametrize("size", [NARROW_SIZE, SIZE], ids=["80x24", "120x40"])
+
+
+async def open_bulk_operations(pilot: Pilot[None]) -> MailArchiveApp:
+    """Press ``B`` on the folder the app opens on, a Gmail view, and wait for its count."""
+    await settle(pilot)
+    app = pilot.app
+    assert isinstance(app, MailArchiveApp)
+    await pilot.press("B")
+    await until(pilot, lambda: isinstance(app.screen, BulkScreen), "the bulk dialog")
+    await until(pilot, lambda: "selected" in count_line(app), "the count")
+    for box in app.screen.query(Input):
+        box.cursor_blink = False
+    return app
+
+
+@BULK_SIZES
+def test_bulk_operations_first_step(
+    demo_mailbox: DemoMailbox, snap_compare: Callable[..., bool], size: tuple[int, int]
+) -> None:
+    """``B`` (#15): the folder's years with their counts, the newest picked, the presets, a
+    custom range, the actions, and the count of what is picked."""
+
+    async def open_it(pilot: Pilot[None]) -> None:
+        await open_bulk_operations(pilot)
+        await settle(pilot)
+
+    assert snap_compare(app_on(demo_mailbox), terminal_size=size, run_before=open_it)
+
+
+@BULK_SIZES
+def test_bulk_operations_review(
+    demo_mailbox: DemoMailbox, snap_compare: Callable[..., bool], size: tuple[int, int]
+) -> None:
+    """Archive & delete's review of the newest year (#15): the dry run's counts, how many
+    become only copy, where server copies go, the checks, and DELETE to type."""
+
+    async def review_it(pilot: Pilot[None]) -> None:
+        app = await open_bulk_operations(pilot)
+        await pick(pilot, app, "actions", 2)
+        await pilot.press("enter")
+        await until(pilot, lambda: isinstance(app.screen, ReviewScreen), "the review")
+        app.screen.query_one(Input).cursor_blink = False
+        await settle(pilot, jobs=False)
+
+    assert snap_compare(app_on(demo_mailbox), terminal_size=size, run_before=review_it)

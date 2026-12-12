@@ -54,7 +54,7 @@ _CSS = """
 {name} .bulk-label {{ width: 10; color: $text-muted; }}
 {name} .bulk-word {{ width: auto; padding: 0 1 0 0; }}
 {name} Input {{ width: 14; height: 1; border: none; padding: 0 1; background: $boost; }}
-{name} Input:focus {{ background: $accent 30%; }}
+{name} Input:focus {{ border: none; background: $accent 30%; }}
 {name} .bulk-foot {{ height: 1; margin-top: 1; }}
 {name} .bulk-count {{ width: 1fr; }}
 {name} .bulk-keys {{ width: auto; color: $text-muted; }}
