@@ -273,6 +273,31 @@ def test_removing_the_last_identitys_account_leaves_no_identities() -> None:
     assert "[[identities]]" not in path.read_text()
 
 
+def test_removing_every_identity_written_inline_leaves_an_empty_list() -> None:
+    """identities = [...] on one line, each of whose identities goes with the account: the list
+    is left empty, as an inline list of accounts is, and the file loads (#461)."""
+    path = write_config(
+        'identities = [{email = "a@example.com", account = "a", smtp_server = "s"}, '
+        '{email = "b@example.com", account = "a", smtp_server = "s"}]\n\n' + ACCOUNT + SERVER
+    )
+    remove_account("a", path, lock_dir=path.parent / LOCK_DIR, default_vault=default_vault())
+    config = load_config(path, default_vault=default_vault())
+    assert (config.accounts, config.identities) == ((), ())
+    assert path.read_text().startswith("identities = []\n")
+
+
+def test_removing_the_first_identity_leaves_one_blank_line_after_the_servers() -> None:
+    """The blank line before the identity that went is the servers', so the one that follows
+    keeps a single blank line above it, not two (#461)."""
+    work = '[[accounts]]\nid = "w"\nemail = "w@example.com"\nhost = "imap.example.com"\n'
+    first = IDENTITY.replace('"a"', '"w"').replace("a@example.com", "w@example.com")
+    path = write_config(ACCOUNT + "\n" + work + "\n" + SERVER + "\n" + first + "\n" + IDENTITY)
+    remove_account("w", path, lock_dir=path.parent / LOCK_DIR, default_vault=default_vault())
+    assert path.read_text() == ACCOUNT + "\n" + SERVER + "\n" + IDENTITY
+    config = load_config(path, default_vault=default_vault())
+    assert [identity.email for identity in config.identities] == ["a@example.com"]
+
+
 def test_edits_keep_the_sending_settings_as_they_are() -> None:
     """Adding an account and saving the look leave the servers and identities untouched."""
     path = write_config(SENDING)

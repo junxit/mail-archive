@@ -1166,12 +1166,12 @@ def remove_account(
                 ]
             else:
                 del expected["accounts"]
-            if linked:
-                kept = [table for n, table in enumerate(before["identities"]) if n not in linked]
-                if kept:
-                    expected["identities"] = kept
-                else:
-                    del expected["identities"]
+            if linked and "identities" in document:  # Kept, if only as identities = [].
+                expected["identities"] = [
+                    table for n, table in enumerate(before["identities"]) if n not in linked
+                ]
+            elif linked:
+                del expected["identities"]
             _save(document, path, expected, existed, default_vault=default_vault)
     except (VaultError, VaultBusy) as error:
         raise ConfigError(path, "vault", f"can't remove account {account_id!r}: {error}") from None
@@ -1628,7 +1628,10 @@ def _pop_trailing(
 
 
 def _ends_with_blank_line(item: Item | None) -> bool:
-    """Say whether a top-level item, as rendered, ends with a blank line."""
+    """Say whether a top-level item, as rendered, ends with a blank line: an array of tables,
+    such as the ``[[smtp_servers]]`` before the identities, by its last table's."""
+    if isinstance(item, AoT):
+        item = item[-1] if len(item) else None
     if isinstance(item, Table):
         body = item.value.body
         return bool(body) and isinstance(body[-1][1], Whitespace)
@@ -1708,4 +1711,6 @@ def _remove_entry(document: TOMLDocument, key: str, index: int) -> None:
         for item in lines:
             document.append(None, item)
     else:  # Nothing follows: drop the blank lines that separated it from what came before.
+        if isinstance(before, AoT) and len(before):
+            before = before[-1]  # Its last table holds them.
         _pop_trailing(before.value if isinstance(before, Table) else document, (Whitespace,))
