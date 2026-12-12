@@ -3240,13 +3240,14 @@ def _delete_params(
     return params
 
 
-def _server_params(host: str, username: str) -> dict[str, object]:
+def _server_params(host: str, port: int, username: str) -> dict[str, object]:
     """Write the server an archive & delete job's mail is on, as its params record it: the
-    host, in lowercase as DNS reads it, and the username the account logs in as."""
-    return {"host": host.lower(), "username": username}
+    host, in lowercase as DNS reads it, the port, since one host may lead to several servers
+    (an SSH tunnel or a local bridge on localhost), and the username the account logs in as."""
+    return {"host": host.lower(), "port": port, "username": username}
 
 
-def _elsewhere(job: Job, host: str, username: str) -> str | None:
+def _elsewhere(job: Job, host: str, port: int, username: str) -> str | None:
     """Say why an archive & delete job can't run on the server its account points to now, if
     it can't: a UID names a message only on the server it was journaled from, so on another a
     delete by UID could take other mail.
@@ -3254,23 +3255,25 @@ def _elsewhere(job: Job, host: str, username: str) -> str | None:
     Args:
         job: The job.
         host: The account's host now, from the config file.
+        port: Its port now.
         username: The username it logs in as now.
 
     Returns:
-        Why, or None when the job was started on that server, under that username.
+        Why, or None when the job was started at that host and port, under that username.
     """
-    if all(job.params.get(key) == value for key, value in _server_params(host, username).items()):
+    now = _server_params(host, port, username)
+    if all(job.params.get(key) == value for key, value in now.items()):
         return None
-    was_host, was_username = job.params.get("host"), job.params.get("username")
+    was_host, was_port, was_username = (job.params.get(key) for key in now)
     started = (
-        f"as {was_username} at {was_host}"
-        if isinstance(was_host, str) and isinstance(was_username, str)
+        f"as {was_username} at {was_host} port {was_port}"
+        if isinstance(was_host, str) and isinstance(was_port, int) and isinstance(was_username, str)
         else "on a server it doesn't record"
     )
     return (
         f"job {job.id} was started {started}, but account {job.account} now logs in as "
-        f"{username} at {host}, where its UIDs may name other mail, so nothing was archived or "
-        f"deleted; point the account back to carry it on, or cancel it with "
+        f"{username} at {host} port {port}, where its UIDs may name other mail, so nothing was "
+        f"archived or deleted; point the account back to carry it on, or cancel it with "
         f"mail-archive jobs cancel {job.id}"
     )
 
@@ -3357,6 +3360,7 @@ def start_archive_delete(
     account: str,
     *,
     host: str,
+    port: int,
     username: str,
     folder: str | None = None,
     after: datetime | None = None,
@@ -3374,12 +3378,12 @@ def start_archive_delete(
     messages in the vault already too: their copies are checked against the server's bytes and
     the disk, then they are deleted as well. Mail the user has removed from the vault is left
     out and left on the server (#124), even when named by id: it is never deleted (D9,
-    invariant 1). The job records the server the account points to, so that it never runs on
-    another (:func:`resume_job`). If an active archive & delete job of the account has the same
-    selection, verification, deletion and server, it is resumed, and messages that match since
-    join it. Nothing here touches the server: the caller has checked it can delete
-    (:func:`mail_archive.core.clearing.why_no_delete`). The caller holds
-    :func:`~mail_archive.core.vault.vault_lock`.
+    invariant 1). The job records the host, port and username the account points to, so that
+    it never runs at another (:func:`resume_job`). If an active archive & delete job of the
+    account has the same selection, verification, deletion, host, port and username, it is
+    resumed, and messages that match since join it. Nothing here touches the server: the caller
+    has checked it can delete (:func:`mail_archive.core.clearing.why_no_delete`). The caller
+    holds :func:`~mail_archive.core.vault.vault_lock`.
 
     Args:
         vault: The vault.
@@ -3387,6 +3391,7 @@ def start_archive_delete(
         cache: The header cache.
         account: The account id.
         host: The host of the server the account points to, from the config file.
+        port: Its port, from the config file.
         username: The username the account logs in as there.
         folder: Only this folder, as for :func:`start_archive`.
         after: Only messages whose INTERNALDATE is at or after this (D18).
@@ -3412,7 +3417,7 @@ def start_archive_delete(
     params = _delete_params(
         folder, after, before, ids, verify=verify, server_delete=server_delete, trash=trash
     )
-    params.update(_server_params(host, username))
+    params.update(_server_params(host, port, username))
     now = int(clock().timestamp())
     try:
         return _start_archive_delete(vault_db, cache, account, params, now)
@@ -3500,6 +3505,7 @@ def resume_job(
     job_id: int,
     *,
     host: str,
+    port: int,
     username: str,
     clock: Callable[[], datetime] = _now,
 ) -> ArchivePlan | DeletePlan:
@@ -3508,9 +3514,11 @@ def resume_job(
     An archive job is planned again by its own selection (:func:`start_archive`), which rolls
     the account's archive jobs forward first, and journals mail that matches since. An archive &
     delete job carries on with the items it has, which haven't ended, in the mode and with the
-    verification it was started with, whatever the account's config says now; but only on the
-    server it was started on, under the same username, since its UIDs name messages there
-    alone. The caller holds :func:`~mail_archive.core.vault.vault_lock`.
+    verification it was started with, whatever the account's config says now; but only at the
+    host and port it was started at, under the same username, since its UIDs name messages on
+    that server alone. Those are names: a server re-targeted behind them is caught by the run
+    itself, which deletes only mail whose bytes it fetched (:func:`run_archive_delete`). The
+    caller holds :func:`~mail_archive.core.vault.vault_lock`.
 
     Args:
         vault: The vault.
@@ -3518,6 +3526,7 @@ def resume_job(
         cache: The header cache.
         job_id: The job.
         host: The host of the server the job's account points to now, from the config file.
+        port: Its port now, from the config file.
         username: The username it logs in as there.
         clock: Tells the time.
 
@@ -3528,8 +3537,8 @@ def resume_job(
     Raises:
         KeyError: If there's no such job.
         ValueError: If the job has finished or was cancelled, is of a kind this build can't run,
-            or is an archive & delete job started on another server, or under another username,
-            than the account's now. Nothing is journaled then.
+            or is an archive & delete job started at another host or port, or under another
+            username, than the account's now. Nothing is journaled then.
     """
     job = load_job(vault_db, job_id)
     if job.state is not JobState.ACTIVE:
@@ -3549,7 +3558,7 @@ def resume_job(
         )
     if job.kind != ARCHIVE_DELETE:
         raise ValueError(f"job {job_id} is a {job.kind!r} job, which this build can't run")
-    elsewhere = _elsewhere(job, host, username)
+    elsewhere = _elsewhere(job, host, port, username)
     if elsewhere is not None:
         raise ValueError(elsewhere)
     now = int(clock().timestamp())

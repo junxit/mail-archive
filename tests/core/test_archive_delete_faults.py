@@ -68,7 +68,7 @@ CRASHES = 3
 OPEN = (ItemState.PENDING, ItemState.WRITTEN, ItemState.VERIFIED, ItemState.DELETED)
 
 #: Where the account points, which the job records.
-HOST, USERNAME = "imap.example.com", "me@example.com"
+HOST, PORT, USERNAME = "imap.example.com", 993, "me@example.com"
 
 
 class Crash(BaseException):
@@ -302,6 +302,7 @@ def clear(world: World, scenario: Scenario, job: int | None) -> None:
                 world.cache,
                 ACCOUNT,
                 host=HOST,
+                port=PORT,
                 username=USERNAME,
                 folder="INBOX",
                 verify=scenario.verify,
@@ -310,7 +311,13 @@ def clear(world: World, scenario: Scenario, job: int | None) -> None:
             )
         else:
             plan = resume_job(
-                world.vault, world.vault_db, world.cache, job, host=HOST, username=USERNAME
+                world.vault,
+                world.vault_db,
+                world.cache,
+                job,
+                host=HOST,
+                port=PORT,
+                username=USERNAME,
             )
         if plan.job is None:
             return

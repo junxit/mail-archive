@@ -2541,6 +2541,7 @@ def _archive_delete(args: argparse.Namespace, backends: Backends) -> int:
                         cache,
                         account.id,
                         host=account.host,
+                        port=account.port,
                         username=account.username,
                         folder=args.folder,
                         after=args.after,
@@ -2845,7 +2846,13 @@ def _jobs_resume(args: argparse.Namespace, backends: Backends) -> int:
                 return 1
             try:
                 plan = resume_job(
-                    vault, vault_db, cache, job.id, host=account.host, username=account.username
+                    vault,
+                    vault_db,
+                    cache,
+                    job.id,
+                    host=account.host,
+                    port=account.port,
+                    username=account.username,
                 )
             except ValueError as error:
                 print(f"mail-archive: error: {safe_line(str(error))}", file=sys.stderr)

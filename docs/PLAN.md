@@ -1301,25 +1301,30 @@ archive's is (`start_archive_delete`). Its selection takes the messages in the v
 too, and leaves out, on the server, mail the user removed from the vault (#124), even named by
 id; its params record the selection, `verify` (`hash`, or `refetch`) and `server_delete`
 (`trash`, with Trash's name, or `expunge`), so a resume runs as it started, whatever the config
-says by then; and the host and username the account pointed to, since its UIDs name messages on
-that server alone: `resume_job` refuses a job whose account the config file has pointed
-elsewhere since, journaling nothing, and the same command starts a job of its own there.
+says by then; and the host, port and username the account pointed to, since its UIDs name
+messages on that server alone: `resume_job` refuses a job whose account the config file has
+pointed elsewhere since (another host, port or username), journaling nothing, and the same
+command starts a job of its own there.
 `--dry-run` makes the same selection and journals nothing (`plan_archive_delete`),
 asking the server only its capabilities. A run (`run_archive_delete`) works folder by folder
 under `EXAMINE` on the read-only session, then batch by batch, each step journaled before the
 next. A pending item whose message the user has removed from the vault since the job was
 journaled is skipped, neither saved again nor deleted (#124). The archive steps above end an
 item `written` rather than `done`, with the sha256 of the bytes the server sent for it
-(`job_items.server_sha256`). The check compares each copy with the server's bytes, never with
-a vault row's sha256 alone, which may be its file's own, as rebuild-index records it, or another
-server's message's under the same folder, UIDVALIDITY and UID: a message the archive steps found
-in the vault, or recorded from a file a crash left, without fetching, is fetched now, as every
-message is again with `refetch`. Then it re-reads each item's vault file from the disk, asking
+(`job_items.server_sha256`). The check compares each copy with the bytes the server sent in this
+run, never with a vault row's sha256 alone, which may be its file's own, as rebuild-index
+records it, or another server's message's under the same folder, UIDVALIDITY and UID; nor with
+a sha256 an earlier run recorded, since the same host, port and login may lead to another
+server by then (a tunnel, or a DNS name pointed elsewhere). So a message this run's archive
+steps didn't fetch (one they found in the vault, or recorded from a file a crash left, and one
+an earlier run fetched) is fetched now, as every message is again with `refetch`, and must send
+the bytes any run recorded for it; the run keeps its own digests in memory, since 0016 lets
+`server_sha256` be written once. Then it re-reads each item's vault file from the disk, asking
 the system not to serve it from its cache (`vault.sha256_on_disk`: `POSIX_FADV_DONTNEED` on
 Linux; on macOS `F_NOCACHE`, which can't evict pages read before), which must hold the server's
 bytes too: `verified`, with their sha256; `failed`; or `skipped`, for a message gone from the
-folder. An item a run that died left `verified` is checked on the disk again before its delete,
-so every delete follows a check in its own run.
+folder. An item a run that died left `verified` is fetched and checked on the disk again before
+its delete, so every delete follows a check against the server and the disk in its own run.
 Then each directory from the vault's down to the copies' `cur/` is flushed, once a run, since a
 folder's writer leaves the levels it finds unflushed (#302). The delete step is in
 `core/clearing.py`, apart from `jobs.py`, which never names a writable session: on a writable session opened for the job (D6), `SELECT`, and a check that the

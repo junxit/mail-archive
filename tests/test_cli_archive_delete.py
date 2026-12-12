@@ -217,8 +217,8 @@ def test_jobs_resume_refuses_a_job_whose_account_points_elsewhere_now(
 
     err = capsys.readouterr().err
     assert "job 1 was started as " in err
-    assert " at mail.work.example, but account work now logs in as " in err
-    assert " at imap.elsewhere.example, where its UIDs may name other mail" in err
+    assert " at mail.work.example port 993, but account work now logs in as " in err
+    assert " at imap.elsewhere.example port 993, where its UIDs may name other mail" in err
     assert "nothing was archived or deleted" in err
     assert "mail-archive jobs cancel 1" in err
     assert len(other.calls) == 0  # No session was opened.
@@ -227,6 +227,48 @@ def test_jobs_resume_refuses_a_job_whose_account_points_elsewhere_now(
     assert main(["jobs", "resume", "1"]) == 0
     assert uids(server, "INBOX") == []
     assert uids(other, "INBOX") == [1, 2, 3]
+
+
+@pytest.mark.parametrize("how", ["jobs resume", "the same command", "sync, then the same command"])
+def test_a_job_never_carries_on_at_another_port(
+    servers: dict[str, FakeImapServer], capsys: pytest.CaptureFixture[str], how: str
+) -> None:
+    """Only the port changes, as with an SSH tunnel or a local bridge on localhost, and another
+    server behind it has an INBOX with the same UIDVALIDITY. Job 1, cut off after its verify step,
+    is neither resumed nor carried on there, and none of that server's mail leaves it without a
+    copy: the vault holds the first server's mail under those UIDs."""
+    expunge = 'server_delete = "expunge"\n'
+    server = work(servers, extra="port = 1993\n" + expunge)
+    server.fail("UID STORE")
+    assert main(CLEAR) == 2
+    write_config(WORK + "port = 2993\n" + expunge)
+    other = servers["work"] = FakeImapServer()
+    other.add_folder("Trash", special_use="\\Trash")
+    for number in (7, 8, 9):
+        other.add_message("INBOX", note(number), internal_date=WHEN)
+    if how.startswith("sync"):
+        assert main(["sync"]) == 0
+    capsys.readouterr()
+
+    code = main(["jobs", "resume", "1"] if how == "jobs resume" else CLEAR)
+
+    out, err = capsys.readouterr()
+    calls = len(other.calls)
+    assert uids(other, "INBOX") == [1, 2, 3]
+    assert "Carrying on with job 1" not in out
+    if how == "jobs resume":
+        assert code == 1
+        assert "job 1 was started as jade@work.example at mail.work.example port 1993, " in err
+        assert "now logs in as jade@work.example at mail.work.example port 2993, " in err
+        assert calls == 0  # No session was opened.
+    else:
+        # A job of its own: the vault's copies under those UIDs aren't that server's mail.
+        assert code == 2
+        assert "Deleted from work: 0 messages taken off the server" in out
+    write_config(WORK + "port = 1993\n" + expunge)
+    servers["work"] = server
+    assert main(["jobs", "resume", "1"]) == 0  # Pointed back, it carries on.
+    assert uids(server, "INBOX") == []
 
 
 def test_on_gmail_it_says_expunge_gives_way_to_a_move_to_trash(

@@ -875,7 +875,8 @@ It works from the header cache, so run `sync` first. In batches of 200, it archi
 the vault doesn't hold yet, exactly as `archive` does, fetches those it holds already, re-reads
 each message's vault file from the disk and checks it holds the bytes the server sent, and only
 then takes the messages off the server, by UID, confirming with the server that they are gone.
-Mail already in your vault is downloaded once more for that check. Every step is written down in
+Mail already in your vault is downloaded once more for that check, as is the batch an
+interrupted run had downloaded, when the job carries on. Every step is written down in
 `vault.db` before the next, so a crash, Ctrl-C or a lost connection loses nothing: run the same
 command again, or `mail-archive jobs resume ID`, and it carries on. It exits with 0 when it took
 every message off the server, 2 when it finished but some couldn't be (it names each, with the
@@ -893,10 +894,12 @@ reason), 1 when nothing could be done, and 130 when interrupted.
   that doesn't hold them fails, and its message stays: run `doctor`. Mail you removed from your
   vault stays on the server too, even when you remove it while a job is open, and the command
   says how many.
-- **One server per job.** A job records the server and username its account pointed to. If you
-  point the account at another server or login in the config file while a job is open,
-  `jobs resume` refuses it, since its UIDs may name other mail there: point the account back, or
-  `jobs cancel` it.
+- **One server per job.** A job records the host, port and username its account pointed to. If
+  you change any of them in the config file while a job is open, `jobs resume` refuses it, since
+  its UIDs may name other mail there, and the same command starts a job of its own: point the
+  account back, or `jobs cancel` it. Those are only names, and a tunnel or a DNS name can lead
+  to another server with none of them changed, so a run also deletes only mail whose bytes it
+  fetched itself, in that run, and found in your vault.
 - **Never a plain EXPUNGE.** Deletes name their messages by UID: `UID MOVE`, or `UID STORE` and
   `UID EXPUNGE` of those UIDs alone, so nothing another client marked deleted goes with them. A
   server without MOVE or UIDPLUS can't delete that way: `archive-delete` says so and does

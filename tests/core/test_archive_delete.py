@@ -73,6 +73,7 @@ WRITES = {"SELECT", "UID SEARCH", "UID MOVE", "UID COPY", "UID STORE", "UID EXPU
 
 #: Where the account points, as the config file says: a job records it, and runs only there.
 HOST = "imap.example.com"
+PORT = 993
 USERNAME = "me@example.com"
 
 
@@ -126,6 +127,7 @@ def clear(
         cache,
         ACCOUNT,
         host=HOST,
+        port=PORT,
         username=USERNAME,
         folder=folder,
         verify=verify,
@@ -484,7 +486,15 @@ def test_a_cancel_sends_no_delete_and_keeps_what_was_archived(
 
     trash = trash_folder(cache, ACCOUNT)
     plan = start_archive_delete(
-        vault, vault_db, cache, ACCOUNT, host=HOST, username=USERNAME, folder="INBOX", trash=trash
+        vault,
+        vault_db,
+        cache,
+        ACCOUNT,
+        host=HOST,
+        port=PORT,
+        username=USERNAME,
+        folder="INBOX",
+        trash=trash,
     )
     with server.connect() as session, server.connect_writable() as writer:
         remover = Remover(writer, cache, ACCOUNT, server_delete=TRASH, trash=trash)
@@ -496,7 +506,7 @@ def test_a_cancel_sends_no_delete_and_keeps_what_was_archived(
     assert sorted(contents(server, "INBOX")) == [3, 4]
     assert plan.job is not None
     with pytest.raises(ValueError, match="cancelled"):
-        resume_job(vault, vault_db, cache, plan.job.id, host=HOST, username=USERNAME)
+        resume_job(vault, vault_db, cache, plan.job.id, host=HOST, port=PORT, username=USERNAME)
 
 
 def test_a_job_resumes_from_its_journal_after_a_lost_connection(
@@ -514,7 +524,9 @@ def test_a_job_resumes_from_its_journal_after_a_lost_connection(
     assert item_states(vault_db) == [(1, "verified"), (2, "verified")]
     (summary,) = job_summaries(vault_db)
     assert summary.items == {ItemState.VERIFIED.value: 2}
-    plan = resume_job(vault, vault_db, cache, summary.job.id, host=HOST, username=USERNAME)
+    plan = resume_job(
+        vault, vault_db, cache, summary.job.id, host=HOST, port=PORT, username=USERNAME
+    )
     with server.connect() as session, server.connect_writable() as writer:
         remover = Remover(writer, cache, ACCOUNT, server_delete=TRASH, trash="Trash")
         again = run_archive_delete(session, vault, vault_db, plan, remover)  # type: ignore[arg-type]
@@ -539,7 +551,9 @@ def test_an_item_a_dead_run_verified_is_checked_on_the_disk_again_before_its_del
     changed.write_bytes(changed.read_bytes() + b"changed between the runs\r\n")
 
     (summary,) = job_summaries(vault_db)
-    plan = resume_job(vault, vault_db, cache, summary.job.id, host=HOST, username=USERNAME)
+    plan = resume_job(
+        vault, vault_db, cache, summary.job.id, host=HOST, port=PORT, username=USERNAME
+    )
     with server.connect() as session, server.connect_writable() as writer:
         remover = Remover(writer, cache, ACCOUNT, server_delete=TRASH, trash="Trash")
         again = run_archive_delete(session, vault, vault_db, plan, remover)  # type: ignore[arg-type]
@@ -648,7 +662,15 @@ def test_run_refuses_a_writable_session_for_its_archive_steps(
     server = plain_server(1)
     sync(server, cache)
     plan = start_archive_delete(
-        vault, vault_db, cache, ACCOUNT, host=HOST, username=USERNAME, folder="INBOX", trash="Trash"
+        vault,
+        vault_db,
+        cache,
+        ACCOUNT,
+        host=HOST,
+        port=PORT,
+        username=USERNAME,
+        folder="INBOX",
+        trash="Trash",
     )
     with server.connect_writable() as writer:
         remover = Remover(writer, cache, ACCOUNT, server_delete=TRASH, trash="Trash")
@@ -666,14 +688,22 @@ def test_an_archive_job_resumes_through_resume_job_and_cancels(
     plan = start_archive(vault, vault_db, cache, ACCOUNT, folder="INBOX")
     assert plan.job is not None
 
-    again = resume_job(vault, vault_db, cache, plan.job.id, host=HOST, username=USERNAME)
+    again = resume_job(vault, vault_db, cache, plan.job.id, host=HOST, port=PORT, username=USERNAME)
     assert again.job is not None and again.job.id == plan.job.id
     with server.connect() as session:
         run_archive(session, vault, vault_db, again)  # type: ignore[arg-type]
     assert load_job(vault_db, plan.job.id).state is JobState.DONE
 
     other = start_archive_delete(
-        vault, vault_db, cache, ACCOUNT, host=HOST, username=USERNAME, folder="INBOX", trash="Trash"
+        vault,
+        vault_db,
+        cache,
+        ACCOUNT,
+        host=HOST,
+        port=PORT,
+        username=USERNAME,
+        folder="INBOX",
+        trash="Trash",
     )
     assert other.job is not None
     assert cancel_job(vault_db, other.job.id).state is JobState.CANCELLED
@@ -747,7 +777,9 @@ def test_a_file_a_dead_run_left_is_compared_with_the_servers_bytes(
         return [raw for raw in real(self, uids) if raw.uid != 1]
 
     (summary,) = job_summaries(vault_db)
-    plan = resume_job(vault, vault_db, cache, summary.job.id, host=HOST, username=USERNAME)
+    plan = resume_job(
+        vault, vault_db, cache, summary.job.id, host=HOST, port=PORT, username=USERNAME
+    )
     with monkeypatch.context() as patch:
         patch.setattr(FakeImapSession, "fetch_messages", leaves_out_uid_1)
         with server.connect() as session, server.connect_writable() as writer:
@@ -769,14 +801,22 @@ def test_mail_removed_from_the_vault_after_its_job_was_journaled_is_never_delete
     sync(server, cache)
     archive(server, cache, vault, vault_db)
     plan = start_archive_delete(
-        vault, vault_db, cache, ACCOUNT, host=HOST, username=USERNAME, folder="INBOX", trash="Trash"
+        vault,
+        vault_db,
+        cache,
+        ACCOUNT,
+        host=HOST,
+        port=PORT,
+        username=USERNAME,
+        folder="INBOX",
+        trash="Trash",
     )
     assert plan.job is not None
     ((row,),) = vault_db.execute("SELECT id FROM messages WHERE uid = 1").fetchall()
     vault_bin.remove(vault, vault_db, row)
     kept = digests(vault)
 
-    again = resume_job(vault, vault_db, cache, plan.job.id, host=HOST, username=USERNAME)
+    again = resume_job(vault, vault_db, cache, plan.job.id, host=HOST, port=PORT, username=USERNAME)
     with server.connect() as session, server.connect_writable() as writer:
         remover = Remover(writer, cache, ACCOUNT, server_delete=TRASH, trash="Trash")
         result = run_archive_delete(session, vault, vault_db, again, remover)  # type: ignore[arg-type]
@@ -811,32 +851,46 @@ def test_mail_of_an_account_pointed_at_another_server_is_compared_with_its_bytes
     assert contents(other, "Trash") == {}
 
 
+@pytest.mark.parametrize(
+    ("host", "port", "username"),
+    [
+        ("imap.example.net", PORT, USERNAME),
+        (HOST, 1993, USERNAME),  # One host, another server: a tunnel or a bridge on localhost.
+        (HOST, PORT, "you@example.com"),
+    ],
+)
 def test_a_job_resumes_only_on_the_server_it_was_started_on(
-    cache: sqlite3.Connection, vault: Vault, vault_db: sqlite3.Connection
+    cache: sqlite3.Connection,
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+    host: str,
+    port: int,
+    username: str,
 ) -> None:
-    """A job records the server its account pointed to, and the username it logged in as.
-    Pointed elsewhere since, the account's job isn't resumed, since its UIDs may name other mail
-    there, nor journaled again; the same command starts a job of its own on the new server. Once
-    the account points back, the job carries on."""
+    """A job records the host and port its account pointed to, and the username it logged in
+    as. Pointed elsewhere since, the account's job isn't resumed, since its UIDs may name other
+    mail there, nor journaled again; the same command starts a job of its own on the new server.
+    Once the account points back, the job carries on."""
     server = plain_server(2)
     sync(server, cache)
     server.fail("UID MOVE")
     stopped = clear(server, cache, vault, vault_db)
     assert stopped is not None and stopped.error is not None
     (summary,) = job_summaries(vault_db)
-    assert (summary.job.params["host"], summary.job.params["username"]) == (HOST, USERNAME)
+    params = summary.job.params
+    assert (params["host"], params["port"], params["username"]) == (HOST, PORT, USERNAME)
     assert item_states(vault_db) == [(1, "verified"), (2, "verified")]
 
-    for host, username in (("imap.example.net", USERNAME), (HOST, "you@example.com")):
-        with pytest.raises(ValueError, match="now logs in as .* nothing was archived or deleted"):
-            resume_job(vault, vault_db, cache, summary.job.id, host=host, username=username)
+    with pytest.raises(ValueError, match="now logs in as .* nothing was archived or deleted"):
+        resume_job(vault, vault_db, cache, summary.job.id, host=host, port=port, username=username)
     other = start_archive_delete(
         vault,
         vault_db,
         cache,
         ACCOUNT,
-        host="imap.example.net",
-        username=USERNAME,
+        host=host,
+        port=port,
+        username=username,
         folder="INBOX",
         trash="Trash",
     )
@@ -847,7 +901,9 @@ def test_a_job_resumes_only_on_the_server_it_was_started_on(
         "SELECT uid, state FROM job_items WHERE job_id = ? ORDER BY uid", (summary.job.id,)
     ).fetchall() == [(1, "verified"), (2, "verified")]
     assert len(contents(server, "INBOX")) == 2
-    plan = resume_job(vault, vault_db, cache, summary.job.id, host=HOST.upper(), username=USERNAME)
+    plan = resume_job(
+        vault, vault_db, cache, summary.job.id, host=HOST.upper(), port=PORT, username=USERNAME
+    )
     assert plan.job is not None and plan.job.id == summary.job.id  # A host's case is DNS's.
 
 
@@ -884,7 +940,9 @@ def test_a_resumed_run_deletes_only_what_it_fetched_itself(
         other.add_message("INBOX", note(number), internal_date=WHEN)
 
     (summary,) = job_summaries(vault_db)
-    plan = resume_job(vault, vault_db, cache, summary.job.id, host=HOST, username=USERNAME)
+    plan = resume_job(
+        vault, vault_db, cache, summary.job.id, host=HOST, port=PORT, username=USERNAME
+    )
     with other.connect() as session, other.connect_writable() as writer:
         remover = Remover(writer, cache, ACCOUNT, server_delete=TRASH, trash="Trash")
         again = run_archive_delete(session, vault, vault_db, plan, remover)  # type: ignore[arg-type]

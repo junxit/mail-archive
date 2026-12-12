@@ -28,7 +28,7 @@ from mail_archive.core.jobs import (
 )
 from mail_archive.core.sync import sync_account
 from mail_archive.core.vault import MAILDIR, Vault, doctor, open_vault
-from tests.integration.harness import HOST, DovecotContractServer
+from tests.integration.harness import HOST, IMAPS_PORT, DovecotContractServer
 from tests.messages import note
 
 pytestmark = pytest.mark.integration
@@ -130,6 +130,7 @@ def run(
         cache,
         ACCOUNT,
         host=HOST,
+        port=IMAPS_PORT,
         username=dovecot.user,
         folder="INBOX",
         server_delete=mode,
