@@ -1341,10 +1341,13 @@ moves mail from All Mail to Trash whatever `server_delete` says. A server withou
 or for `expunge` without UIDPLUS, gets no job: the command says why before journaling, and
 `archive` still works. A refused `UID EXPUNGE` after its `UID STORE` (expunge mode, or the copy
 fallback) leaves its mail flagged `\Deleted`, which its failure says, as `jobs cancel` does of
-a job's `verified` mail. `vault.db`'s triggers (vault migration 0016) let an item reach `deleted`
-only from `verified`, `verified` only with a `server_sha256` its vault row records, both only in
-an archive & delete job and never when journaled, and never change an item's job, message or
-`server_sha256`, nor a job's kind. `mail-archive jobs` lists the jobs, `jobs resume ID` carries
+a job's `verified` mail. `vault.db`'s triggers (vault migration 0016) let an item reach
+`verified` only with a `server_sha256` its vault row records, and `deleted` only from
+`verified` while its row still records it, both only in an archive & delete job and never when
+journaled; and they never let an item's job, folder, delimiter, UIDVALIDITY or UID change, nor
+its `server_sha256` once set, nor a job's kind. They can't tell where a `server_sha256` came
+from: that it is the sha256 of what the server sent, in the run that deletes, is the code's to
+keep (`_DeleteRun._verify`), and its tests'. `mail-archive jobs` lists the jobs, `jobs resume ID` carries
 one on and `jobs cancel ID` stops one for good. Hypothesis kills runs before and after each durable step against the fake
 server (`tests/core/test_archive_delete_faults.py`): a few examples in the default run, 1,000
 in CI's bench job.

@@ -596,10 +596,10 @@ def test_trash_mode_needs_a_trash_folder(cache: sqlite3.Connection) -> None:
 
 
 def test_the_journal_lets_only_a_verified_item_be_deleted(vault_db: sqlite3.Connection) -> None:
-    """vault.db's triggers: deleted only from verified; verified only with the sha256 of the
-    server's bytes, which its vault row records; verified and deleted only in an archive & delete
-    job, and never journaled so; an item's job and message never change, nor a job's kind (vault
-    migration 0016)."""
+    """vault.db's triggers: deleted only from verified, while its vault row still records its
+    server_sha256; verified only with a server_sha256, which its vault row records; verified and
+    deleted only in an archive & delete job, and never journaled so; an item's job and message
+    never change, nor a job's kind (vault migration 0016)."""
     for kind in ("archive", ARCHIVE_DELETE):
         vault_db.execute(
             "INSERT INTO jobs (kind, account, params, created_at, updated_at) "
@@ -653,6 +653,31 @@ def test_the_journal_lets_only_a_verified_item_be_deleted(vault_db: sqlite3.Conn
             vault_db.execute(change)
     with pytest.raises(sqlite3.IntegrityError, match="keeps its kind"):
         vault_db.execute("UPDATE jobs SET kind = ? WHERE id = 1", (ARCHIVE_DELETE,))
+
+    # Between verified and deleted, a re-pointed or changed vault row stops the delete.
+    vault_db.execute(
+        "INSERT INTO messages (account, folder_id, uidvalidity, uid, size, sha256, file_name, "
+        "archived_at) VALUES ('work', 1, 1, 2, 10, 'cd', '1-2:2,.eml', 1)"
+    )
+    vault_db.execute("UPDATE job_items SET state = 'written' WHERE id = 3")
+    vault_db.execute("UPDATE job_items SET state = 'verified', server_sha256 = 'ab' WHERE id = 3")
+    for change, undo in (
+        (
+            "UPDATE job_items SET message = 2 WHERE id = 3",
+            "UPDATE job_items SET message = 1 WHERE id = 3",
+        ),
+        (
+            "UPDATE messages SET sha256 = 'ef' WHERE id = 1",
+            "UPDATE messages SET sha256 = 'ab' WHERE id = 1",
+        ),
+        ("DELETE FROM messages WHERE id = 1", None),
+    ):
+        vault_db.execute(change)
+        with pytest.raises(sqlite3.IntegrityError, match="only once verified, while its vault row"):
+            vault_db.execute("UPDATE job_items SET state = 'deleted' WHERE id = 3")
+        if undo is not None:
+            vault_db.execute(undo)
+    assert vault_db.execute("SELECT state FROM job_items WHERE id = 3").fetchone() == ("verified",)
 
 
 def test_run_refuses_a_writable_session_for_its_archive_steps(

@@ -3,23 +3,26 @@
 --
 -- An archive & delete job's items go pending -> written -> verified -> deleted -> done, or end
 -- failed or skipped (0001's job_items_move_forward keeps them moving forward). The triggers
--- below hold D9's invariant 1 in vault.db itself, whatever the code above it does:
--- - an item reaches deleted only from verified: its vault copy checked against the disk in its
---   own job, before the server command was sent;
--- - an item reaches verified only with the sha256 of the bytes the server sent for it in its own
---   job, and only when its vault row records that same sha256: a row's sha256 alone may be its
---   file's, never compared with the server's bytes, as rebuild-index records it;
+-- below hold the journal's side of D9's invariant 1 in vault.db itself, whatever the code above
+-- it writes. They can't tell where a sha256 came from: that server_sha256 is the sha256 of the
+-- bytes the server sent, fetched in the run that deletes, is the code's to make true
+-- (jobs._DeleteRun._verify), and its tests'. What they hold:
+-- - an item reaches deleted only from verified, and only while its vault row still records its
+--   server_sha256, so a row re-pointed or changed since the check can't be deleted on;
+-- - an item reaches verified only with a server_sha256, and only when its vault row records
+--   that same sha256;
 -- - an item is journaled before it is verified or deleted, never in either state already;
 -- - only an archive & delete job's items are ever verified or deleted, so an archive job,
 --   archive-everything's included (#31), can't record a delete; and a job's kind never
 --   changes;
--- - an item's job, folder, delimiter, UIDVALIDITY and UID never change once journaled, nor the
---   sha256 of the server's bytes once recorded, so a delete always names the message verified,
---   under the UIDVALIDITY it was verified under.
+-- - an item's job, folder, delimiter, UIDVALIDITY and UID never change once journaled, nor its
+--   server_sha256 once recorded, so a delete always names the message verified, under the
+--   UIDVALIDITY it was verified under.
 --
 -- job_items.server_sha256: the sha256 of the bytes the server sent for the message in its job,
--- under the item's UIDVALIDITY: what its vault copy must hold before the delete. NULL until the
--- job has fetched them.
+-- under the item's UIDVALIDITY, as the run that first fetched them recorded it: what its vault
+-- copy must hold before the delete. NULL until the job has fetched them. A later run fetches
+-- them again before any delete, and must get these bytes.
 --
 -- job_items.trash_uidvalidity and trash_uid: where a delete to Trash put the message, as the
 -- server's COPYUID named it, written with the deleted state so that a run resumed after a crash
@@ -35,9 +38,13 @@ ALTER TABLE job_items ADD COLUMN trash_uid INTEGER
 
 CREATE TRIGGER job_items_delete_only_verified
 BEFORE UPDATE OF state ON job_items
-WHEN NEW.state = 'deleted' AND OLD.state IS NOT 'verified'
+WHEN NEW.state = 'deleted' AND (
+    OLD.state IS NOT 'verified'
+    OR NEW.server_sha256 IS NULL
+    OR NEW.server_sha256 IS NOT (SELECT sha256 FROM messages WHERE id = NEW.message)
+)
 BEGIN
-    SELECT RAISE(ABORT, 'a job item is deleted only once verified');
+    SELECT RAISE(ABORT, 'a job item is deleted only once verified, while its vault row records its server_sha256');
 END;
 
 CREATE TRIGGER job_items_verify_against_the_server
