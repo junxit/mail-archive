@@ -247,9 +247,12 @@ class DovecotContractServer:
         Returns:
             Their UIDs, in order, from the server's APPENDUID reply (UIDPLUS, RFC 4315).
         """
-        reply = self._back_door().multiappend(
+        # IMAPClient hands MULTIAPPEND's reply back raw: the status, and the reply's lines.
+        status, lines = self._back_door().multiappend(
             folder, [{"msg": raw, "date": internal_date} for raw in raws]
         )
+        assert status == "OK", f"Dovecot refused the MULTIAPPEND: {status} {lines!r}"
+        reply = b" ".join(line for line in lines if isinstance(line, bytes))
         match = re.search(rb"\[APPENDUID [0-9]+ ([0-9:,]+)\]", reply)
         assert match, f"no APPENDUID in Dovecot's reply: {reply!r}"
         uids: list[int] = []
