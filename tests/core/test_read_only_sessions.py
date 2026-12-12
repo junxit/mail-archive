@@ -145,6 +145,8 @@ WRITABLE = frozenset(
         "plain_delete",
         "change_flags",
         "move_messages",
+        "Remover",  # Archive & delete's delete step, on its writable session (#14).
+        "record_removed",
     }
 )
 
@@ -152,8 +154,18 @@ WRITABLE = frozenset(
 #: Every call of one under src/ has its arguments checked. ``link_by_bytes`` is the step of a
 #: sync after its sweep, with the sweep's session; ``lend`` is ``AccountWatcher``'s, which logs
 #: in with the opener it is given when the watcher has no connection to lend.
+#: ``run_archive_delete`` archives and verifies through its session, which must not write; the
+#: delete step it is handed is the one writer, which only :data:`EXCEPTIONS` admits.
 ENTRIES = frozenset(
-    {"sync_account", "link_by_bytes", "start_archive", "run_archive", "AccountWatcher", "lend"}
+    {
+        "sync_account",
+        "link_by_bytes",
+        "start_archive",
+        "run_archive",
+        "run_archive_delete",
+        "AccountWatcher",
+        "lend",
+    }
 )
 
 #: inspect's functions that hand out every attribute of an object with its name, for a key the
@@ -188,7 +200,18 @@ RULES = {
 
 #: Findings admitted on review, by module, function (``"Class.method"``, or ``""`` for the
 #: module's top level), rule and name, each with the reason it reaches no write.
-EXCEPTIONS: dict[tuple[str, str, str, str], str] = {}
+EXCEPTIONS: dict[tuple[str, str, str, str], str] = {
+    ("cli.py", "_delete_with", "argument", "Remover"): (
+        "archive & delete's delete step (#14): the one writer run_archive_delete is handed, on "
+        "the job's own writable session, which only sends the delete of what the run verified; "
+        "the run's archive and verify steps take the read-only session, as refuse_writable "
+        "checks when it starts"
+    ),
+    ("cli.py", "_delete_with", "argument", "open_writable_session"): (
+        "the writable session the delete step above takes mail off the server through, opened "
+        "for the job alone and logged out at its end (D6)"
+    ),
+}
 
 #: The writes a read-only session must not have.
 WRITES = ("select", "store_flags", "store_labels", "move", "expunge", "append", "why_no_move")
@@ -681,10 +704,10 @@ def test_the_read_only_modules_cant_name_a_writable_session(path: str) -> None:
 def test_the_write_names_are_the_ones_that_exist() -> None:
     """The list above names what is really there, so it can't go stale and pass by accident."""
     from mail_archive import backends
-    from mail_archive.core import imap, imap_adapter, writes
+    from mail_archive.core import clearing, imap, imap_adapter, writes
     from mail_archive.demo import fake_server
 
-    where = (backends, imap, imap_adapter, writes, fake_server)
+    where = (backends, clearing, imap, imap_adapter, writes, fake_server)
     holders = (imap.WritableSession, imap_adapter.WritableImapSession)
     fields = set(backends.Backends.__dataclass_fields__)
     for name in WRITABLE:
@@ -703,6 +726,7 @@ def test_the_entries_are_the_ones_that_exist(src_scan: Scan) -> None:
         "link_by_bytes": links,
         "start_archive": jobs,
         "run_archive": jobs,
+        "run_archive_delete": jobs,
         "AccountWatcher": live,
         "lend": live.AccountWatcher,
     }
@@ -715,6 +739,7 @@ def test_the_entries_are_the_ones_that_exist(src_scan: Scan) -> None:
         ("cli.py", "link_by_bytes"),
         ("cli.py", "start_archive"),
         ("cli.py", "run_archive"),
+        ("cli.py", "run_archive_delete"),
         ("tui/syncing.py", "sync_account"),
         ("tui/syncing.py", "link_by_bytes"),
         ("tui/archiving.py", "run_archive"),
