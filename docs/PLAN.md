@@ -2386,8 +2386,13 @@ The review keeps the rows it counted, each with its folder, UIDVALIDITY and UID
 so (`jobs.still_selected()`): never mail a sync brought in after the review, which a range with
 no end, such as Today or All, would otherwise catch, and nothing of a folder renumbered since
 (D9, invariant 4).
+While a review is made, the first step says "Reviewing…" and takes no picks, so the review is
+of what it shows; `Esc` there cancels it before its login is sent (the login waits out another
+of the account's without sending its own), and a review whose step has closed is dropped. A key
+pressed twice in one read answers a review or the banner once.
 `D` reviews archive & delete of the List's selection, or the message or conversation, or in
-Explorer the groups `e` would take, one account's mail at a time.
+Explorer the groups `e` would take, one account's mail at a time; from the sidebar, or while
+Explorer's tree hides the List, it takes nothing.
 Archive & delete runs as the CLI's does, both sessions from the one account it was journaled
 for. Bulk Delete is a plain delete (D9, invariant 1), in the account's `server_delete` mode as
 archive & delete's, and a journaled job of its own kind, `plain-delete` (invariant 6), under
