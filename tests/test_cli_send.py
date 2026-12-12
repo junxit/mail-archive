@@ -290,6 +290,26 @@ def test_a_sent_message_that_couldnt_be_filed_is_filed_by_retry_never_resent(
     assert len(sent_folder(imap)) == 1
 
 
+def test_sending_one_file_twice_is_refused_while_the_first_is_in_the_outbox(
+    eml: Path,
+    smtp: FakeSmtp,
+    imap: FakeImapServer,
+    no_waiting: list[float],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """The file has no Message-ID, so each run adds another; its bytes still tell that it is
+    the same, so the second send stages nothing and sends nothing (#461)."""
+    write_config(CONFIG.format(undo=0))
+    assert main(["send", str(eml)]) == 0
+    capsys.readouterr()
+    assert main(["send", str(eml)]) == 1
+    err = capsys.readouterr().err
+    assert "the outbox holds this message already (the same file" in err
+    assert "as message 1, filed" in err
+    assert len(smtp.sent) == 1
+    assert len(outbox_files()) == 1
+
+
 def test_a_from_that_is_no_identity_stages_nothing(
     tmp_path: Path, smtp: FakeSmtp, capsys: pytest.CaptureFixture[str]
 ) -> None:

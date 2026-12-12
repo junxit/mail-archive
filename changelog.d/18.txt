@@ -2,6 +2,7 @@
 - Added: `core/send.py` sends over verified SMTP TLS or STARTTLS, and says if a failure is transient, permanent, or may have sent it (#18)
 - Added: the outbox stages each message in `Local/<account>/Outbox/` in the vault before it goes, and keeps it, Bcc and all, once sent (#18)
 - Added: mail is sent only on request, after its undo window, retried before it is handed over; one a crash left sending isn't resent (#18)
+- Added: the outbox refuses a file it holds already, by its Message-ID or, for one without, by its bytes, until the first is discarded (#18)
 - Added: sent mail is added to the account's Sent folder as staged, unless Gmail's own SMTP server sent it; Bcc goes in the envelope only (#18)
 - Added: `mail-archive send FILE`, `outbox list|retry|discard` and `smtp password NAME`; `--demo` records what it sends in a send sink (#18)
 - Added: vault migration 0016 records the outbox, each message's state moving only forward; identities' addresses count as "me" (#18)

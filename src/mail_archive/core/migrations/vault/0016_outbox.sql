@@ -15,7 +15,8 @@
 --             leaves it here: it may have been sent, and nothing sends it again by itself;
 --   failed    it wasn't sent, and waits for the user's Retry or Discard;
 --   sent      the server took it (SMTP 250), recorded before the APPEND to the Sent folder;
---   filed     it is in the Sent folder, or the provider filed it itself, as Gmail does;
+--   filed     it is in the Sent folder, or the provider filed it itself, as Gmail does with
+--             what its own SMTP server sends for a Gmail account;
 --   discarded the user discarded it: its file is in the vault bin.
 --
 -- Down drops the table; the files under Local/<account>/Outbox/ stay, as nothing deletes a vault
@@ -32,6 +33,10 @@ CREATE TABLE outbox (
     file_name TEXT NOT NULL,    -- in Local/<account>/Outbox/cur/, an L<hash> name
     sha256 TEXT NOT NULL,       -- of the bytes staged, in lowercase hex
     size INTEGER NOT NULL,      -- their length
+    -- Of the message as the user gave it, its lines ending CRLF, before a Message-ID or Date was
+    -- added, in lowercase hex: the same file staged again has it, though its added Message-ID
+    -- differs.
+    source_sha256 TEXT NOT NULL,
     message_id TEXT NOT NULL,   -- normalize_message_id() of its Message-ID
     subject TEXT,               -- for lists; untrusted (D20)
     state TEXT NOT NULL DEFAULT 'staged' CHECK (
@@ -51,9 +56,11 @@ CREATE TABLE outbox (
     updated_at INTEGER NOT NULL
 ) STRICT;
 
--- One message for each Message-ID until it is discarded, so the same message is never staged,
--- and sent, twice by mistake.
+-- One message for each Message-ID, and for each file the user gave, until it is discarded, so
+-- the same message is never staged, and sent, twice by mistake: a file without a Message-ID
+-- gets a new one each time it is staged, so only its bytes tell it is the same.
 CREATE UNIQUE INDEX outbox_one_message ON outbox (message_id) WHERE state != 'discarded';
+CREATE UNIQUE INDEX outbox_one_source ON outbox (source_sha256) WHERE state != 'discarded';
 
 CREATE INDEX outbox_by_state ON outbox (state, staged_at);
 
@@ -74,7 +81,8 @@ END;
 
 -- What was staged never changes: the bytes, and who they go from and to.
 CREATE TRIGGER outbox_staged_stays
-BEFORE UPDATE OF account, sender, smtp_server, recipients, file_name, sha256, size, message_id
+BEFORE UPDATE OF account, sender, smtp_server, recipients, file_name, sha256, size, source_sha256,
+    message_id
 ON outbox
 BEGIN
     SELECT RAISE(ABORT, 'a staged message never changes');
@@ -85,5 +93,6 @@ END;
 DROP TRIGGER outbox_staged_stays;
 DROP TRIGGER outbox_moves_forward;
 DROP INDEX outbox_by_state;
+DROP INDEX outbox_one_source;
 DROP INDEX outbox_one_message;
 DROP TABLE outbox;

@@ -1248,8 +1248,10 @@ uv run mail-archive outbox discard 3
 - **Never twice by itself.** A message is recorded as sending before each attempt, and as sent
   once the server says 250. If mail-archive stops, or loses the connection, while the message is
   on its way, it may have been sent: `outbox list` says so, and only
-  `outbox retry <number> --resend` sends it again. The same Message-ID can't be in the outbox
-  twice, so sending one file twice by mistake is refused.
+  `outbox retry <number> --resend` sends it again. The outbox holds a message once, sent or
+  not: sending one file twice by mistake is refused, by its Message-ID, or, for a file without
+  one, which gets a new one each time, by its bytes, unless the first was discarded. To send it
+  again on purpose, change its Message-ID, or, if it has none, any of its text.
 - **Filing.** Once sent, the message is added to the account's Sent folder, the one the server
   marks `\Sent` or one named Sent, as it was staged, Bcc and all, on a connection of its own.
   Gmail files what its own SMTP server (`smtp.gmail.com`) sends for a Gmail account itself, so

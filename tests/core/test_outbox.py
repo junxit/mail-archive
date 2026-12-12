@@ -264,6 +264,25 @@ def test_the_same_message_is_never_staged_twice(vault: Vault, vault_db: sqlite3.
         staged(vault, vault_db)
 
 
+def test_the_same_file_without_a_message_id_is_never_staged_twice(
+    vault: Vault, vault_db: sqlite3.Connection
+) -> None:
+    """Each preparing gives it a new Message-ID, so its bytes tell: the same file, whatever its
+    line breaks, is refused while the first is in the outbox, and staged once that one was
+    discarded (#461)."""
+    raw = b"From: jade@example.com\nTo: bo@example.com\nSubject: Lunch\n\nFriday?\n"
+    first = staged(vault, vault_db, raw)
+    again = prepare(raw, now=NOW)
+    assert again.message_id != outbox_message(vault_db, first).message_id
+    with pytest.raises(OutboxError, match=f"the same file, .* as message {first}, staged"):
+        stage(vault, vault_db, again, IDENTITY, undo_seconds=15, now=NOW)
+    with pytest.raises(OutboxError, match="the same file"):
+        staged(vault, vault_db, raw.replace(b"\n", b"\r\n"))
+    assert len(outbox_messages(vault_db)) == 1
+    discard(vault, vault_db, first, now=NOW)
+    assert stage(vault, vault_db, again, IDENTITY, undo_seconds=15, now=NOW).state is State.STAGED
+
+
 def test_a_message_from_another_address_isnt_the_identitys(
     vault: Vault, vault_db: sqlite3.Connection
 ) -> None:

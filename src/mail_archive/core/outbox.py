@@ -157,6 +157,9 @@ class Prepared:
         message_id: Its Message-ID, normalized.
         subject: Its Subject, decoded, or None. Untrusted (D20).
         added: The header fields :func:`prepare` added, such as ``("Message-ID", "Date")``.
+        source_sha256: The sha256 of the message as it was given, its lines ending CRLF, before
+            anything was added: the same file prepared again has the same, though a Message-ID
+            added to it differs each time.
     """
 
     data: bytes
@@ -165,6 +168,7 @@ class Prepared:
     message_id: str
     subject: str | None
     added: tuple[str, ...]
+    source_sha256: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -288,6 +292,7 @@ def prepare(raw: bytes, *, now: datetime | None = None) -> Prepared:
     if _one(fields, "date") is None:
         moment = (now or _now()).astimezone()
         added.append(f"Date: {email.utils.format_datetime(moment)}".encode())
+    source_sha256 = hashlib.sha256(data).hexdigest()
     data = b"".join(field + b"\r\n" for field in added) + data
     return Prepared(
         data=data,
@@ -296,6 +301,7 @@ def prepare(raw: bytes, *, now: datetime | None = None) -> Prepared:
         message_id=normalized,
         subject=_subject(fields),
         added=tuple(field.split(b":", 1)[0].decode() for field in added),
+        source_sha256=source_sha256,
     )
 
 
@@ -443,7 +449,8 @@ def stage(
 
     Raises:
         OutboxError: If its From isn't the identity's address, or the outbox holds a message
-            with its Message-ID that wasn't discarded.
+            that wasn't discarded with its Message-ID, or from the same file: one without a
+            Message-ID gets a new one each time it is prepared, so its bytes tell.
         VaultError: If the vault is gone, or its outbox's directory can't be used.
         OSError: If the file can't be written.
     """
@@ -460,6 +467,15 @@ def stage(
             f"the outbox holds this message already (its Message-ID {prepared.message_id}), as "
             f"message {found[0]}, {found[1]}"
         )
+    found = vault_db.execute(
+        "SELECT id, state FROM outbox WHERE source_sha256 = ? AND state != 'discarded'",
+        (prepared.source_sha256,),
+    ).fetchone()
+    if found is not None:
+        raise OutboxError(
+            f"the outbox holds this message already (the same file, before a Message-ID was "
+            f"added to it), as message {found[0]}, {found[1]}"
+        )
     moment = now or _now()
     sha256 = hashlib.sha256(prepared.data).hexdigest()
     writer = LocalWriter(vault, identity.account, OUTBOX)
@@ -469,8 +485,8 @@ def stage(
     with transaction(vault_db):
         cursor = vault_db.execute(
             "INSERT INTO outbox (account, sender, smtp_server, recipients, file_name, sha256, "
-            "size, message_id, subject, send_after, staged_at, updated_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "size, source_sha256, message_id, subject, send_after, staged_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 identity.account,
                 identity.email,
@@ -479,6 +495,7 @@ def stage(
                 written.name,
                 sha256,
                 written.size,
+                prepared.source_sha256,
                 prepared.message_id,
                 prepared.subject,
                 _seconds(moment + timedelta(seconds=undo_seconds)),
