@@ -31,8 +31,9 @@ from pathlib import Path
 from typing import Protocol
 
 from mail_archive.autodetect import Lookups
-from mail_archive.config import Account
+from mail_archive.config import Account, SmtpServer
 from mail_archive.core.imap import ImapSession, WritableSession
+from mail_archive.core.send import Failure, SendError, SmtpConnection, SmtpOpener
 
 
 class SessionOpener(Protocol):
@@ -123,6 +124,23 @@ class PasswordStore(Protocol):
         ...
 
 
+def _sends_nothing(server: SmtpServer, *, password: str, timeout: float) -> SmtpConnection:
+    """The SMTP opener of backends built without one, such as a test's: it sends nothing.
+
+    Raises:
+        SendError: Always, before anything is sent.
+    """
+    del password  # Kept in no frame (D16).
+    raise SendError(
+        f"this run can't send mail, so nothing went to {server.host}", Failure.PERMANENT
+    )
+
+
+def _no_smtp_password(server: SmtpServer) -> str:
+    """The SMTP password reader of backends built without one: it reads none, and gives none."""
+    return ""
+
+
 @dataclass(frozen=True, kw_only=True)
 class Backends:
     """What a run works on.
@@ -167,6 +185,13 @@ class Backends:
             run that looks nothing up, as the demo's, which never leaves the machine (D12):
             then neither ``account add`` nor the add-account screen offers it. Only the user
             starts a look-up (D16).
+        open_smtp: Connects to an SMTP server and logs in, to send what the outbox holds (#18,
+            :class:`~mail_archive.core.send.SmtpOpener`): smtplib over verified TLS for a run
+            of your own, and a send sink for the demo's, which records what it is given and
+            sends nothing (D12). Backends built without one, as a test's, send nothing.
+        read_smtp_password: Reads an SMTP server's password, from the keychain under
+            ``smtp:<name>`` or its ``password_cmd`` (#18), raising ``CredentialError`` if it
+            can't be had. The demo's reads none, so nothing reads the keychain.
     """
 
     config_path: Path
@@ -181,3 +206,5 @@ class Backends:
     check_mounts: bool = True
     demo: bool = False
     lookups: Lookups | None = None
+    open_smtp: SmtpOpener = _sends_nothing
+    read_smtp_password: Callable[[SmtpServer], str] = _no_smtp_password

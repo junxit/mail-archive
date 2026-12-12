@@ -1,9 +1,10 @@
 """The config file: where the vault is, the TUI's look, the mail accounts, key overrides, how
-often the TUI syncs, and how long the vault bin keeps what leaves the vault.
+often the TUI syncs, how long the vault bin keeps what leaves the vault, and, for sending (#18),
+the SMTP servers, the identities mail is sent from, and how long the outbox waits to send.
 
 The file is TOML, at ``$XDG_CONFIG_HOME/mail-archive/config.toml``, else
 ``~/.config/mail-archive/config.toml``, on macOS as on Linux (D7). It never holds a secret: each
-account's password is in the OS keychain, or comes from its ``password_cmd``
+account's and SMTP server's password is in the OS keychain, or comes from its ``password_cmd``
 (:mod:`mail_archive.credentials`). New files get mode 0600, and loading a file that other users
 can read or change adds a warning to the result.
 
@@ -88,6 +89,16 @@ TLS_MODES: tuple[TlsMode, ...] = ("implicit", "starttls")
 
 DEFAULT_PORTS: Mapping[TlsMode, int] = {"implicit": 993, "starttls": 143}
 
+#: SMTP's usual ports: 465 for implicit TLS (RFC 8314), and 587 for STARTTLS (RFC 6409).
+SMTP_PORTS: Mapping[TlsMode, int] = {"implicit": 465, "starttls": 587}
+
+#: How many seconds a message waits in the outbox before it is sent, so that it can still be
+#: cancelled, unless ``undo_send_seconds`` says (#18).
+DEFAULT_UNDO_SEND_SECONDS = 15
+
+#: The most seconds ``undo_send_seconds`` may be: five minutes.
+MAX_UNDO_SEND_SECONDS = 300
+
 MAX_ACCOUNT_ID_LENGTH = 64
 RESERVED_ACCOUNT_IDS = frozenset({"imported"})
 
@@ -116,6 +127,9 @@ _SETTINGS = (
     "thread_order",
     "bin_retention_days",
     "mark_read_on_open",
+    "smtp_servers",
+    "identities",
+    "undo_send_seconds",
 )
 
 type ThreadOrder = Literal["oldest", "newest"]
@@ -143,6 +157,9 @@ MAX_BIN_RETENTION_DAYS = 36500
 _REQUIRED_FIELDS = ("id", "email", "host")
 _ACCOUNT_ID = re.compile(r"[a-z0-9][a-z0-9-]*")
 _EMAIL = re.compile(r"[^@\s]+@[^@\s]+")
+# An address mail is sent from or replied to: one a header and SMTP's envelope can carry as it
+# is, with none of the characters that would end it or start another (RFC 5322's specials).
+_SENDER = re.compile(r'[^\s@<>()\[\],;:"\\]+@[^\s@<>()\[\],;:"\\]+')
 _HOST = re.compile(r"[^\s/]+")
 _COLOR = re.compile(r"#[0-9a-fA-F]{6}")
 
@@ -227,6 +244,58 @@ class Account:
 
 
 @dataclass(frozen=True, kw_only=True)
+class SmtpServer:
+    """One SMTP server from the config file, which any number of identities can send through
+    (#18).
+
+    Attributes:
+        name: The server's name, which identities give as their ``smtp_server``. It names the
+            server's keychain item too (:attr:`keychain_user`).
+        host: The SMTP server.
+        port: Its port: 465 with implicit TLS and 587 with STARTTLS, unless the file says.
+        tls: How the connection is encrypted; plain text isn't offered.
+        username: The SMTP login.
+        password_cmd: A command that prints the password, run without a shell. ``None`` means
+            the password is in the OS keychain.
+    """
+
+    name: str
+    host: str
+    port: int
+    tls: TlsMode
+    username: str
+    password_cmd: str | None = None
+
+    @property
+    def keychain_user(self) -> str:
+        """The keychain user its password is saved under: ``smtp:<name>`` (D7)."""
+        return f"smtp:{self.name}"
+
+
+@dataclass(frozen=True, kw_only=True)
+class SenderIdentity:
+    """One identity from the config file: an address mail is sent from (#18).
+
+    Not a message's identity, which :mod:`mail_archive.core.identity` defines.
+
+    Attributes:
+        email: The address: the From header's, and SMTP's envelope sender.
+        name: The display name that goes with it in From, or ``None`` for the address alone.
+        reply_to: Where replies should go, for the Reply-To header, or ``None``.
+        account: The id of the account it belongs to. Its outbox is that account's,
+            ``Local/<account>/Outbox/`` in the vault (D2), and what it sends is added to that
+            account's Sent folder.
+        smtp_server: The name of the SMTP server it sends through.
+    """
+
+    email: str
+    name: str | None = None
+    reply_to: str | None = None
+    account: str
+    smtp_server: str
+
+
+@dataclass(frozen=True, kw_only=True)
 class Config:
     """The settings from the config file, with defaults filled in.
 
@@ -250,6 +319,10 @@ class Config:
         mark_read_on_open: Whether opening a message sets ``\\Seen`` on the server, as other
             mail clients do (D21, #9). On by default; false leaves the server alone, and a
             message read here stays unread there.
+        smtp_servers: The SMTP servers mail is sent through, in file order (#18).
+        identities: The addresses mail is sent from, in file order (#18).
+        undo_send_seconds: How many seconds a message waits in the outbox before it is sent,
+            so that it can still be cancelled: from 0 to 300 (#18).
         warnings: Problems worth telling the user about that don't stop the app.
     """
 
@@ -265,6 +338,9 @@ class Config:
     thread_order: ThreadOrder = "oldest"
     bin_retention_days: int = DEFAULT_BIN_RETENTION_DAYS
     mark_read_on_open: bool = True
+    smtp_servers: tuple[SmtpServer, ...] = ()
+    identities: tuple[SenderIdentity, ...] = ()
+    undo_send_seconds: int = DEFAULT_UNDO_SEND_SECONDS
     warnings: tuple[str, ...] = ()
 
     @property
@@ -274,15 +350,43 @@ class Config:
 
     @property
     def addresses(self) -> frozenset[str]:
-        """My accounts' addresses, which search's ``from:me``, ``to:me`` and ``is:needs-reply``
-        take as me (#12), with the retired accounts' (:meth:`me`). Each account's address, as
-        :func:`~mail_archive.core.identity.normalize_address` writes it; #18 adds each
-        identity's here."""
+        """My addresses, which search's ``from:me``, ``to:me`` and ``is:needs-reply`` take as me
+        (#12), with the retired accounts' (:meth:`me`): each account's address and each
+        identity's (#18), as :func:`~mail_archive.core.identity.normalize_address` writes it."""
+        emails = (
+            *(account.email for account in self.accounts),
+            *(identity.email for identity in self.identities),
+        )
         return frozenset(
             address
-            for address in (normalize_address(account.email) for account in self.accounts)
+            for address in (normalize_address(email) for email in emails)
             if address is not None
         )
+
+    def sender(self, address: str) -> SenderIdentity | None:
+        """Find the identity that sends from an address.
+
+        Args:
+            address: The address, such as a message's From address. Case doesn't matter.
+
+        Returns:
+            The identity, or None if no identity has the address.
+        """
+        wanted = normalize_address(address)
+        return next(
+            (each for each in self.identities if normalize_address(each.email) == wanted), None
+        )
+
+    def smtp_server(self, name: str) -> SmtpServer | None:
+        """Find an SMTP server by its name.
+
+        Args:
+            name: The server's name.
+
+        Returns:
+            The server, or None if the file has none by that name.
+        """
+        return next((server for server in self.smtp_servers if server.name == name), None)
 
     def me(self, retired: Iterable[RetiredAccount]) -> frozenset[str]:
         """Who search's ``from:me``, ``to:me`` and ``is:needs-reply`` take as me: my accounts'
@@ -620,6 +724,139 @@ def make_account(fields: Mapping[str, object]) -> Account:
     )
 
 
+def _check_server_name(value: object) -> str:
+    # It names the server's keychain item, smtp:<name>, and messages show it (D20).
+    text = _string(value)
+    if not _ACCOUNT_ID.fullmatch(text) or len(text) > MAX_ACCOUNT_ID_LENGTH:
+        raise _Invalid(
+            f"{text!r} isn't a valid SMTP server name: use up to {MAX_ACCOUNT_ID_LENGTH} "
+            "lowercase letters, digits and hyphens, starting with a letter or digit"
+        )
+    return text
+
+
+def _check_sender(value: object) -> str:
+    # It goes into a header and into SMTP's envelope as it is, and messages show it (D20).
+    text = _string(value)
+    if not _SENDER.fullmatch(text) or safe_line(text) != text:
+        raise _Invalid(f"{text!r} isn't an email address that mail can be sent from")
+    return text
+
+
+def _check_display_name(value: object) -> str:
+    # A line break in a display name would start another header (D20 too).
+    text = _string(value)
+    if safe_line(text) != text:
+        raise _Invalid(f"{text!r} can't be a display name: it holds a control or format character")
+    return text
+
+
+_SMTP_FIELDS: Mapping[str, Callable[[object], object]] = {
+    "name": _check_server_name,
+    "host": _check_host,
+    "port": _check_port,
+    "tls": _check_tls,
+    "username": _check_username,
+    "password_cmd": _check_password_cmd,
+}
+
+_IDENTITY_FIELDS: Mapping[str, Callable[[object], object]] = {
+    "email": _check_sender,
+    "name": _check_display_name,
+    "reply_to": _check_sender,
+    "account": _string,
+    "smtp_server": _string,
+}
+
+#: Why ``password`` isn't a key of an SMTP server: the file never holds a secret (D7).
+_NO_PASSWORDS_HERE = (
+    "passwords never go in the config file: save this one in the keychain with "
+    "mail-archive smtp password NAME, or give a password_cmd"
+)
+
+
+def _checked(
+    fields: Mapping[str, object],
+    checks: Mapping[str, Callable[[object], object]],
+    required: tuple[str, ...],
+    what: str,
+) -> dict[str, object]:
+    """Check a table's fields: that each is known and valid, and that none required is missing.
+
+    Raises:
+        FieldError: If a field is unknown, missing or invalid.
+    """
+    for name in fields:
+        if name not in checks:
+            raise FieldError(name, f"unknown key; {what} can have {', '.join(checks)}")
+    for name in required:
+        if name not in fields:
+            raise FieldError(name, "missing, and required")
+    checked: dict[str, object] = {}
+    for name, value in fields.items():
+        try:
+            checked[name] = checks[name](value)
+        except _Invalid as error:
+            raise FieldError(name, str(error)) from None
+    return checked
+
+
+def make_smtp_server(fields: Mapping[str, object]) -> SmtpServer:
+    """Build an SMTP server from its fields, checking each one and filling in the defaults.
+
+    ``name``, ``host`` and ``username`` are required. ``tls`` defaults to ``"implicit"``, and
+    ``port`` to 465 (587 with STARTTLS). Without a ``password_cmd``, the password is in the
+    keychain, under the user ``smtp:<name>``. A ``password`` key is refused: passwords never go
+    in the file (D7).
+
+    Args:
+        fields: Field names and values, as in an ``[[smtp_servers]]`` table.
+
+    Returns:
+        The server.
+
+    Raises:
+        FieldError: If a field is unknown, missing or invalid.
+    """
+    if "password" in fields:
+        raise FieldError("password", _NO_PASSWORDS_HERE)
+    checked = _checked(fields, _SMTP_FIELDS, ("name", "host", "username"), "an SMTP server")
+    tls = checked.get("tls", "implicit")
+    return SmtpServer(
+        name=checked["name"],
+        host=checked["host"],
+        port=checked.get("port", SMTP_PORTS[tls]),
+        tls=tls,
+        username=checked["username"],
+        password_cmd=checked.get("password_cmd"),
+    )
+
+
+def make_identity(fields: Mapping[str, object]) -> SenderIdentity:
+    """Build an identity from its fields, checking each one.
+
+    ``email``, ``account`` and ``smtp_server`` are required; ``name`` and ``reply_to`` are not.
+    Whether the account and the server exist is the config's to check (:func:`load_config`).
+
+    Args:
+        fields: Field names and values, as in an ``[[identities]]`` table.
+
+    Returns:
+        The identity.
+
+    Raises:
+        FieldError: If a field is unknown, missing or invalid.
+    """
+    checked = _checked(fields, _IDENTITY_FIELDS, ("email", "account", "smtp_server"), "an identity")
+    return SenderIdentity(
+        email=checked["email"],
+        name=checked.get("name"),
+        reply_to=checked.get("reply_to"),
+        account=checked["account"],
+        smtp_server=checked["smtp_server"],
+    )
+
+
 def load_config(
     path: Path, *, default_vault: Path, required: bool = False, check_vault: bool = True
 ) -> Config:
@@ -865,7 +1102,9 @@ def remove_account(
     which loading refuses, as one added while the vault's drive wasn't connected, never
     archived any mail: it is taken out, and the retirement stays as it was recorded. The
     vault's lock is held meanwhile, so an archive under way can't write the account's first
-    records between the check and the save.
+    records between the check and the save. The identities that send from the account are
+    removed with it, since the file can't name an account it doesn't list (#18); the SMTP
+    servers stay.
 
     Args:
         account_id: The id of the account to remove.
@@ -896,6 +1135,9 @@ def remove_account(
     if index is None:
         raise ConfigError(path, "accounts", f"there's no account with the id {account_id!r}")
     removed = config.accounts[index]
+    # The identities that send from it go with it, as the file can't name an account it doesn't
+    # list (#18). An SMTP server they used stays, for any other identity to share.
+    linked = [n for n, identity in enumerate(config.identities) if identity.account == account_id]
     try:
         with hold_vault_lock(config.vault, lock_dir):
             # Retired before the file is saved, so the id is never both unlisted and not retired.
@@ -913,7 +1155,9 @@ def remove_account(
                 # Else the id is retired for another account, whose mail the vault keeps under
                 # it: this entry, which loading refuses, never archived any, so it goes, and
                 # the record stays as it is.
-            _remove_account_entry(document, index)
+            _remove_entry(document, "accounts", index)
+            for number in reversed(linked):
+                _remove_entry(document, "identities", number)
             expected = dict(before)
             if "accounts" in document:
                 expected["accounts"] = [
@@ -922,6 +1166,12 @@ def remove_account(
                 ]
             else:
                 del expected["accounts"]
+            if linked and "identities" in document:  # Kept, if only as identities = [].
+                expected["identities"] = [
+                    table for n, table in enumerate(before["identities"]) if n not in linked
+                ]
+            elif linked:
+                del expected["identities"]
             _save(document, path, expected, existed, default_vault=default_vault)
     except (VaultError, VaultBusy) as error:
         raise ConfigError(path, "vault", f"can't remove account {account_id!r}: {error}") from None
@@ -932,6 +1182,8 @@ def remove_account(
             f"{config.vault / DB_FILE} can't be read or written: {error}{records_advice(error)}",
         ) from None
     logger.info("removed account %s (%s) from %s", removed.id, removed.email, path)
+    if linked:
+        logger.info("removed %d identities that sent from account %s", len(linked), removed.id)
     return removed, retired
 
 
@@ -1060,12 +1312,19 @@ def _from_data(
     for key in data:
         if key not in _SETTINGS:
             raise ConfigError(path, key, f"unknown key; the file can have {', '.join(_SETTINGS)}")
+    accounts = _accounts(data.get("accounts", []), path)
+    smtp_servers = _smtp_servers(data.get("smtp_servers", []), path)
     return Config(
         path=path,
         vault=_vault(data.get("vault"), path, default_vault=default_vault, required=required),
         theme=_choice(data.get("theme", THEMES[0]), path, "theme"),
         glyphs=_choice(data.get("glyphs", GLYPH_SETS[0]), path, "glyphs"),
-        accounts=_accounts(data.get("accounts", []), path),
+        accounts=accounts,
+        smtp_servers=smtp_servers,
+        identities=_identities(data.get("identities", []), path, accounts, smtp_servers),
+        undo_send_seconds=_undo_send_seconds(
+            data.get("undo_send_seconds", DEFAULT_UNDO_SEND_SECONDS), path
+        ),
         keys=_keys(data.get("keys", {}), path),
         prefer_html=_prefer_html(data.get("prefer_html", False), path),
         body_cache_mb=_body_cache_mb(data.get("body_cache_mb", DEFAULT_BODY_CACHE_MB), path),
@@ -1156,6 +1415,84 @@ def _accounts(value: object, path: Path) -> tuple[Account, ...]:
         first_index[account.id] = index
         accounts.append(account)
     return tuple(accounts)
+
+
+def _tables(value: object, path: Path, key: str) -> list[dict[str, object]]:
+    """Check that a setting is an array of tables, as ``[[key]]`` writes one."""
+    if not isinstance(value, list):
+        raise ConfigError(path, key, f"must be [[{key}]] tables, not {_kind(value)}")
+    for index, table in enumerate(value):
+        if not isinstance(table, dict):
+            raise ConfigError(path, f"{key}[{index}]", f"must be a table, not {_kind(table)}")
+    return value
+
+
+def _smtp_servers(value: object, path: Path) -> tuple[SmtpServer, ...]:
+    servers: list[SmtpServer] = []
+    first_index: dict[str, int] = {}
+    for index, table in enumerate(_tables(value, path, "smtp_servers")):
+        key = f"smtp_servers[{index}]"
+        try:
+            server = make_smtp_server(table)
+        except FieldError as error:
+            raise ConfigError(path, f"{key}.{error.field}", error.problem) from None
+        if server.name in first_index:
+            raise ConfigError(
+                path,
+                f"{key}.name",
+                f"{server.name!r} is already the name of smtp_servers[{first_index[server.name]}]",
+            )
+        first_index[server.name] = index
+        servers.append(server)
+    return tuple(servers)
+
+
+def _identities(
+    value: object, path: Path, accounts: tuple[Account, ...], servers: tuple[SmtpServer, ...]
+) -> tuple[SenderIdentity, ...]:
+    account_ids = {account.id for account in accounts}
+    server_names = {server.name for server in servers}
+    identities: list[SenderIdentity] = []
+    first_index: dict[str | None, int] = {}
+    for index, table in enumerate(_tables(value, path, "identities")):
+        key = f"identities[{index}]"
+        try:
+            identity = make_identity(table)
+        except FieldError as error:
+            raise ConfigError(path, f"{key}.{error.field}", error.problem) from None
+        if identity.account not in account_ids:
+            raise ConfigError(
+                path, f"{key}.account", f"there's no account with the id {identity.account!r}"
+            )
+        if identity.smtp_server not in server_names:
+            raise ConfigError(
+                path,
+                f"{key}.smtp_server",
+                f"there's no SMTP server named {identity.smtp_server!r} under [[smtp_servers]]",
+            )
+        # One identity an address, so that a message's From names the one that sends it.
+        address = normalize_address(identity.email)
+        if address in first_index:
+            raise ConfigError(
+                path,
+                f"{key}.email",
+                f"{identity.email!r} is already the address of identities[{first_index[address]}]",
+            )
+        first_index[address] = index
+        identities.append(identity)
+    return tuple(identities)
+
+
+def _undo_send_seconds(value: object, path: Path) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ConfigError(path, "undo_send_seconds", f"must be a whole number, not {_kind(value)}")
+    if not 0 <= value <= MAX_UNDO_SEND_SECONDS:
+        raise ConfigError(
+            path,
+            "undo_send_seconds",
+            f"must be from 0 to {MAX_UNDO_SEND_SECONDS} seconds, not {value:,}",
+        )
+    return value
 
 
 def _keys(value: object, path: Path) -> dict[str, str]:
@@ -1291,7 +1628,10 @@ def _pop_trailing(
 
 
 def _ends_with_blank_line(item: Item | None) -> bool:
-    """Say whether a top-level item, as rendered, ends with a blank line."""
+    """Say whether a top-level item, as rendered, ends with a blank line: an array of tables,
+    such as the ``[[smtp_servers]]`` before the identities, by its last table's."""
+    if isinstance(item, AoT):
+        item = item[-1] if len(item) else None
     if isinstance(item, Table):
         body = item.value.body
         return bool(body) and isinstance(body[-1][1], Whitespace)
@@ -1329,9 +1669,10 @@ def _append_account(document: TOMLDocument, fields: Mapping[str, object]) -> Non
         accounts.append(dict(fields))
 
 
-def _remove_account_entry(document: TOMLDocument, index: int) -> None:
-    """Remove an account's header, keys and the comments between them, and nothing else."""
-    accounts = document["accounts"]
+def _remove_entry(document: TOMLDocument, key: str, index: int) -> None:
+    """Remove an entry of an array of tables, such as an account (``key`` is ``"accounts"``) or
+    an identity: its header, keys and the comments between them, and nothing else."""
+    accounts = document[key]
     if not isinstance(accounts, AoT):  # accounts = [{...}, ...], whose line may have a comment
         del accounts[index]
         return
@@ -1361,7 +1702,7 @@ def _remove_account_entry(document: TOMLDocument, index: int) -> None:
         following = next(later, None)
         if isinstance(following, AoT):
             following = following[0]
-        del document["accounts"]
+        del document[key]
     if following is not None:
         following.trivia.indent = (
             "".join(item.as_string() for item in lines) + following.trivia.indent
@@ -1370,4 +1711,6 @@ def _remove_account_entry(document: TOMLDocument, index: int) -> None:
         for item in lines:
             document.append(None, item)
     else:  # Nothing follows: drop the blank lines that separated it from what came before.
+        if isinstance(before, AoT) and len(before):
+            before = before[-1]  # Its last table holds them.
         _pop_trailing(before.value if isinstance(before, Table) else document, (Whitespace,))

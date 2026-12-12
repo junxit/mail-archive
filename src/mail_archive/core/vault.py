@@ -771,11 +771,12 @@ def archived_accounts(
 ) -> frozenset[str]:
     """List the accounts whose mail the vault holds, reading ``vault.db`` without changing it.
 
-    An account's mail is there when ``vault.db`` records a file or a job of it (a job is
-    journaled before its first file is written, D9 invariant 6), or when its directory under
-    ``Maildir/`` holds anything, as files a crash left before their rows do. The config file
-    must keep listing such an account, unless it is retired, since an account id names the
-    account's directories in the vault and so can't change (D7).
+    An account's mail is there when ``vault.db`` records a file, a job or an outbox message of
+    it (a job is journaled before its first file is written, D9 invariant 6; the outbox, #18,
+    keeps the mail its identities sent or were to send), or when its directory under
+    ``Maildir/`` or ``Local/`` holds anything, as files a crash left before their rows do. The
+    config file must keep listing such an account, unless it is retired, since an account id
+    names the account's directories in the vault and so can't change (D7).
 
     Args:
         root: The vault's directory, from the config file.
@@ -798,8 +799,12 @@ def archived_accounts(
         _check_records_readable(root, check_mounts=check_mounts)
     rows = _query(root, "SELECT account FROM messages UNION SELECT account FROM jobs")
     held = {account for (account,) in rows}
+    # Nothing migrates vault.db here, so it may be one made before vault migration 0017.
+    if _query(root, "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'outbox'"):
+        held |= {account for (account,) in _query(root, "SELECT DISTINCT account FROM outbox")}
     if (root / MARKER).is_file():  # Only a vault's directories are an account's.
         held |= _account_directories(root / MAILDIR)
+        held |= _account_directories(root / LOCAL)  # Local/Imported/ is no account's id.
     return frozenset(held)
 
 
@@ -830,13 +835,14 @@ def vault_accounts(root: Path) -> tuple[frozenset[str], dict[str, RetiredAccount
 
 
 def _account_directories(maildir: Path) -> set[str]:
-    """List the account directories under ``Maildir/`` that hold anything.
+    """List the account directories under ``Maildir/``, or ``Local/``, that hold anything.
 
     Args:
-        maildir: The vault's ``Maildir/``.
+        maildir: The vault's ``Maildir/`` or ``Local/``.
 
     Returns:
-        Their names, each an account id; none when ``Maildir/`` isn't there.
+        Their names, each an account id; none when the directory isn't there. A name that
+        can't be an account id, as ``Local/Imported/``, isn't one.
     """
     try:
         entries = list(os.scandir(maildir))

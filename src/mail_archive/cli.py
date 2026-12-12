@@ -7,7 +7,10 @@ failed; for ``export``, that a vault file couldn't be read; for
 ``doctor``, that it found a problem; for ``rebuild-index``, that it left a file out, a
 record's file is missing or changed, or the vault holds mail of an id the config neither lists
 nor has retired; and for ``bin purge``, that an entry due couldn't be deleted. ``search``
-exits 0 whether or not anything matches, and 2 when the query can't be read. A ``--demo`` run
+exits 0 whether or not anything matches, and 2 when the query can't be read. ``send`` and
+``outbox retry`` exit 2 when a message was sent but not filed, and 1 when it wasn't sent, or
+may have been, Ctrl-C after the countdown included; ``send`` exits 130 only when Ctrl-C
+cancelled the message during it (#18). A ``--demo`` run
 that SIGTERM or SIGHUP stops ends by that signal once its demo is removed, as it would without
 the demo, so a shell reports 143 or 129; so does the TUI, demo or not, once it has restored the
 terminal.
@@ -47,6 +50,11 @@ Typical usage example:
     mail-archive bin list            # what was removed from the vault, oldest first
     mail-archive bin restore 12
     mail-archive bin purge --older-than 7
+    mail-archive smtp password work  # an SMTP server's password, saved in the keychain
+    mail-archive send ~/Desktop/lunch.eml    # through the outbox, after the undo window
+    mail-archive outbox list
+    mail-archive outbox retry 3
+    mail-archive outbox discard 3
 """
 
 import argparse
@@ -65,6 +73,7 @@ from contextlib import closing
 from datetime import UTC, date, datetime, time, timedelta
 from functools import partial
 from pathlib import Path
+from time import sleep
 from typing import Literal, TextIO
 
 from mail_archive import __version__
@@ -79,6 +88,7 @@ from mail_archive.config import (
     Config,
     ConfigError,
     FieldError,
+    SmtpServer,
     add_account,
     check_account_field,
     config_path,
@@ -153,6 +163,22 @@ from mail_archive.core.listing import (
 )
 from mail_archive.core.logs import configure_logging
 from mail_archive.core.mime import read_document
+from mail_archive.core.outbox import (
+    OutboxError,
+    OutboxMessage,
+    State,
+    discard,
+    file_sent,
+    forget_lock,
+    is_held,
+    note_problem,
+    outbox_lock,
+    outbox_message,
+    outbox_messages,
+    prepare,
+    send_staged,
+    stage,
+)
 from mail_archive.core.search import (
     BodyText,
     Hit,
@@ -163,6 +189,7 @@ from mail_archive.core.search import (
     parse_query,
     search,
 )
+from mail_archive.core.send import connect_smtp
 from mail_archive.core.state import (
     BACKUP_GLYPH,
     GLYPHS,
@@ -205,7 +232,7 @@ from mail_archive.core.vault import (
 )
 from mail_archive.core.views import views
 from mail_archive.core.writes import flags_for_vault, owe_renames, renames_owed
-from mail_archive.credentials import CredentialError, Keychain, get_password
+from mail_archive.credentials import CredentialError, Keychain, get_password, get_smtp_password
 from mail_archive.demo import (
     DEFAULT_SEED,
     DEFAULT_SIZE,
@@ -691,7 +718,111 @@ def build_parser() -> argparse.ArgumentParser:
         help="purge the entries removed at least D days ago (default: bin_retention_days)",
     )
     bin_purge.set_defaults(handler=_bin_purge)
+    _add_sending(commands)
     return parser
+
+
+def _add_sending(commands: argparse._SubParsersAction) -> None:
+    """Add the commands that send mail (#18): send, outbox and smtp."""
+    sending = commands.add_parser(
+        "send",
+        help="send an .eml file through the outbox",
+        description=(
+            "Send a message from an .eml file. Its From must be the address of an identity in "
+            "the config file, which names the SMTP server and the account. The message is "
+            "staged in the account's outbox in the vault first, Local/<account>/Outbox/, with a "
+            "Message-ID and a Date added if it has none; after undo_send_seconds (15 by "
+            "default) it is sent, unless Ctrl-C cancels it first, and then added to the "
+            "account's Sent folder, which Gmail does itself when its own SMTP server sent it. "
+            "Bcc recipients get it, but no Bcc "
+            "field goes out; the Sent copy and the vault's keep it. Exits 0 once the message is "
+            "sent and filed; 1 if it wasn't sent, or may have been, as when the connection was "
+            "lost or Ctrl-C stopped it while it was on its way (the message says which); 2 if it "
+            "was sent but not added to the Sent folder; and 130 if Ctrl-C cancelled it during "
+            "the countdown."
+        ),
+    )
+    sending.add_argument("file", type=Path, help="the message, as an .eml file")
+    sending.set_defaults(handler=_send)
+
+    outbox = commands.add_parser(
+        "outbox",
+        help="list, retry or discard what the outbox holds",
+        description=(
+            "The outbox holds every message mail-archive was asked to send, in the vault, "
+            "Local/<account>/Outbox/. Nothing in it is sent unless you say so: a message that "
+            "failed, or that a run stopped before sending, waits for retry or discard."
+        ),
+    )
+    outbox_actions = outbox.add_subparsers(
+        dest="action", metavar="ACTION", title="actions", required=True
+    )
+    outbox_list = outbox_actions.add_parser(
+        "list",
+        help="list the messages that weren't sent, or weren't filed",
+        description=(
+            "List the outbox's messages that wait for something, oldest first: each one's "
+            "number, state, when it was staged, who it is to, its subject, and what to do with "
+            "it. --all lists the sent and discarded ones too. Nothing changes."
+        ),
+    )
+    outbox_list.add_argument(
+        "--all", action="store_true", help="list the sent and discarded messages too"
+    )
+    outbox_list.set_defaults(handler=_outbox_list)
+    outbox_retry = outbox_actions.add_parser(
+        "retry",
+        help="send a message that wasn't sent, or file one that was",
+        description=(
+            "Do what a message of the outbox still needs, at once: send one that failed or "
+            "wasn't sent, then add it to the Sent folder; or add a sent one to the Sent folder. "
+            "A message left sending, which may have been sent, is sent again only with --resend. "
+            "Exits as send does: 0 once it is sent and filed, 1 if it wasn't sent, or may have "
+            "been, and 2 if it was sent but not added to the Sent folder."
+        ),
+    )
+    outbox_retry.add_argument(
+        "id", type=_message_number, help="the message's number, as list shows it"
+    )
+    outbox_retry.add_argument(
+        "--resend",
+        action="store_true",
+        help="send a message that may have been sent already, as mail-archive stopped while it "
+        "was on its way",
+    )
+    outbox_retry.set_defaults(handler=_outbox_retry)
+    outbox_discard = outbox_actions.add_parser(
+        "discard",
+        help="cancel a message that wasn't sent: its file goes to the vault bin",
+        description=(
+            "Discard a message of the outbox that wasn't sent, or may not have been: it won't "
+            "be sent, and its file moves to the vault bin, as anything leaving the vault does."
+        ),
+    )
+    outbox_discard.add_argument(
+        "id", type=_message_number, help="the message's number, as list shows it"
+    )
+    outbox_discard.set_defaults(handler=_outbox_discard)
+
+    smtp = commands.add_parser(
+        "smtp",
+        help="save an SMTP server's password",
+        description="The SMTP servers in the config file, under [[smtp_servers]].",
+    )
+    smtp_actions = smtp.add_subparsers(
+        dest="action", metavar="ACTION", title="actions", required=True
+    )
+    smtp_password = smtp_actions.add_parser(
+        "password",
+        help="save an SMTP server's password in the keychain",
+        description=(
+            "Ask for an SMTP server's password, hidden, and save it in the keychain, under the "
+            "user smtp:NAME, replacing any saved before. A server with a password_cmd doesn't "
+            "need one."
+        ),
+    )
+    smtp_password.add_argument("name", help="the server's name, as [[smtp_servers]] gives it")
+    smtp_password.set_defaults(handler=_smtp_password)
 
 
 _DAY = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
@@ -723,6 +854,13 @@ def _job_id(text: str) -> int:
     """Read a job's id, as ``jobs`` shows it."""
     if not text.isascii() or not text.isdigit() or int(text) < 1:
         raise argparse.ArgumentTypeError(f"{text!r} isn't a job id, such as 3")
+    return int(text)
+
+
+def _message_number(text: str) -> int:
+    """Read an outbox message's number, as ``outbox list`` shows it (#18)."""
+    if not text.isascii() or not text.isdigit() or int(text) < 1:
+        raise argparse.ArgumentTypeError(f"{text!r} isn't a message number, such as 3")
     return int(text)
 
 
@@ -861,7 +999,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     except _UsageError as error:
         print(f"mail-archive: error: {error}", file=sys.stderr)
         return 2
-    except (VaultError, VaultBusy, BinError, ExchangeError) as error:
+    except (VaultError, VaultBusy, BinError, ExchangeError, OutboxError) as error:
         print(f"mail-archive: error: {safe_line(str(error))}", file=sys.stderr)
         return 1
     except (ConfigError, CredentialError, OSError, DemoBuildError) as error:
@@ -912,6 +1050,8 @@ def _backends(args: argparse.Namespace) -> Iterator[Backends]:
             describe_server=describe_server,
             passwords=Keychain(),
             lookups=Internet(),
+            open_smtp=connect_smtp,
+            read_smtp_password=get_smtp_password,
         )
         configure_logging(backends.data_dir, verbose=args.verbose)
         try:
@@ -1078,7 +1218,8 @@ def _account_list(args: argparse.Namespace, backends: Backends) -> int:
 def _account_remove(args: argparse.Namespace, backends: Backends) -> int:
     path = backends.config_path
     config = _load(backends, check_vault=False)
-    # Retires its id if the vault holds its mail (D7).
+    senders = [identity.email for identity in config.identities if identity.account == args.id]
+    # Retires its id if the vault holds its mail (D7), and removes its identities (#18).
     account, retired = remove_account(
         args.id,
         path,
@@ -1087,6 +1228,8 @@ def _account_remove(args: argparse.Namespace, backends: Backends) -> int:
         required=backends.config_required,
     )
     print(f"Removed account {account.id!r} from {path}.")
+    if senders:
+        print(f"Removed the identities that sent from it too: {', '.join(senders)}.")
     if account.password_cmd is None:
         where = backends.passwords.where
         if backends.passwords.delete(account.id):
@@ -1108,7 +1251,38 @@ def _account_remove(args: argparse.Namespace, backends: Backends) -> int:
                 "archived any."
             )
         )
+    _warn_of_waiting_mail(backends, config, account.id)
     return 0
+
+
+def _warn_of_waiting_mail(backends: Backends, config: Config, account_id: str) -> None:
+    """Warn that a removed account's outbox holds mail that wasn't sent or filed (#18), which
+    nothing can send or file until the account is added again."""
+    try:
+        if not (config.vault / MARKER).is_file():
+            return
+        vault = open_vault(config.vault, check_mounts=backends.check_mounts)
+        with _vault_db(vault) as vault_db:
+            waiting = [
+                each
+                for each in outbox_messages(vault_db, tuple(_STATE_ACTIONS))
+                if each.account == account_id
+            ]
+    except (VaultError, sqlite3.Error, DatabaseError, OSError) as error:
+        print(
+            f"mail-archive: warning: couldn't read its outbox: {safe_line(str(error))}",
+            file=sys.stderr,
+        )
+        return
+    if waiting:
+        numbers = ", ".join(str(each.id) for each in waiting)
+        print(
+            f"mail-archive: warning: its outbox holds {_count(len(waiting), 'message')} not sent "
+            f"or not filed yet (number {numbers}), which can't be sent or filed without the "
+            "account: add it again for that, or discard what wasn't sent with mail-archive "
+            "outbox discard.",
+            file=sys.stderr,
+        )
 
 
 def open_session(account: Account, *, password: str | None = None) -> ImapSession:
@@ -3187,6 +3361,386 @@ def _bin_purge(args: argparse.Namespace, backends: Backends) -> int:
         nothing = "Nothing else to purge" if report.finished else "Nothing to purge"
         print(f"{nothing}: the vault bin {held}.")
     return 2 if report.failed or report.unflushed else 0
+
+
+# --- Sending (#18) ---------------------------------------------------------------------------
+
+
+def _send(args: argparse.Namespace, backends: Backends) -> int:
+    config = _load(backends)
+    path = args.file.expanduser()
+    prepared = prepare(path.read_bytes())
+    identity = config.sender(prepared.sender)
+    if identity is None:
+        # Exits 1, as a message that wasn't sent does; 2 says it was sent but not filed.
+        raise OutboxError(
+            f"{path}: its From, {prepared.sender}, isn't the address of any identity in the "
+            "config file, so nothing was staged or sent; add one under [[identities]]"
+        )
+    server, account = _sender_parts(config, identity.smtp_server, identity.account)
+    # Read before anything is staged, so that a password that can't be had stages nothing.
+    password = backends.read_smtp_password(server)
+    vault = open_vault(config.vault, create=True, check_mounts=backends.check_mounts)
+    lock_dir = backends.data_dir / LOCK_DIR
+    with contextlib.ExitStack() as held, _vault_db(vault) as vault_db:
+        with vault_lock(lock_dir, vault):
+            message = stage(
+                vault, vault_db, prepared, identity, undo_seconds=config.undo_send_seconds
+            )
+            # Held from here to the end, so that no other run sends it meanwhile, and so that a
+            # run killed during its undo window leaves it free, ready to retry or discard.
+            held.enter_context(outbox_lock(lock_dir, vault, message.id))
+        print(
+            safe_line(
+                f"Staged message {message.id} in the outbox, {vault.root / message.path}: "
+                f"from {message.sender} to {_count(len(message.recipients), 'recipient')}, "
+                f'"{message.subject or "(no subject)"}".'
+            )
+        )
+        if prepared.added:
+            them = "them" if len(prepared.added) > 1 else "one"
+            print(f"  It had no {' or '.join(prepared.added)}: the staged copy has {them} now.")
+        if not _count_down(config.undo_send_seconds):
+            print(
+                f"Cancelled: message {message.id} wasn't sent, and waits in the outbox. "
+                f"mail-archive outbox retry {message.id} sends it; mail-archive outbox discard "
+                f"{message.id} discards it.",
+                file=sys.stderr,
+            )
+            return 130
+        return _deliver(
+            backends, vault, vault_db, message, server, account, password, lock_dir=lock_dir
+        )
+
+
+def _sender_parts(config: Config, server_name: str, account_id: str) -> tuple[SmtpServer, Account]:
+    """Find the SMTP server and the account a message goes through and is filed in.
+
+    Raises:
+        ConfigError: If the config file no longer has either, as for a message staged before
+            the file changed.
+    """
+    server = config.smtp_server(server_name)
+    if server is None:
+        raise ConfigError(config.path, "smtp_servers", f"there's no SMTP server {server_name!r}")
+    account = next((each for each in config.accounts if each.id == account_id), None)
+    if account is None:
+        raise ConfigError(config.path, "accounts", f"there's no account with the id {account_id!r}")
+    return server, account
+
+
+def _count_down(seconds: int) -> bool:
+    """Wait out the undo window, saying how long is left, unless Ctrl-C cancels it.
+
+    Returns:
+        True once the window is over; False if Ctrl-C cancelled it.
+    """
+    if seconds <= 0:
+        return True
+    live = sys.stderr.isatty()
+    try:
+        for left in range(seconds, 0, -1):
+            if live or left == seconds:
+                ending = "\r" if live else "\n"
+                print(f"Sending in {left} s; Ctrl-C cancels it. ", end=ending, file=sys.stderr)
+            sleep(1)
+    except KeyboardInterrupt:
+        if live:
+            print(file=sys.stderr)
+        return False
+    if live:
+        print(file=sys.stderr)
+    return True
+
+
+def _deliver(
+    backends: Backends,
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+    message: OutboxMessage,
+    server: SmtpServer,
+    account: Account,
+    password: str,
+    *,
+    lock_dir: Path,
+    resend: bool = False,
+) -> int:
+    """Send a message the user asked to send, then file it, while holding its lock.
+
+    Ctrl-C while it is sent or filed stops the run with what the outbox recorded said, and its
+    code: a message left sending may have been sent, as one whose connection was lost may.
+
+    Returns:
+        The exit code: 0 once it is sent and filed, 2 if it was sent but not filed, and 1 if it
+        wasn't sent, or may have been.
+    """
+
+    def waiting(failed: OutboxMessage, seconds: float) -> None:
+        print(
+            f"  Not sent yet: {safe_line(failed.error or '')}. Trying again in {seconds:g} s.",
+            file=sys.stderr,
+        )
+
+    connect = partial(backends.open_smtp, server, password=password)
+    del password  # Kept only by connect, for the call that needs it.
+    interrupted = False
+    try:
+        message = send_staged(
+            vault,
+            vault_db,
+            message.id,
+            connect=connect,
+            resend=resend,
+            sleep=sleep,
+            waiting=waiting,
+        )
+    except KeyboardInterrupt:
+        interrupted = True  # After the countdown: what it left is as recorded.
+        message = outbox_message(vault_db, message.id)
+    finally:
+        del connect
+    number = message.id
+    error = safe_line(message.error or "")
+    if message.state is State.SENDING:
+        why = "Ctrl-C stopped mail-archive while it was on its way" if interrupted else error
+        print(
+            f"mail-archive: error: message {number} may have been sent: {why}. Check with a "
+            f"recipient, or in your Sent folder; mail-archive outbox retry {number} --resend "
+            f"sends it again, and mail-archive outbox discard {number} discards it.",
+            file=sys.stderr,
+        )
+        return 1
+    if message.state is not State.SENT:
+        if interrupted:
+            error = f"{error}; Ctrl-C stopped mail-archive" if error else "Ctrl-C stopped it"
+        print(
+            f"mail-archive: error: message {number} wasn't sent: {error}. It waits in the "
+            f"outbox: mail-archive outbox retry {number} tries again, and mail-archive outbox "
+            f"discard {number} discards it.",
+            file=sys.stderr,
+        )
+        return 1
+    print(f"Sent message {number}: the server said {safe_line(message.reply or '')!r}.")
+    if interrupted:  # The server took it just before Ctrl-C.
+        note_problem(vault_db, number, _STOPPED_BEFORE_FILING)
+        return _not_filed(number, _STOPPED_BEFORE_FILING)
+    return _file(backends, vault, vault_db, number, account, server, lock_dir=lock_dir)
+
+
+#: Why a sent message wasn't filed when Ctrl-C stopped the run first.
+_STOPPED_BEFORE_FILING = "Ctrl-C stopped mail-archive before it was added to the Sent folder"
+
+
+def _file(
+    backends: Backends,
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+    number: int,
+    account: Account,
+    server: SmtpServer,
+    *,
+    lock_dir: Path,
+) -> int:
+    """Add a sent message to its account's Sent folder, on a writable connection of its own
+    that logs out at the end (D6), unless Gmail files it itself, as it does with what its own
+    SMTP server sends for a Gmail account.
+
+    Returns:
+        The exit code: 0 once it is filed, and 2 if it couldn't be, Ctrl-C having stopped it
+        first included.
+    """
+    try:
+        password = backends.read_password(account)
+        with backends.open_writable_session(account, password=password) as session:
+            del password  # Keep it out of tracebacks that show local variables.
+            message = file_sent(vault, vault_db, number, session, smtp_host=server.host)
+    except (ImapError, CredentialError) as error:
+        problem = f"couldn't add it to the Sent folder: {error}"
+        note_problem(vault_db, number, problem)
+        return _not_filed(number, problem)
+    except OutboxError as error:
+        return _not_filed(number, str(error))
+    except KeyboardInterrupt:
+        message = outbox_message(vault_db, number)
+        if message.state is not State.FILED:  # Else it stopped only the logout.
+            note_problem(vault_db, number, _STOPPED_BEFORE_FILING)
+            return _not_filed(number, _STOPPED_BEFORE_FILING)
+    if message.sent_folder is None:
+        print(f"  Gmail files it in Sent Mail itself; the vault keeps it, {message.path}.")
+    else:
+        print(
+            safe_line(
+                f"  Added it to {message.sent_folder} on {account.id}; the vault keeps it, "
+                f"{message.path}."
+            )
+        )
+    forget_lock(lock_dir, vault, number)
+    return 0
+
+
+def _not_filed(number: int, problem: str) -> int:
+    """Say that a sent message couldn't be filed, and how to try again.
+
+    Returns:
+        The exit code, 2.
+    """
+    print(
+        f"mail-archive: warning: message {number} was sent, but {safe_line(problem)}. "
+        f"mail-archive outbox retry {number} tries again; it won't be sent again.",
+        file=sys.stderr,
+    )
+    return 2
+
+
+#: What each state of a message the outbox lists says, and what can be done with it.
+_STATE_WORDS = {
+    State.STAGED: "not sent: mail-archive stopped during its undo window",
+    State.SENDING: "may have been sent: mail-archive stopped, or lost the connection, while it "
+    "was on its way",
+    State.FAILED: "not sent",
+    State.SENT: "sent, but not in the Sent folder yet",
+    State.FILED: "sent and filed",
+    State.DISCARDED: "discarded; its file is in the vault bin",
+}
+
+_STATE_ACTIONS = {
+    State.STAGED: "retry sends it, discard cancels it",
+    State.SENDING: "retry --resend sends it again, discard discards it",
+    State.FAILED: "retry tries again, discard discards it",
+    State.SENT: "retry adds it to the Sent folder",
+}
+
+
+def _outbox_list(args: argparse.Namespace, backends: Backends) -> int:
+    config = _load(backends)
+    vault = open_vault(config.vault, check_mounts=backends.check_mounts)
+    lock_dir = backends.data_dir / LOCK_DIR
+    with _vault_db(vault) as vault_db:
+        listed = outbox_messages(vault_db)
+    shown = [
+        each for each in listed if args.all or each.state not in (State.FILED, State.DISCARDED)
+    ]
+    if not shown:
+        print("Nothing waits in the outbox." if listed else "The outbox is empty.")
+        return 0
+    for message in shown:
+        staged_at = message.staged_at.astimezone().strftime("%Y-%m-%d %H:%M")
+        busy = message.state in _STATE_ACTIONS and is_held(lock_dir, vault, message.id)
+        words = "being worked on by another mail-archive" if busy else _STATE_WORDS[message.state]
+        print(
+            safe_line(
+                f"{message.id:>4}  {staged_at}  {message.sender} to "
+                f'{", ".join(message.recipients)}: "{message.subject or "(no subject)"}"'
+            )
+        )
+        print(f"      {words}")
+        if message.error and message.state is not State.FILED:
+            print(f"      {safe_line(message.error)}")
+        if busy or message.state not in _STATE_ACTIONS:
+            continue
+        missing = _missing_for(config, message)
+        if missing is None:
+            print(f"      mail-archive outbox {_STATE_ACTIONS[message.state]}")
+        elif message.state is State.SENT:
+            print(safe_line(f"      {missing}: add it again, and retry adds it to the Sent folder"))
+        else:
+            print(
+                safe_line(
+                    f"      {missing}: add it again, and retry sends it; mail-archive outbox "
+                    "discard discards it"
+                )
+            )
+    return 0
+
+
+def _missing_for(config: Config, message: OutboxMessage) -> str | None:
+    """Say what a message of the outbox lacks in the config file to be sent or filed, if it
+    lacks anything: its account, as after ``account remove``, or its SMTP server."""
+    if not any(account.id == message.account for account in config.accounts):
+        return f"its account, {message.account!r}, isn't in the config file any more"
+    if config.smtp_server(message.smtp_server) is None:
+        return f"its SMTP server, {message.smtp_server!r}, isn't in the config file any more"
+    return None
+
+
+def _outbox_retry(args: argparse.Namespace, backends: Backends) -> int:
+    config = _load(backends)
+    vault = open_vault(config.vault, check_mounts=backends.check_mounts)
+    lock_dir = backends.data_dir / LOCK_DIR
+    with _vault_db(vault) as vault_db, outbox_lock(lock_dir, vault, args.id):
+        message = outbox_message(vault_db, args.id)
+        if message.state is State.FILED:
+            print(f"Message {message.id} was sent and filed already; there's nothing to retry.")
+            return 0
+        if message.state is State.DISCARDED:
+            raise OutboxError(f"message {message.id} was discarded, so it won't be sent")
+        missing = _missing_for(config, message)
+        if missing is not None:
+            what = "filed" if message.state is State.SENT else "sent"
+            raise OutboxError(
+                f"message {message.id} can't be {what}: {missing}; add it again, then retry"
+            )
+        server, account = _sender_parts(config, message.smtp_server, message.account)
+        if message.state is State.SENT:
+            return _file(backends, vault, vault_db, message.id, account, server, lock_dir=lock_dir)
+        if message.state is State.SENDING and not args.resend:
+            raise OutboxError(
+                f"message {message.id} may have been sent already: mail-archive stopped, or "
+                "lost the connection, while it was on its way. Check with a recipient, or in "
+                f"your Sent folder; mail-archive outbox retry {message.id} --resend sends it "
+                "again"
+            )
+        password = backends.read_smtp_password(server)
+        return _deliver(
+            backends,
+            vault,
+            vault_db,
+            message,
+            server,
+            account,
+            password,
+            lock_dir=lock_dir,
+            resend=args.resend,
+        )
+
+
+def _outbox_discard(args: argparse.Namespace, backends: Backends) -> int:
+    vault = open_vault(_load(backends).vault, check_mounts=backends.check_mounts)
+    lock_dir = backends.data_dir / LOCK_DIR
+    with (
+        vault_lock(lock_dir, vault),
+        _vault_db(vault) as vault_db,
+        outbox_lock(lock_dir, vault, args.id),
+    ):
+        message = discard(vault, vault_db, args.id)
+        forget_lock(lock_dir, vault, args.id)
+    print(
+        f"Discarded message {message.id}: it won't be sent, and its file waits in the vault "
+        "bin (mail-archive bin list)."
+    )
+    return 0
+
+
+def _smtp_password(args: argparse.Namespace, backends: Backends) -> int:
+    config = _load(backends)
+    server = config.smtp_server(args.name)
+    if server is None:
+        raise ConfigError(config.path, "smtp_servers", f"there's no SMTP server {args.name!r}")
+    if server.password_cmd is not None:
+        print(
+            f"mail-archive: error: SMTP server {server.name!r} gets its password from its "
+            "password_cmd, so nothing was saved",
+            file=sys.stderr,
+        )
+        return 1
+    password = getpass.getpass(f"Password for {server.username} on {server.host}: ")
+    if not password:
+        print("mail-archive: error: no password given, so nothing was saved", file=sys.stderr)
+        return 1
+    backends.passwords.store(server.keychain_user, password)
+    del password
+    print(f"Saved the password for SMTP server {server.name!r} in {backends.passwords.where}.")
+    return 0
 
 
 def _rebuild_index(args: argparse.Namespace, backends: Backends) -> int:

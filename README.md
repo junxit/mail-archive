@@ -643,7 +643,7 @@ uv run mail-archive --verbose account list
 
 `mail-archive account add --help` lists every option; each one sets the config key of the same
 name. Commands exit with 0 on success, 1 on an error, 2 on a usage error and 130 when
-interrupted.
+interrupted; `send` and `outbox retry` give their own (see Sending mail, below).
 
 Sync:
 
@@ -1208,6 +1208,63 @@ server's Trash while the server keeps it. The copy of the bytes, for mail that w
 archived, is an entry of the vault bin above, which `bin restore` can put back. `u` in the TUI
 undoes the last delete, and the row then says it was undone rather than disappearing.
 
+### Sending mail
+
+mail-archive sends mail through SMTP servers you list under `[[smtp_servers]]`, from the
+addresses you list under `[[identities]]` (see The config file, below). Until compose comes to
+the TUI (#19), `send` sends a message you wrote as an `.eml` file, so you can try sending first:
+
+```bash
+# Save an SMTP server's password in the keychain, unless it has a password_cmd
+uv run mail-archive smtp password work
+
+# Send a message: its From must be an identity's address
+uv run mail-archive send ~/Desktop/lunch.eml
+
+# What waits in the outbox, and what to do with it; --all lists the sent mail too
+uv run mail-archive outbox list
+
+# Send a message that failed, or wasn't sent, at once; or file one that went
+uv run mail-archive outbox retry 3
+
+# Cancel a message that wasn't sent: its file goes to the vault bin
+uv run mail-archive outbox discard 3
+```
+
+- **The outbox comes first.** Each message is saved in the vault before it goes, in its
+  identity's account's outbox, `Local/<account>/Outbox/` (see The vault, below), and stays there
+  once it has gone, as your vault's copy of it. A message without a Message-ID or a Date gets
+  one, and every line ends with CRLF; after that its bytes never change.
+- **Undo send.** It waits `undo_send_seconds`, 15 by default, counting down; Ctrl-C cancels it,
+  and it waits in the outbox, unsent, for `outbox retry` or `outbox discard`. A run that is
+  killed while counting down leaves it the same way: nothing sends it unless you say so.
+- **Sending.** Over TLS from the start (port 465) or STARTTLS (port 587), which the server must
+  offer, with the certificate checked. Bcc recipients get the message, but no Bcc field goes
+  out; the Sent copy and the vault's keep it. If a recipient is refused, no one gets it.
+- **Retries.** A failure before the message was handed over that may pass, such as a server
+  that can't be reached or answers `4xx`, is tried again after 5, 10 and 20 seconds; then the
+  message waits, failed, for `outbox retry`. A refusal, such as a wrong password, isn't tried
+  again.
+- **Never twice by itself.** A message is recorded as sending before each attempt, and as sent
+  once the server says 250. If mail-archive stops, or loses the connection, while the message is
+  on its way, it may have been sent: `outbox list` says so, and only
+  `outbox retry <number> --resend` sends it again. The outbox holds a message once, sent or
+  not: sending one file twice by mistake is refused, by its Message-ID, or, for a file without
+  one, which gets a new one each time, by its bytes, unless the first was discarded. To send it
+  again on purpose, change its Message-ID, or, if it has none, any of its text.
+- **Filing.** Once sent, the message is added to the account's Sent folder, the one the server
+  marks `\Sent` or one named Sent, as it was staged, Bcc and all, on a connection of its own.
+  Gmail files what its own SMTP server (`smtp.gmail.com`) sends for a Gmail account itself, so
+  then nothing is added; sent through any other server, it is added to Sent Mail. If filing
+  fails, `outbox retry` tries it again, and never sends the message again.
+- **Exit codes.** `send` exits 0 once the message is sent and filed; 1 if it wasn't sent, or
+  may have been, as when the connection was lost or Ctrl-C stopped it while it was on its way
+  (the message says which, and so does `outbox list`); 2 if it was sent but not filed; and 130
+  only if Ctrl-C cancelled it during the countdown. `outbox retry` exits as `send` does.
+- **The demo.** With `--demo`, a send sink records the message instead of sending it, and the
+  demo's work account files it in its own Sent folder; the demo's identity is
+  `robin.ashdown@fennick.test`.
+
 ---
 
 ## Configuration
@@ -1243,6 +1300,7 @@ mark_read_on_open = true # opening a message marks it read on the server
 theme = "light"          # the TUI's settings (,) set these two
 glyphs = "ascii"
 thread_order = "oldest"  # a conversation's messages, oldest first
+undo_send_seconds = 15   # how long mail you send waits, so you can still cancel it
 
 [[accounts]]
 id = "personal"          # permanent: it names this account's folders in the vault
@@ -1261,6 +1319,19 @@ host = "mail.work.example"
 tls = "starttls"
 password_cmd = "security find-generic-password -s work-imap -w"
 server_delete = "expunge" # archive-delete expunges, rather than moving mail to Trash
+
+[[smtp_servers]]         # for sending (see Sending mail); identities can share one
+name = "work"
+host = "smtp.work.example"
+tls = "starttls"         # port 587; implicit TLS, the default, is port 465
+username = "me@work.example"
+
+[[identities]]           # an address you send from
+email = "me@work.example"
+name = "Jade Naaman"     # the display name in From
+reply_to = "team@work.example"
+account = "work"         # its outbox and Sent folder are this account's
+smtp_server = "work"
 
 [keys]                   # the names are in the table under The TUI, above
 next_message = "n, down" # replaces j and the down arrow
@@ -1288,6 +1359,18 @@ go_to_sent = "g t"       # a chord: g, then t within a second
 | `sync_minutes` | How often the open TUI syncs every account, in minutes, from 1 to 1,440. New INBOX mail comes sooner, through IDLE | 5 |
 | `bin_retention_days` | How many days the vault bin (`.bin/` in the vault) keeps what leaves the vault before it is purged, from 1 to 36,500 (see The vault bin) | 30 |
 | `mark_read_on_open` | `true` to set `\Seen` on the server for each message you open in the TUI, as other mail clients do; `false` leaves the server alone, and `U` is then the only thing that marks mail read | `true` |
+| `undo_send_seconds` | How long a message waits in the outbox before it is sent, in seconds, from 0 to 300, so that you can still cancel it (see Sending mail) | 15 |
+| `smtp_servers[].name` | Up to 64 lowercase letters, digits and hyphens, starting with a letter or digit, and unique. Identities name the server by it, and its password is saved in the keychain under `smtp:<name>` | required |
+| `smtp_servers[].host` | The SMTP server, with no spaces, `/` or control characters | required |
+| `smtp_servers[].port` | The SMTP port | 465, or 587 with STARTTLS |
+| `smtp_servers[].tls` | `implicit` (TLS from the start) or `starttls`, which the server must offer. Unencrypted SMTP isn't offered | `implicit` |
+| `smtp_servers[].username` | The SMTP login | required |
+| `smtp_servers[].password_cmd` | A command that prints the password (see Passwords). A `password` key is refused: passwords never go in this file | none: the keychain |
+| `identities[].email` | The address you send from: a message's From must be it. Each identity's is its own, whatever the letter case | required |
+| `identities[].name` | The display name that goes with it in From, with no control characters or line breaks | none |
+| `identities[].reply_to` | Where replies should go, for the Reply-To that compose (#19) adds | none |
+| `identities[].account` | The id of the account it belongs to: its mail waits in that account's outbox, and is added to that account's Sent folder. Removing the account removes its identities too, and warns of mail its outbox holds that wasn't sent or filed, which waits, unsendable, until the account is added again | required |
+| `identities[].smtp_server` | The name of the SMTP server it sends through | required |
 | `keys.<action>` | The keys for a TUI action, which replace its own: one key, such as `"n"`, `"?"`, `"ctrl+r"`, `"escape"` or `"f5"`, or a chord of two with a space between, such as `"g t"`, with commas between several. A key you give is taken from any other action that had it, and a key that starts a chord can't also stand alone | the built-in keys |
 
 An unknown key is an error, so a misspelled setting is reported rather than ignored. Under
@@ -1345,6 +1428,11 @@ Passwords never go in the config file. Each account's password comes from one of
     white space at either end, such as U+00A0 (Option-Space on a Mac), is part of the password.
   - Output that is empty, or only white space once that line ending is removed, is an error
     that says the command printed nothing.
+
+An SMTP server's password comes from the same two places: its `password_cmd`, or else the
+keychain, under the service `mail-archive` with `smtp:<name>` as the account name, apart from any
+account's. `mail-archive smtp password <name>` asks for it, hidden, and saves it there. An SMTP
+login goes only over TLS, and its username and password must be ASCII.
 
 A username and password in ASCII log in with IMAP's `LOGIN`. If either holds a character outside
 ASCII, such as `é` or `日`, both go with `AUTHENTICATE PLAIN` instead, in UTF-8, which the server
@@ -1407,8 +1495,10 @@ can be on an external drive. Unlike the header cache, it is not disposable.
 ├── .bin/<id>/                 an entry of the vault bin (see The vault bin, above): its file,
 │                              under the path it had, and beside it .entry.json, its record
 ├── Local/
-│   └── Imported/<source>/     mail you imported (see Export and import, above), a Maildir for
-│       └── cur/               each source: L<first 16 hex digits of its sha256>:2,.eml
+│   ├── Imported/<source>/     mail you imported (see Export and import, above), a Maildir for
+│   │   └── cur/               each source: L<first 16 hex digits of its sha256>:2,.eml
+│   └── <account>/Outbox/      mail you sent from the account's identities, staged before it
+│       └── cur/               went and kept after (see Sending mail, above): L<hash>:2,S.eml
 └── Maildir/
     └── <account>/
         └── <folder>/          one directory per level of the folder's name
@@ -1526,7 +1616,7 @@ can be on an external drive. Unlike the header cache, it is not disposable.
     the drive isn't mounted: a `.mail-archive-vault` file there is the marker of a vault on that
     disk.
 - **Reserved.** `Local/`, at the vault's top, is reserved for mail that exists only on this
-  machine, in later versions.
+  machine: imports, the outbox, and, in later versions, drafts.
 
 ### Account ids never change
 
@@ -1543,8 +1633,9 @@ archived (decision D7).
   Its mail stays in the vault at /Users/me/MailArchive, and the id 'work' is retired: an account added with that id again, for the same user on the same server, carries on with it.
   ```
 
-  The vault holds an account's mail once `vault.db` records a file or an archive of it, or its
-  directory in `Maildir/` holds anything, such as files an interrupted archive left. When it
+  The vault holds an account's mail once `vault.db` records a file, an archive or an outbox
+  message of it (mail its identities sent, or were to send), or its directory in `Maildir/` or
+  `Local/` holds anything, such as files an interrupted archive left. When it
   can't tell, `account remove` refuses, rather than leave the id neither listed nor retired:
   while the vault's drive isn't connected (a folder on the drive, the drive's top such as
   `/Volumes/Backup`, or a symbolic link to either); while nothing is mounted at the drive's
@@ -1707,8 +1798,8 @@ mail-archive/
 │   ├── autodetect.py    server auto-detection: the Mozilla ISPDB, autoconfig, SRV and MX look-ups
 │   ├── backends.py      what a run works on: config, data dir, passwords, sessions; --demo swaps them
 │   ├── cli.py           command-line entry point and its commands
-│   ├── config.py        config.toml: where things live, accounts, presets, comment-keeping edits
-│   ├── credentials.py   passwords: the keychain, or a password_cmd
+│   ├── config.py        config.toml: where things live, accounts, SMTP servers, identities, presets, comment-keeping edits
+│   ├── credentials.py   account and SMTP passwords: the keychain, or a password_cmd
 │   ├── core/            the library under the TUI and CLI; never imports Textual
 │   │   ├── body_cache.py  the On Demand cache, bodies/: fetched mail, least recently used out first
 │   │   ├── clearing.py  archive & delete's delete step: verified mail off the server, by UID alone
@@ -1729,7 +1820,9 @@ mail-archive/
 │   │   ├── mime.py      reading a message: its text, HTML to text, links, folds, attachments
 │   │   ├── models.py    what IMAP sessions return: folders, header rows, messages
 │   │   ├── opening.py   opening a message: its vault file, the On Demand cache, or the server
+│   │   ├── outbox.py    the outbox: staging mail in the vault, sending it once, filing it in Sent
 │   │   ├── search.py    the query language, the search index and index_body(), and search
+│   │   ├── send.py      SMTP over verified TLS, and what each failure means for the message
 │   │   ├── state.py     where each message lives: server only, in your vault, only copy, backup
 │   │   ├── sync.py      sync: the header cache, complete sweeps and the per-account lock
 │   │   ├── text.py      safe_text() and safe_line(), which make mail and server text safe to print
@@ -1739,7 +1832,7 @@ mail-archive/
 │   ├── demo/
 │   │   ├── fake_server.py  an in-memory IMAP server, for tests and --demo
 │   │   ├── generator.py    synthetic mail for the tests, benchmarks and demo mailbox
-│   │   └── mailbox.py      the demo mailbox: two accounts on fake servers, with a vault of their own
+│   │   └── mailbox.py      the demo mailbox: two accounts on fake servers, with a vault of their own, and a send sink
 │   └── tui/             the Textual app
 │       ├── app.py       the app: its panes, every key's action, chords, and SIGTERM and SIGHUP
 │       ├── hangup.py    the terminal going away without a SIGHUP, which ends the app as one does

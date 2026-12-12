@@ -132,6 +132,11 @@ ALLOWLIST: dict[str, tuple[set[str], str]] = {
         "autoconfig server over verified HTTPS, and DNS; it reads, and sends no mail (#34, D16)",
     ),
     "core/imap_adapter.py": ({"imaplib", "imapclient", "ssl"}, "IMAP over TLS, behind the guard"),
+    "core/send.py": (
+        {"smtplib", "ssl"},
+        "sends mail over SMTP with verified TLS, only a message the user asked to send, which "
+        "the outbox staged in the vault first (#18)",
+    ),
     "credentials.py": ({"subprocess"}, "runs the account's password_cmd, without a shell (D7)"),
     "tui/screens/links.py": (
         {"webbrowser"},
@@ -167,7 +172,13 @@ GUARD_WRITE = ("core/imap_guard.py", "GuardedConnection.send", "super().send(rea
 
 #: Findings admitted on review, by module, function (``"Class.method"``, or ``""`` for the
 #: module's top level), rule and name, each with the reason it does no network I/O.
-EXCEPTIONS: dict[tuple[str, str, str, str], str] = {}
+EXCEPTIONS: dict[tuple[str, str, str, str], str] = {
+    ("core/send.py", "connect_smtp", "socket use", "settimeout"): (
+        "once logged in, gives the SMTP connection's socket the timeout a big message's handing "
+        "over needs, after connecting and logging in under CONNECT_TIMEOUT; it reads and writes "
+        "nothing (#461)"
+    ),
+}
 
 POLICY = Policy(ALLOWLIST, GUARDED_CLASSES, GUARD_WRITE, EXCEPTIONS)
 
@@ -250,20 +261,8 @@ def test_the_policy_says_why_and_is_current() -> None:
 
 
 # Later features' modules: the module, its source, what the scan reports before it has its
-# allowlist line, and the line.
+# allowlist line, and the line. #18's core/send.py, the first, has its line in ALLOWLIST now.
 FEATURES = [
-    pytest.param(
-        "core/send.py",
-        """
-        import smtplib, ssl
-        with smtplib.SMTP_SSL(host, 465, context=ssl.create_default_context()) as smtp:
-            smtp.login(username, password)
-            smtp.send_message(message)
-        """,
-        [(2, "import", "smtplib"), (2, "import", "ssl")],
-        ({"smtplib", "ssl"}, "sends mail over SMTP (#18)"),
-        id="smtp",
-    ),
     pytest.param(
         "core/compose.py",
         """

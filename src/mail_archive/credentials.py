@@ -1,9 +1,11 @@
-"""Account passwords: the OS keychain through keyring, or a command that prints the password.
+"""Account and SMTP passwords: the OS keychain through keyring, or a command that prints the
+password.
 
-Keychain items use the service ``mail-archive`` and the account id as the user (D7). An account
-with a ``password_cmd`` gets its password by running that command, without a shell and with a
-timeout. Its standard output is the password, less one line ending at the end; white space is
-kept, since a password can start or end with it.
+Keychain items use the service ``mail-archive`` and the account id as the user (D7); an SMTP
+server's use ``smtp:<server name>`` (#18). An account or SMTP server with a ``password_cmd``
+gets its password by running that command, without a shell and with a timeout. Its standard
+output is the password, less one line ending at the end; white space is kept, since a password
+can start or end with it.
 
 Nothing here logs, prints or raises with a password or a command's output. Every failure is a
 :class:`CredentialError` whose message names the account and the problem, never the secret, and
@@ -26,7 +28,7 @@ import subprocess
 import keyring
 import keyring.errors
 
-from mail_archive.config import Account
+from mail_archive.config import Account, SmtpServer
 
 SERVICE = "mail-archive"
 """The keychain service for every password this app stores."""
@@ -45,7 +47,7 @@ def store_password(user: str, password: str) -> None:
     """Save a password in the OS keychain, replacing any saved before for the same user.
 
     Args:
-        user: The keychain user, which is the account id.
+        user: The keychain user: the account id, or ``smtp:<name>`` for an SMTP server.
         password: The password.
 
     Raises:
@@ -156,8 +158,45 @@ def get_password(account: Account, *, timeout: float = PASSWORD_CMD_TIMEOUT) -> 
     return password
 
 
+def get_smtp_password(server: SmtpServer, *, timeout: float = PASSWORD_CMD_TIMEOUT) -> str:
+    """Return an SMTP server's password, from its ``password_cmd`` or else from the keychain,
+    where it is saved under the user ``smtp:<name>`` (#18, D7).
+
+    Args:
+        server: The SMTP server.
+        timeout: Seconds to let the ``password_cmd`` run.
+
+    Returns:
+        The password.
+
+    Raises:
+        CredentialError: If the keychain has no password for the server, or the command fails.
+    """
+    if server.password_cmd is not None:
+        return run_password_cmd(
+            server.password_cmd, account_id=server.name, what="SMTP server", timeout=timeout
+        )
+    user = server.keychain_user
+    try:
+        password = keyring.get_password(SERVICE, user)
+    except keyring.errors.KeyringError as error:
+        raise CredentialError(
+            f"couldn't read the password for {user!r} from the keychain: {error}"
+        ) from None
+    if password is None:
+        raise CredentialError(
+            f"the keychain has no password for SMTP server {server.name!r}; save one with "
+            f"mail-archive smtp password {server.name}"
+        )
+    return password
+
+
 def run_password_cmd(
-    command: str, *, account_id: str, timeout: float = PASSWORD_CMD_TIMEOUT
+    command: str,
+    *,
+    account_id: str,
+    what: str = "account",
+    timeout: float = PASSWORD_CMD_TIMEOUT,
 ) -> str:
     """Run a ``password_cmd`` and return what it prints.
 
@@ -168,7 +207,8 @@ def run_password_cmd(
 
     Args:
         command: The command line.
-        account_id: The account it belongs to, for messages.
+        account_id: The account it belongs to, or the SMTP server's name, for messages.
+        what: What ``account_id`` names, for messages: ``"account"`` or ``"SMTP server"``.
         timeout: Seconds to let it run before stopping it.
 
     Returns:
@@ -180,7 +220,7 @@ def run_password_cmd(
         CredentialError: If the command can't start, fails or times out, or if it prints
             nothing or only white space, more than one line, or something that isn't UTF-8.
     """
-    label = f"password_cmd for account {account_id!r}"
+    label = f"password_cmd for {what} {account_id!r}"
     try:
         argv = shlex.split(command)
     except ValueError as error:

@@ -131,6 +131,9 @@ READ_ONLY = (
 )
 
 #: The names that lead to a session that can write. None may appear in the modules above.
+#: #18's sending is among them, reviewed in its pull request: the outbox's ``send_staged``, which
+#: sends a message the user asked to send, and ``file_sent``, its APPEND to the Sent folder, with
+#: the SMTP connection's openers, so that nothing sync, archive or a watcher runs can send mail.
 WRITABLE = frozenset(
     {
         "WritableSession",
@@ -147,6 +150,11 @@ WRITABLE = frozenset(
         "move_messages",
         "Remover",  # Archive & delete's delete step, on its writable session (#14).
         "record_removed",
+        "send_staged",
+        "file_sent",
+        "connect_smtp",
+        "open_smtp",
+        "SmtpOpener",
     }
 )
 
@@ -724,10 +732,10 @@ def test_the_read_only_modules_cant_name_a_writable_session(path: str) -> None:
 def test_the_write_names_are_the_ones_that_exist() -> None:
     """The list above names what is really there, so it can't go stale and pass by accident."""
     from mail_archive import backends
-    from mail_archive.core import clearing, imap, imap_adapter, writes
+    from mail_archive.core import clearing, imap, imap_adapter, outbox, send, writes
     from mail_archive.demo import fake_server
 
-    where = (backends, clearing, imap, imap_adapter, writes, fake_server)
+    where = (backends, clearing, imap, imap_adapter, writes, fake_server, outbox, send)
     holders = (imap.WritableSession, imap_adapter.WritableImapSession)
     fields = set(backends.Backends.__dataclass_fields__)
     for name in WRITABLE:
