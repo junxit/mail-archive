@@ -1741,6 +1741,9 @@ class _Outcome:
             message's file, whose row this one never fills in.
         twin: For one whose bytes a file written earlier in the same batch holds, that
             file's item, whose row it is linked to once recorded.
+        server_sha256: The sha256 of the bytes the server sent for it in this run, for one
+            whose copy holds them; None for one found in the vault, or recorded from a file a
+            crash left, without them.
     """
 
     state: ItemState
@@ -1751,6 +1754,7 @@ class _Outcome:
     rfc822_size: int | None = None
     linked: bool = False
     twin: int | None = None
+    server_sha256: str | None = None
 
 
 @dataclass(slots=True)
@@ -2382,7 +2386,7 @@ class _ArchiveRun:
         digest = hashlib.sha256(raw.data).hexdigest()
         copy = self._same_bytes(here.vault_folder, digest, item.uidvalidity)
         if copy is not None:
-            return _Outcome(ItemState.DONE, message=copy)
+            return _Outcome(ItemState.DONE, message=copy, server_sha256=digest)
         conflict = _conflict(self.db, self.job.account, here.vault_folder.id, item, digest)
         if conflict is not None:
             return _Outcome(ItemState.FAILED, conflict)
@@ -2397,7 +2401,11 @@ class _ArchiveRun:
             )
             taken.setdefault(digest, item)
             return _Outcome(
-                ItemState.DONE, written=found, message_id=message_id, rfc822_size=raw.size
+                ItemState.DONE,
+                written=found,
+                message_id=message_id,
+                rfc822_size=raw.size,
+                server_sha256=digest,
             )
         held = self._held(here, item, digest, taken)
         if held is not None:
@@ -2421,7 +2429,13 @@ class _ArchiveRun:
                 self._stop_if_vault_wide(error)
                 return _Outcome(ItemState.FAILED, f"its file can't be read back: {_why(error)}")
         taken.setdefault(digest, item)
-        return _Outcome(ItemState.DONE, written=file, message_id=message_id, rfc822_size=raw.size)
+        return _Outcome(
+            ItemState.DONE,
+            written=file,
+            message_id=message_id,
+            rfc822_size=raw.size,
+            server_sha256=digest,
+        )
 
     def _from_file(self, here: _Place, item: Item) -> _Outcome | None:
         """Record a message that can't be fetched from the file an interrupted run wrote for it.
@@ -2619,9 +2633,9 @@ class _ArchiveRun:
         if twin is not None and None not in (twin.gm_msgid, item.gm_msgid):
             twin = twin if twin.gm_msgid == item.gm_msgid else None  # Else another's (D2).
         if row is not None:
-            return _Outcome(ItemState.DONE, message=row[0], linked=True)
+            return _Outcome(ItemState.DONE, message=row[0], linked=True, server_sha256=digest)
         if twin is not None:
-            return _Outcome(ItemState.DONE, twin=twin.id)
+            return _Outcome(ItemState.DONE, twin=twin.id, server_sha256=digest)
         return None
 
     def _fetch(self, folder: str, uids: list[int]) -> dict[int, RawMessage | str]:
@@ -2832,7 +2846,12 @@ class _ArchiveRun:
                         outcome = (
                             _Outcome(ItemState.FAILED, _TWIN_FAILED)
                             if first.message is None
-                            else _Outcome(ItemState.DONE, message=first.message, linked=True)
+                            else _Outcome(
+                                ItemState.DONE,
+                                message=first.message,
+                                linked=True,
+                                server_sha256=outcome.server_sha256,
+                            )
                         )
                     elif outcome.state is ItemState.DONE and outcome.written is not None:
                         outcome = self._store(here.vault_folder, item, outcome, now)
@@ -2851,8 +2870,9 @@ class _ArchiveRun:
                         self.archived_state if outcome.state is ItemState.DONE else outcome.state
                     )
                     self.db.execute(
-                        "UPDATE job_items SET state = ?, message = ?, error = ? WHERE id = ?",
-                        (state, outcome.message, outcome.reason, item.id),
+                        "UPDATE job_items SET state = ?, message = ?, error = ?, server_sha256 = ? "
+                        "WHERE id = ?",
+                        (state, outcome.message, outcome.reason, outcome.server_sha256, item.id),
                     )
                     recorded[item.id] = outcome
                     tally.append((item, outcome))
@@ -2921,7 +2941,9 @@ class _ArchiveRun:
         )
         if message is None:
             return _Outcome(ItemState.FAILED, reason)
-        return _Outcome(ItemState.DONE, message=message, written=written)
+        return _Outcome(
+            ItemState.DONE, message=message, written=written, server_sha256=outcome.server_sha256
+        )
 
     def _end_all(
         self,
@@ -3018,10 +3040,11 @@ _FILE_CHANGED = (
     "its vault file doesn't hold the bytes archived any more, so it wasn't deleted from the "
     "server; run doctor"
 )
-_NOT_SENT_AGAIN = "the server didn't send it again to compare, so it wasn't deleted"
-_SENT_OTHER = (
-    "the server sent other bytes than its vault file holds when fetched again, so it wasn't deleted"
+_NOT_SENT = "the server didn't send it to compare with its vault copy, so it wasn't deleted"
+_NOT_THE_SERVERS = (
+    "its vault copy doesn't hold the bytes the server sent for it, so it wasn't deleted"
 )
+_SENT_OTHER = "the server sent other bytes for it when fetched again, so it wasn't deleted"
 _LEFT_FOLDER = "it had left the folder before the delete, so nothing was sent for it"
 _UNANSWERED = "the delete step said nothing of it, so it may still be on the server"
 _RENUMBERED_KEPT = (
@@ -3609,11 +3632,15 @@ def run_archive_delete(
 
     1. **Archive.** The archive steps of :func:`run_archive`: fetched, written and read back,
        or found in the vault, and recorded, in one transaction: WRITTEN.
-    2. **Verify.** Each item's vault file is re-read from the disk and hashed
-       (:func:`~mail_archive.core.vault.sha256_on_disk`), and must hold the sha256 its row
-       records, which is that of the bytes the server sent; with :data:`REFETCH`, the message
-       is fetched again and must hold it too. One transaction: VERIFIED, or FAILED with why.
-       An item VERIFIED by an earlier run is checked again all the same, since its file may
+    2. **Verify.** Each item's vault copy must hold the bytes the server sent for its message
+       in this job: those the archive step fetched, or, for a message it found in the vault or
+       recorded from a file a crash left, without fetching, those fetched now, since a vault
+       row's sha256 alone may be its file's own, as rebuild-index records it. With
+       :data:`REFETCH` every message is fetched again, and must send the same bytes. Then the
+       file is re-read from the disk and hashed (:func:`~mail_archive.core.vault.sha256_on_disk`),
+       and must hold them too. One transaction: VERIFIED, with the sha256 of the server's
+       bytes; FAILED with why; or SKIPPED, for a message that has left the folder. An item
+       VERIFIED by an earlier run is checked on the disk again all the same, since its file may
        have changed between the runs, so every delete follows a check in its own run.
     3. **Delete.** Each directory from the vault's down to the copies' ``cur/`` is flushed, once
        a run, since a folder's writer leaves the levels it finds unflushed (#302). Then the
@@ -3682,11 +3709,13 @@ class _Row:
         state: Its state.
         message: Its vault row, once WRITTEN.
         trash: Where its delete put the message: the Trash UIDVALIDITY and UID, where known.
+        server_sha256: The sha256 of the bytes the server sent for it in this job, once fetched.
     """
 
     state: ItemState
     message: int | None
     trash: tuple[int, int] | None
+    server_sha256: str | None
 
 
 class _DeleteRun(_ArchiveRun):
@@ -3736,11 +3765,14 @@ class _DeleteRun(_ArchiveRun):
         """
         return {
             item_id: _Row(
-                ItemState(state), message, None if uidvalidity is None else (uidvalidity, uid)
+                ItemState(state),
+                message,
+                None if uidvalidity is None else (uidvalidity, uid),
+                server_sha256,
             )
-            for item_id, state, message, uidvalidity, uid in self.db.execute(
-                "SELECT id, state, message, trash_uidvalidity, trash_uid FROM job_items "
-                "WHERE id IN (SELECT value FROM json_each(?))",
+            for item_id, state, message, uidvalidity, uid, server_sha256 in self.db.execute(
+                "SELECT id, state, message, trash_uidvalidity, trash_uid, server_sha256 "
+                "FROM job_items WHERE id IN (SELECT value FROM json_each(?))",
                 (json.dumps([item.id for item in items]),),
             )
         }
@@ -3857,12 +3889,18 @@ class _DeleteRun(_ArchiveRun):
             self._written_down(here.folder, delimiter, gone, self._rows(gone), here.counts)
 
     def _verify(self, here: _Place, items: list[Item], rows: dict[int, _Row]) -> list[Item]:
-        """Check each item's vault copy against the disk, and with :data:`REFETCH` against the
-        server's bytes too; journal VERIFIED for those that pass and FAILED for the rest.
+        """Check each item's vault copy against the bytes the server sent for it in this job,
+        and against the disk; journal VERIFIED for those that pass, and FAILED, or SKIPPED for
+        one that has left the folder, for the rest.
 
-        The sha256 a vault row records is that of the bytes the server sent, which the file was
-        read back against when written, or which matched it when linked (#90), so a file that
-        hashes to it on the disk holds the server's bytes.
+        A vault row's sha256 alone never stands for the server's bytes: rebuild-index records
+        each file's own, as a run does for a file a crash left; and an account pointed at
+        another server may find other mail there under the same folder, UIDVALIDITY and UID.
+        So each copy must hold the sha256 of the bytes the server sent for its message in this
+        job, under its UIDVALIDITY: those the archive step fetched, or, for a message it found
+        in the vault or recorded from a file without fetching, those fetched here, as every
+        message is fetched again with :data:`REFETCH`. The server is asked first and the disk
+        read after, so that the disk's check comes as close to the delete as it can.
 
         Args:
             here: The folder.
@@ -3871,9 +3909,34 @@ class _DeleteRun(_ArchiveRun):
 
         Returns:
             The items whose copies passed, in this run.
+
+        Raises:
+            ImapConnectionError: If the connection is lost.
         """
         if not items:
             return []
+        ended: dict[int, tuple[ItemState, str]] = {}
+        server = {item.id: rows[item.id].server_sha256 for item in items}
+        again = [item for item in items if self.verify == REFETCH or server[item.id] is None]
+        if again:
+            fetched = self._fetch(here.folder, [item.uid for item in again])
+            absent = [item.uid for item in again if item.uid not in fetched]
+            still_there = self._still_there(here, absent) if absent else {}
+            for item in again:
+                raw = fetched.get(item.uid)
+                if raw is None:
+                    ended[item.id] = (
+                        (ItemState.FAILED, _NOT_SENT)
+                        if item.uid in still_there
+                        else (ItemState.SKIPPED, _LEFT_FOLDER)
+                    )
+                elif isinstance(raw, str):
+                    ended[item.id] = (ItemState.FAILED, f"{_NOT_SENT}: {raw}")
+                else:
+                    digest = hashlib.sha256(raw.data).hexdigest()
+                    if server[item.id] not in (None, digest):
+                        ended[item.id] = (ItemState.FAILED, _SENT_OTHER)
+                    server[item.id] = digest
         messages = sorted({row.message for row in rows.values() if row.message is not None})
         files = {
             row_id: (path, name, digest, missing)
@@ -3884,17 +3947,20 @@ class _DeleteRun(_ArchiveRun):
                 (self.job.account, json.dumps(messages)),
             )
         }
-        failed: dict[int, str] = {}
-        recorded: dict[int, str] = {}  # Each item's sha256, as its vault row records it.
         for item in items:
+            if item.id in ended:
+                continue
             message = rows[item.id].message
             found = None if message is None else files.get(message)
             if found is None:
-                failed[item.id] = _NO_COPY
+                ended[item.id] = (ItemState.FAILED, _NO_COPY)
                 continue
             path, name, digest, missing = found
             if missing is not None:
-                failed[item.id] = _FILE_MISSING
+                ended[item.id] = (ItemState.FAILED, _FILE_MISSING)
+                continue
+            if server[item.id] != digest:
+                ended[item.id] = (ItemState.FAILED, _NOT_THE_SERVERS)
                 continue
             cur = self.vault.maildir / self.job.account / path / "cur"
             self._cur_of[item.id] = cur
@@ -3902,31 +3968,20 @@ class _DeleteRun(_ArchiveRun):
                 on_disk = sha256_on_disk(cur / name)
             except OSError as error:
                 self._stop_if_vault_wide(error)
-                failed[item.id] = (
-                    f"its vault file can't be read: {_why(error)}, so it wasn't deleted"
+                ended[item.id] = (
+                    ItemState.FAILED,
+                    f"its vault file can't be read: {_why(error)}, so it wasn't deleted",
                 )
                 continue
             if on_disk != digest:
-                failed[item.id] = _FILE_CHANGED
-                continue
-            recorded[item.id] = digest
-        if self.verify == REFETCH:
-            again = [item for item in items if item.id in recorded]
-            fetched = self._fetch(here.folder, [item.uid for item in again]) if again else {}
-            for item in again:
-                raw = fetched.get(item.uid)
-                if raw is None:
-                    failed[item.id] = _NOT_SENT_AGAIN
-                elif isinstance(raw, str):
-                    failed[item.id] = f"{_NOT_SENT_AGAIN}: {raw}"
-                elif hashlib.sha256(raw.data).hexdigest() != recorded[item.id]:
-                    failed[item.id] = _SENT_OTHER
-        passed = [item for item in items if item.id in recorded and item.id not in failed]
+                ended[item.id] = (ItemState.FAILED, _FILE_CHANGED)
+        passed = [item for item in items if item.id not in ended]
         newly = [item for item in passed if rows[item.id].state is ItemState.WRITTEN]
         self._journal_ends(
             here,
-            [(item, ItemState.FAILED, failed[item.id]) for item in items if item.id in failed],
+            [(item, *ended[item.id]) for item in items if item.id in ended],
             moved=[(item, ItemState.VERIFIED) for item in newly],
+            server={item.id: str(server[item.id]) for item in newly},
         )
         return passed
 
@@ -4083,6 +4138,7 @@ class _DeleteRun(_ArchiveRun):
         *,
         moved: Sequence[tuple[Item, ItemState]] = (),
         trash: Mapping[int, tuple[int, int] | None] | None = None,
+        server: Mapping[int, str] | None = None,
     ) -> None:
         """Journal some items' steps in one transaction, then count and log those that ended.
 
@@ -4091,9 +4147,12 @@ class _DeleteRun(_ArchiveRun):
             ended: Items that failed or were skipped, each with why.
             moved: Items moved on a step, each with its new state.
             trash: For items moved to DELETED, where each went, where known.
+            server: For items moved to VERIFIED, the sha256 of the bytes the server sent for
+                each in this job, which its copy holds.
         """
         now = int(self.clock().timestamp())
         trash = trash or {}
+        server = server or {}
         try:
             with transaction(self.db):
                 self.db.executemany(
@@ -4101,10 +4160,15 @@ class _DeleteRun(_ArchiveRun):
                     [(state, reason, item.id) for item, state, reason in ended],
                 )
                 self.db.executemany(
-                    "UPDATE job_items SET state = ?, trash_uidvalidity = ?, trash_uid = ? "
-                    "WHERE id = ?",
+                    "UPDATE job_items SET state = ?, trash_uidvalidity = ?, trash_uid = ?, "
+                    "server_sha256 = coalesce(?, server_sha256) WHERE id = ?",
                     [
-                        (state, *(trash.get(item.id) or (None, None)), item.id)
+                        (
+                            state,
+                            *(trash.get(item.id) or (None, None)),
+                            server.get(item.id),
+                            item.id,
+                        )
                         for item, state in moved
                     ],
                 )

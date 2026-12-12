@@ -8,7 +8,7 @@ fails its check, mail removed from the vault, state after the job, a cancel, and
 import hashlib
 import sqlite3
 import threading
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -19,7 +19,12 @@ from mail_archive.core import bin as vault_bin
 from mail_archive.core import jobs as jobs_module
 from mail_archive.core.clearing import NO_TRASH, Remover, deletes_by, trash_folder, why_no_delete
 from mail_archive.core.db import CACHE, connect
-from mail_archive.core.imap import NO_UID_EXPUNGE, NO_UIDPLUS, ImapCommandError
+from mail_archive.core.imap import (
+    NO_UID_EXPUNGE,
+    NO_UIDPLUS,
+    ImapCommandError,
+    ImapConnectionError,
+)
 from mail_archive.core.jobs import (
     ARCHIVE_DELETE,
     EXPUNGE,
@@ -40,6 +45,7 @@ from mail_archive.core.jobs import (
     start_archive,
     start_archive_delete,
 )
+from mail_archive.core.models import RawMessage
 from mail_archive.core.state import (
     Detail,
     MessageState,
@@ -48,8 +54,8 @@ from mail_archive.core.state import (
     record_server_gone,
     vault_row_states,
 )
-from mail_archive.core.vault import MAILDIR, Vault, doctor, open_vault
-from mail_archive.demo.fake_server import FakeImapServer
+from mail_archive.core.vault import DB_FILE, MAILDIR, Vault, doctor, open_vault, rebuild_index
+from mail_archive.demo.fake_server import FakeImapServer, FakeImapSession
 from tests.archiving import ACCOUNT, archive, sync
 from tests.messages import note
 
@@ -502,8 +508,10 @@ def test_trash_mode_needs_a_trash_folder(cache: sqlite3.Connection) -> None:
 
 
 def test_the_journal_lets_only_a_verified_item_be_deleted(vault_db: sqlite3.Connection) -> None:
-    """vault.db's triggers: deleted only from verified, verified and deleted only in an archive
-    & delete job, and an item's message never changes (vault migration 0016)."""
+    """vault.db's triggers: deleted only from verified; verified only with the sha256 of the
+    server's bytes, which its vault row records; verified and deleted only in an archive & delete
+    job, and never journaled so; an item's job and message never change, nor a job's kind (vault
+    migration 0016)."""
     for kind in ("archive", ARCHIVE_DELETE):
         vault_db.execute(
             "INSERT INTO jobs (kind, account, params, created_at, updated_at) "
@@ -511,21 +519,52 @@ def test_the_journal_lets_only_a_verified_item_be_deleted(vault_db: sqlite3.Conn
             (kind,),
         )
     vault_db.execute(
-        "INSERT INTO job_items (job_id, folder, uidvalidity, uid, size) VALUES "
-        "(1, 'INBOX', 1, 1, 10), (2, 'INBOX', 1, 1, 10), (2, 'INBOX', 1, 2, 10)"
+        "INSERT INTO folders (account, segments, name, path, path_key) "
+        """VALUES ('work', '["INBOX"]', 'INBOX', 'INBOX', 'inbox')"""
     )
+    vault_db.execute(
+        "INSERT INTO messages (account, folder_id, uidvalidity, uid, size, sha256, file_name, "
+        "archived_at) VALUES ('work', 1, 1, 1, 10, 'ab', '1-1:2,.eml', 1)"
+    )
+    vault_db.execute(
+        "INSERT INTO job_items (job_id, folder, uidvalidity, uid, size, message) VALUES "
+        "(1, 'INBOX', 1, 1, 10, 1), (2, 'INBOX', 1, 1, 10, 1), (2, 'INBOX', 1, 2, 10, 1)"
+    )
+    for state in ("verified", "deleted"):
+        with pytest.raises(sqlite3.IntegrityError, match="journaled before"):
+            vault_db.execute(
+                "INSERT INTO job_items (job_id, folder, uidvalidity, uid, size, state) "
+                "VALUES (2, 'INBOX', 1, 3, 10, ?)",
+                (state,),
+            )
     with pytest.raises(sqlite3.IntegrityError, match="only an archive & delete job"):
-        vault_db.execute("UPDATE job_items SET state = 'verified' WHERE job_id = 1")
+        vault_db.execute(
+            "UPDATE job_items SET state = 'verified', server_sha256 = 'ab' WHERE job_id = 1"
+        )
     for state in ("pending", "written"):
         vault_db.execute("UPDATE job_items SET state = ? WHERE id = 2", (state,))
         with pytest.raises(sqlite3.IntegrityError, match="only once verified"):
             vault_db.execute("UPDATE job_items SET state = 'deleted' WHERE id = 2")
-    vault_db.execute("UPDATE job_items SET state = 'verified' WHERE id = 2")
+    for server in (None, "cd"):  # None fetched in its job, or other bytes than the copy's.
+        with pytest.raises(sqlite3.IntegrityError, match="bytes the server sent"):
+            vault_db.execute(
+                "UPDATE job_items SET state = 'verified', server_sha256 = ? WHERE id = 2",
+                (server,),
+            )
+    vault_db.execute("UPDATE job_items SET state = 'verified', server_sha256 = 'ab' WHERE id = 2")
     vault_db.execute("UPDATE job_items SET state = 'deleted' WHERE id = 2")
-    with pytest.raises(sqlite3.IntegrityError, match="same message"):
-        vault_db.execute("UPDATE job_items SET uidvalidity = 2 WHERE id = 3")
-    with pytest.raises(sqlite3.IntegrityError, match="same message"):
-        vault_db.execute("UPDATE job_items SET uid = 9 WHERE id = 3")
+    for change in (
+        "UPDATE job_items SET uidvalidity = 2 WHERE id = 2",
+        "UPDATE job_items SET uid = 9 WHERE id = 2",
+        "UPDATE job_items SET job_id = 1 WHERE id = 2",
+        "UPDATE job_items SET delimiter = '/' WHERE id = 2",
+        "UPDATE job_items SET folder = 'Archive' WHERE id = 2",
+        "UPDATE job_items SET server_sha256 = 'cd' WHERE id = 2",
+    ):
+        with pytest.raises(sqlite3.IntegrityError, match="same message"):
+            vault_db.execute(change)
+    with pytest.raises(sqlite3.IntegrityError, match="keeps its kind"):
+        vault_db.execute("UPDATE jobs SET kind = ? WHERE id = 1", (ARCHIVE_DELETE,))
 
 
 def test_run_refuses_a_writable_session_for_its_archive_steps(
@@ -564,3 +603,102 @@ def test_an_archive_job_resumes_through_resume_job_and_cancels(
         cancel_job(vault_db, other.job.id)
     report = doctor(vault, vault_db)
     assert (report.missing, report.changed, report.orphans) == ([], [], [])
+
+
+def vault_file(vault: Vault, uid: int) -> Path:
+    """The vault file of INBOX's message with this UID."""
+    (path,) = [
+        path
+        for path in (vault.root / MAILDIR).rglob("*")
+        if path.parent.name == "cur" and f"-{uid}:2," in path.name
+    ]
+    return path
+
+
+def test_a_copy_rebuild_index_recorded_is_compared_with_the_servers_bytes(
+    cache: sqlite3.Connection, vault: Vault, vault_db: sqlite3.Connection
+) -> None:
+    """rebuild-index records each file's own sha256, which was never compared with what the
+    server sent. A file that changed before vault.db was rebuilt matches its row, so its message
+    is fetched and compared before any delete, and stays on the server (D9, invariant 1)."""
+    server = plain_server(2)
+    sync(server, cache)
+    archive(server, cache, vault, vault_db)
+    vault_db.close()
+    (vault.root / DB_FILE).unlink()
+    changed = vault_file(vault, 1)
+    data = bytearray(changed.read_bytes())
+    data[-3] ^= 0x01  # One bit, as an unclean unmount of an exFAT drive can leave it.
+    changed.write_bytes(bytes(data))
+    rebuilt = open_vault(vault.root, rebuilding=True)
+    with closing(rebuilt.open_db()) as again:
+        rebuild_index(rebuilt, again)
+
+        result = clear(server, cache, rebuilt, again)
+
+        assert result is not None and (result.deleted, result.failed) == (1, 1)
+        assert item_states(again) == [(1, "failed"), (2, "done")]
+    assert list(contents(server, "INBOX")) == [1]
+
+
+def test_a_file_a_dead_run_left_is_compared_with_the_servers_bytes(
+    cache: sqlite3.Connection,
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A run that dies after placing a batch's files, before recording them, leaves files only
+    their names tie to their messages. One that changed since is recorded from itself when the
+    next run's fetch leaves its message out, but never stands for the server's bytes: its
+    message is fetched to compare before any delete, and stays when it can't be."""
+    server = plain_server(2)
+    sync(server, cache)
+
+    def dies(*args: object) -> None:
+        raise ImapConnectionError("lost before the batch's rows were recorded")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(jobs_module._ArchiveRun, "_record", dies)
+        first = clear(server, cache, vault, vault_db)
+    assert first is not None and first.error is not None
+    left = vault_file(vault, 1)
+    left.write_bytes(left.read_bytes() + b"not what the server sent\r\n")
+    real = FakeImapSession.fetch_messages
+
+    def leaves_out_uid_1(self: FakeImapSession, uids: Iterable[int]) -> list[RawMessage]:
+        return [raw for raw in real(self, uids) if raw.uid != 1]
+
+    (summary,) = job_summaries(vault_db)
+    plan = resume_job(vault, vault_db, cache, summary.job.id)
+    with monkeypatch.context() as patch:
+        patch.setattr(FakeImapSession, "fetch_messages", leaves_out_uid_1)
+        with server.connect() as session, server.connect_writable() as writer:
+            remover = Remover(writer, cache, ACCOUNT, server_delete=TRASH, trash="Trash")
+            again = run_archive_delete(session, vault, vault_db, plan, remover)  # type: ignore[arg-type]
+
+    assert (again.deleted, again.failed) == (1, 1)
+    assert list(contents(server, "INBOX")) == [1]
+    assert item_states(vault_db) == [(1, "failed"), (2, "done")]
+
+
+def test_mail_of_an_account_pointed_at_another_server_is_compared_with_its_bytes(
+    cache: sqlite3.Connection, vault: Vault, vault_db: sqlite3.Connection
+) -> None:
+    """An account pointed at another server, whose INBOX has the same UIDVALIDITY: the vault's
+    copies of the first server's mail, under the same UIDs, don't stand for the new server's.
+    Each message is compared with the bytes the new server sends, and nothing whose bytes the
+    vault doesn't hold is deleted (D9, invariant 1)."""
+    first = plain_server(2)
+    sync(first, cache)
+    archive(first, cache, vault, vault_db)
+    other = FakeImapServer()
+    other.add_folder("Trash", special_use="\\Trash")
+    for number in (7, 8):
+        other.add_message("INBOX", note(number), internal_date=WHEN)
+    sync(other, cache)
+
+    result = clear(other, cache, vault, vault_db)
+
+    assert result is not None and result.deleted == 0
+    assert sorted(contents(other, "INBOX")) == [1, 2]
+    assert contents(other, "Trash") == {}

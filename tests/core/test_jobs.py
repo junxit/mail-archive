@@ -1495,16 +1495,25 @@ def test_a_batch_of_the_journal_fits_vault_dbs_page_cache(
 def test_items_move_only_forward(vault_db: sqlite3.Connection) -> None:
     """vault.db's triggers refuse a step back, a finished item moving, and a finished job.
 
-    The job is an archive & delete one, the only kind whose items may be verified and deleted
-    (vault migration 0016).
+    The job is an archive & delete one, the only kind whose items may be verified and deleted,
+    and each item's copy holds the bytes the server sent for it (vault migration 0016).
     """
     vault_db.execute(
         "INSERT INTO jobs (kind, account, params, created_at, updated_at) "
         "VALUES ('archive-delete', 'work', '{}', 1, 1)"
     )
     vault_db.execute(
-        "INSERT INTO job_items (job_id, folder, uidvalidity, uid, size, internal_date) "
-        "VALUES (1, 'INBOX', 1, 1, 10, 1), (1, 'INBOX', 1, 2, 10, 1)"
+        "INSERT INTO folders (account, segments, name, path, path_key) "
+        """VALUES ('work', '["INBOX"]', 'INBOX', 'INBOX', 'inbox')"""
+    )
+    vault_db.execute(
+        "INSERT INTO messages (account, folder_id, uidvalidity, uid, size, sha256, file_name, "
+        "archived_at) VALUES ('work', 1, 1, 1, 10, 'ab', '1-1:2,.eml', 1)"
+    )
+    vault_db.execute(
+        "INSERT INTO job_items (job_id, folder, uidvalidity, uid, size, internal_date, message, "
+        "server_sha256) VALUES (1, 'INBOX', 1, 1, 10, 1, 1, 'ab'), (1, 'INBOX', 1, 2, 10, 1, 1, "
+        "'ab')"
     )
     for state in ("fetched", "written", "verified", "deleted", "done"):
         vault_db.execute("UPDATE job_items SET state = ? WHERE uid = 1", (state,))
