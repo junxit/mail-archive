@@ -3689,15 +3689,17 @@ def run_archive_delete(
     1. **Archive.** The archive steps of :func:`run_archive`: fetched, written and read back,
        or found in the vault, and recorded, in one transaction: WRITTEN.
     2. **Verify.** Each item's vault copy must hold the bytes the server sent for its message
-       in this job: those the archive step fetched, or, for a message it found in the vault or
-       recorded from a file a crash left, without fetching, those fetched now, since a vault
-       row's sha256 alone may be its file's own, as rebuild-index records it. With
-       :data:`REFETCH` every message is fetched again, and must send the same bytes. Then the
+       in this run: those this run's archive step fetched, or those fetched now, for every
+       other item: a message it found in the vault or recorded from a file a crash left,
+       without fetching, since a vault row's sha256 alone may be its file's own, as
+       rebuild-index records it; and one an earlier run fetched, since the same host, port and
+       login may reach another server now. With :data:`REFETCH` every message is fetched
+       again. A message fetched again must send the bytes any run recorded for it. Then the
        file is re-read from the disk and hashed (:func:`~mail_archive.core.vault.sha256_on_disk`),
        and must hold them too. One transaction: VERIFIED, with the sha256 of the server's
        bytes; FAILED with why; or SKIPPED, for a message that has left the folder. An item
-       VERIFIED by an earlier run is checked on the disk again all the same, since its file may
-       have changed between the runs, so every delete follows a check in its own run.
+       VERIFIED by an earlier run is fetched and checked on the disk again all the same, so
+       every delete follows a check against the server and the disk in its own run.
     3. **Delete.** Each directory from the vault's down to the copies' ``cur/`` is flushed, once
        a run, since a folder's writer leaves the levels it finds unflushed (#302). Then the
        delete step (:class:`DeleteStep`) takes the verified UIDs off the server
@@ -3765,7 +3767,8 @@ class _Row:
         state: Its state.
         message: Its vault row, once WRITTEN.
         trash: Where its delete put the message: the Trash UIDVALIDITY and UID, where known.
-        server_sha256: The sha256 of the bytes the server sent for it in this job, once fetched.
+        server_sha256: The sha256 of the bytes the server sent for it in this job, as the run
+            that first fetched them recorded it: an earlier run's, maybe, so only a check.
     """
 
     state: ItemState
@@ -3805,6 +3808,11 @@ class _DeleteRun(_ArchiveRun):
         self.result = self.deletes
         self._cur_of: dict[int, Path] = {}  # Each checked item's file's cur/, by item id.
         self._durable: set[Path] = set()  # The cur/ directories flushed down to in this run.
+        # The sha256 of the bytes the server sent for each item in this run, by item id: only
+        # these stand for the server's message. job_items.server_sha256 may be an earlier run's,
+        # from whatever server the account's name, port and login reached then; 0016 lets it be
+        # written once, so this run's own are kept here instead.
+        self._fetched: dict[int, str] = {}
 
     def _items(self) -> list[Item]:
         """List the job's items that haven't ended, whatever their step."""
@@ -3936,7 +3944,13 @@ class _DeleteRun(_ArchiveRun):
                 self._end_all(here.folder, left, ItemState.SKIPPED, _REMOVED_KEPT, here.counts)
                 pending = [item for item in pending if not _was_removed(removed, item)]
         if pending:
-            self._record(here, pending, self._batch(here, pending))
+            outcomes = self._batch(here, pending)
+            self._record(here, pending, outcomes)
+            self._fetched.update(
+                (item_id, outcome.server_sha256)
+                for item_id, outcome in outcomes.items()
+                if outcome.server_sha256 is not None
+            )
             rows = self._rows(batch)
         checking = [
             item for item in batch if rows[item.id].state in (ItemState.WRITTEN, ItemState.VERIFIED)
@@ -3954,18 +3968,22 @@ class _DeleteRun(_ArchiveRun):
             self._written_down(here.folder, delimiter, gone, self._rows(gone), here.counts)
 
     def _verify(self, here: _Place, items: list[Item], rows: dict[int, _Row]) -> list[Item]:
-        """Check each item's vault copy against the bytes the server sent for it in this job,
+        """Check each item's vault copy against the bytes the server sent for it in this run,
         and against the disk; journal VERIFIED for those that pass, and FAILED, or SKIPPED for
         one that has left the folder, for the rest.
 
         A vault row's sha256 alone never stands for the server's bytes: rebuild-index records
         each file's own, as a run does for a file a crash left; and an account pointed at
         another server may find other mail there under the same folder, UIDVALIDITY and UID.
-        So each copy must hold the sha256 of the bytes the server sent for its message in this
-        job, under its UIDVALIDITY: those the archive step fetched, or, for a message it found
-        in the vault or recorded from a file without fetching, those fetched here, as every
-        message is fetched again with :data:`REFETCH`. The server is asked first and the disk
-        read after, so that the disk's check comes as close to the delete as it can.
+        Nor does a sha256 an earlier run recorded: the same host, port and login may reach
+        another server now, through a tunnel or a DNS name pointed elsewhere. So each copy must
+        hold the sha256 of the bytes the server sent for its message in this run, under its
+        UIDVALIDITY: those this run's archive step fetched, or those fetched here, for every
+        other item (one the archive step found in the vault or recorded from a file without
+        fetching, and one an earlier run fetched), as for every item with :data:`REFETCH`. A
+        message fetched here must send the bytes any run recorded for it. The server is asked
+        first and the disk read after, so that the disk's check comes as close to the delete as
+        it can.
 
         Args:
             here: The folder.
@@ -3981,7 +3999,7 @@ class _DeleteRun(_ArchiveRun):
         if not items:
             return []
         ended: dict[int, tuple[ItemState, str]] = {}
-        server = {item.id: rows[item.id].server_sha256 for item in items}
+        server = {item.id: self._fetched.get(item.id) for item in items}
         again = [item for item in items if self.verify == REFETCH or server[item.id] is None]
         if again:
             fetched = self._fetch(here.folder, [item.uid for item in again])
@@ -3999,9 +4017,9 @@ class _DeleteRun(_ArchiveRun):
                     ended[item.id] = (ItemState.FAILED, f"{_NOT_SENT}: {raw}")
                 else:
                     digest = hashlib.sha256(raw.data).hexdigest()
-                    if server[item.id] not in (None, digest):
+                    if {server[item.id], rows[item.id].server_sha256} - {None, digest}:
                         ended[item.id] = (ItemState.FAILED, _SENT_OTHER)
-                    server[item.id] = digest
+                    server[item.id] = self._fetched[item.id] = digest
         messages = sorted({row.message for row in rows.values() if row.message is not None})
         files = {
             row_id: (path, name, digest, missing)

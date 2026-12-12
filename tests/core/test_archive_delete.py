@@ -849,3 +849,47 @@ def test_a_job_resumes_only_on_the_server_it_was_started_on(
     assert len(contents(server, "INBOX")) == 2
     plan = resume_job(vault, vault_db, cache, summary.job.id, host=HOST.upper(), username=USERNAME)
     assert plan.job is not None and plan.job.id == summary.job.id  # A host's case is DNS's.
+
+
+@pytest.mark.parametrize("left", [ItemState.WRITTEN, ItemState.VERIFIED])
+def test_a_resumed_run_deletes_only_what_it_fetched_itself(
+    cache: sqlite3.Connection,
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+    monkeypatch: pytest.MonkeyPatch,
+    left: ItemState,
+) -> None:
+    """A run cut off after its archive or verify step; then the same host, port and login reach
+    another mailbox, the config unchanged (a tunnel, or a DNS name pointed elsewhere), whose INBOX
+    has the same UIDVALIDITY. The digests the first run recorded stand for nothing there: the
+    resumed run fetches each message again, and deletes only one whose bytes it fetched and found
+    in the vault (D9, invariant 1)."""
+    first = plain_server(3)
+    sync(first, cache)
+
+    def cut_off(*args: object) -> list[object]:
+        raise ImapConnectionError("lost before the check")
+
+    with monkeypatch.context() as patch:
+        if left is ItemState.WRITTEN:
+            patch.setattr(jobs_module._DeleteRun, "_verify", cut_off)
+        else:
+            first.fail("UID MOVE")
+        stopped = clear(first, cache, vault, vault_db)
+    assert stopped is not None and stopped.error is not None
+    assert item_states(vault_db) == [(uid, left.value) for uid in (1, 2, 3)]
+    other = FakeImapServer()
+    other.add_folder("Trash", special_use="\\Trash")
+    for number in (7, 1, 9):  # UID 2 holds the bytes of the first server's UID 2.
+        other.add_message("INBOX", note(number), internal_date=WHEN)
+
+    (summary,) = job_summaries(vault_db)
+    plan = resume_job(vault, vault_db, cache, summary.job.id, host=HOST, username=USERNAME)
+    with other.connect() as session, other.connect_writable() as writer:
+        remover = Remover(writer, cache, ACCOUNT, server_delete=TRASH, trash="Trash")
+        again = run_archive_delete(session, vault, vault_db, plan, remover)  # type: ignore[arg-type]
+
+    assert sorted(contents(other, "INBOX")) == [1, 3]
+    assert (again.deleted, again.failed) == (1, 2)
+    assert item_states(vault_db) == [(1, "failed"), (2, "done"), (3, "failed")]
+    assert [why for _, _, why in again.problems] == [jobs_module._SENT_OTHER] * 2
