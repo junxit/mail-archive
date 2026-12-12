@@ -2536,9 +2536,10 @@ This is the phase that makes the app different from other clients.
   built-in `TextArea` or in `$EDITOR`. Includes attachments, signatures and templates.
 - **Identities and SMTP.** terminal-mail's model (shared SMTP servers, identities, Reply-To),
   sending through `smtplib` with retry and backoff.
-- **Outbox.** Each message is staged in the vault's `Outbox/` first, with an undo window (15 s to
-  5 min). A failed send stays in the Outbox with Retry. On success the message is appended to Sent
-  (except on Gmail, which saves it itself) and archived to the vault.
+- **Outbox.** Each message is staged in the vault's `Outbox/` first, with an undo window (0 to
+  300 seconds, `undo_send_seconds`, 15 by default). A failed send stays in the Outbox with Retry.
+  On success the message is appended to Sent (except on Gmail, which saves it itself) and
+  archived to the vault.
   - As #18 built it (`core/outbox.py`, vault migration 0016): the staged file,
     `Local/<account>/Outbox/cur/L<hash>:2,S.eml`, is never rewritten, renamed or removed but by
     Discard, which moves it to the vault bin (D9, invariant 5); once filed it is the vault's copy
@@ -2547,8 +2548,12 @@ This is the phase that makes the app different from other clients.
     the step it starts, and triggers let it move only forward. A message left sending, by a run
     that stopped or a connection lost while the message was on its way, is never sent again but
     by the user's `outbox retry --resend`; a lock per message tells one another run is sending
-    from one a run left. The Sent folder's server copy still reads server only until Sent is
-    archived, which writes a second file of the same bytes.
+    from one a run left. The outbox holds a message once: the same Message-ID, or, for a file
+    without one, which `prepare()` gives a new one each time, the same bytes as given
+    (`source_sha256`), is refused until the first is discarded. Gmail saves only what its own
+    SMTP server sends for a Gmail account; sent through another, the message is appended to
+    Sent Mail. The Sent folder's server copy still reads server only until Sent is archived,
+    which writes a second file of the same bytes.
 - **Drafts.** Saved locally automatically, and optionally appended to the server's Drafts.
 
 **Exit criteria**
@@ -2556,6 +2561,9 @@ This is the phase that makes the app different from other clients.
 1. Send, reply and forward work through two providers.
 2. If the app is killed during the undo window, the message is still in the Outbox after restart,
    and nothing is sent twice (the Message-ID is checked before a resend).
+   - Not built in #18: nothing checks the Message-ID before a resend. A message left sending
+     goes again only by the user's `outbox retry --resend`, after they check with a recipient
+     or in their Sent folder. Whether a check comes later is the owner's call.
 
 ### Phase 5: safety, insight and automation
 
