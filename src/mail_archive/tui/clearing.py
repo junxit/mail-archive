@@ -53,6 +53,7 @@ hands the engine, in :func:`_delete_with` alone (``tests/core/test_read_only_ses
 
 import logging
 import sqlite3
+import threading
 from collections import Counter
 from collections.abc import Callable, Collection
 from contextlib import closing, nullcontext
@@ -236,7 +237,8 @@ def review(
     *,
     words: str,
     logins: Logins,
-) -> Review:
+    cancel: threading.Event | None = None,
+) -> Review | None:
     """Make a bulk action's dry run, for its review, on a thread worker: it changes nothing.
 
     Args:
@@ -246,9 +248,12 @@ def review(
         action: What it does.
         words: The dates, as the dialog called them.
         logins: How the run logs in, read-only.
+        cancel: Set, as ``Esc`` on the first step sets it, to drop the review: its login isn't
+            sent once it is set, even after waiting for another login of the account.
 
     Returns:
-        The review; one with only a ``problem`` when the dry run couldn't be made.
+        The review; one with only a ``problem`` when the dry run couldn't be made; None when it
+        was cancelled.
     """
     account = request.account
     base = Review(request, action, words)
@@ -257,7 +262,7 @@ def review(
         if action in DELETES and logins.refuses(account):
             problem = f"Can't check the server: {logins.problem(account.id)}"
         else:
-            return _review(backends, config, base, logins)
+            return _review(backends, config, base, logins, cancel)
     except LoginRefused:  # Refused as the review's own login was made.
         problem = f"Can't check the server: {logins.problem(account.id)}"
     except (ImapError, CredentialError) as error:
@@ -269,14 +274,25 @@ def review(
     return Review(request, action, words, problem=one_line(problem))
 
 
-def _review(backends: Backends, config: Config, base: Review, logins: Logins) -> Review:
+def _review(
+    backends: Backends,
+    config: Config,
+    base: Review,
+    logins: Logins,
+    cancel: threading.Event | None,
+) -> Review | None:
     """Do what :func:`review` says, raising what it can expect."""
     request, action = base.request, base.action
     account = request.account
     capabilities: frozenset[str] | None = None
     if action in DELETES:
-        with logins.log_in(account) as session:  # Read-only: it only asks what it offers.
+        session = _log_in_unless(logins, account, cancel)
+        if session is None:
+            return None
+        with session:  # Read-only: it only asks what it offers.
             capabilities = session.capabilities()
+    if cancel is not None and cancel.is_set():
+        return None
     mode = deletes_by(account.server_delete, capabilities or frozenset())
     vault = (
         open_vault(config.vault, check_mounts=backends.check_mounts)
@@ -343,6 +359,29 @@ def _review(backends: Backends, config: Config, base: Review, logins: Logins) ->
         refused=refused,
         rows=rows,
     )
+
+
+def _log_in_unless(
+    logins: Logins, account: Account, cancel: threading.Event | None
+) -> ImapSession | None:
+    """Log in read-only for a review, unless it is cancelled before the login is sent.
+
+    The login doesn't wait in turn behind another of the account's on its way: that one's
+    answer is waited for with nothing sent, then the cancel is looked at again, so a login
+    queued behind a sync's is never sent once ``Esc`` has closed the first step.
+
+    Returns:
+        The session, to be used in a ``with`` block; None when the review was cancelled.
+
+    Raises:
+        LoginRefused: If the server refuses the login, now or before.
+    """
+    while cancel is None or not cancel.is_set():
+        try:
+            return logins.log_in(account, waits=cancel is None)
+        except LoginInFlight:
+            logins.refuses(account)  # Waits for that login's answer, sending nothing.
+    return None
 
 
 def _ids(cache: sqlite3.Connection, request: ArchiveRequest) -> Collection[int] | None:

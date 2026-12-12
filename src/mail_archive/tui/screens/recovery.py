@@ -61,6 +61,7 @@ class RecoveryBanner(Confirmation[tuple[str, int] | None]):
         """
         super().__init__(**options)
         self.jobs = list(jobs)
+        self._answered = False
 
     def compose(self) -> Any:
         """Lay out what didn't finish, the jobs, and the keys.
@@ -103,17 +104,26 @@ class RecoveryBanner(Confirmation[tuple[str, int] | None]):
     def action_resume(self) -> None:
         """Resume the job highlighted, once the banner can have been read; one this build
         can't run rings the bell."""
+        if self._answered or not self.is_active:
+            return
         if not self._job.runnable:
             self.app.bell()
             return
         if self.ready():
-            self.dismiss((RESUME, self._job.job))
+            self._answer((RESUME, self._job.job))
 
     def action_cancel_job(self) -> None:
         """Cancel the job highlighted for good, once the banner can have been read."""
-        if self.ready():
-            self.dismiss((CANCEL, self._job.job))
+        if not self._answered and self.is_active and self.ready():
+            self._answer((CANCEL, self._job.job))
 
     def action_later(self) -> None:
         """Leave the jobs for the next start."""
-        self.dismiss(None)
+        if not self._answered and self.is_active:
+            self._answer(None)
+
+    def _answer(self, answer: tuple[str, int] | None) -> None:
+        """Close with an answer, once: a second key in the same read, after the first has
+        answered, does nothing, rather than dismiss another screen."""
+        self._answered = True
+        self.dismiss(answer)

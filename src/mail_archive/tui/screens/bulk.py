@@ -21,6 +21,7 @@ Every string from mail or a server, a folder's name or a server's refusal, is dr
 network: the app does, on its threads (D6).
 """
 
+import threading
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from datetime import date, tzinfo
@@ -239,7 +240,7 @@ class BulkScreen(ModalScreen[None]):
         tz: tzinfo | None,
         *,
         counter: Callable[[DateRange], Awaitable[int]],
-        review: Callable[[BulkChoice], None],
+        review: Callable[[BulkChoice, threading.Event], bool],
         **options: Any,
     ) -> None:
         """Make the first step.
@@ -250,7 +251,8 @@ class BulkScreen(ModalScreen[None]):
             today: What day it is in the time zone, which the presets count from.
             tz: The time zone; None for the local one (D18).
             counter: Counts the messages a range picks, on the app's data thread.
-            review: Asks the app for the review of what is picked.
+            review: Asks the app for the review of what is picked, with an event that cancels it;
+                says whether one is on its way.
             **options: Textual's screen options.
         """
         super().__init__(**options)
@@ -263,6 +265,9 @@ class BulkScreen(ModalScreen[None]):
         self._picked: DateRange | None = None
         self._why: str | None = None
         self._counted: int | None = None
+        # The review on its way, by the event that cancels it; None while the step takes picks.
+        self._reviewing: threading.Event | None = None
+        self._focus_before: Widget | None = None
 
     def compose(self) -> Any:
         """Lay out the rows: years, presets, a custom range, the actions; then the count.
@@ -373,9 +378,12 @@ class BulkScreen(ModalScreen[None]):
             self._show_count()
 
     def _show_count(self) -> None:
-        """Say how many messages the dates pick, or why none are."""
+        """Say how many messages the dates pick, or why none are; or, while their review is on
+        its way, that it is."""
         line = self.query_one("#bulk-count", Static)
-        if self._picked is None:
+        if self._reviewing is not None and self._picked is not None:
+            line.update(Text(f"Reviewing… {self._picked.words}", style="bold"))
+        elif self._picked is None:
             line.update(Text(self._why or "", style="bold"))
         elif self._counted is None:
             line.update(Text(f"Counting… {self._picked.words}", style="dim"))
@@ -391,16 +399,48 @@ class BulkScreen(ModalScreen[None]):
         return BulkChoice(self._picked, action)
 
     def action_next(self) -> None:
-        """Ask for the review of what is picked; with nothing picked, ring the bell."""
+        """Ask for the review of what is picked, and wait for it with the step inert, saying
+        "Reviewing…": no pick changes, and ``Enter`` does nothing, until the review shows, so it
+        is of what the step shows (#15's review). With nothing picked, or a review on its way,
+        ring the bell."""
         choice = self.choice
-        if choice is None:
+        if choice is None or self._reviewing is not None:
             self.app.bell()
             return
-        self._review(choice)
+        cancel = threading.Event()
+        self._reviewing = cancel
+        self._focus_before = self.app.focused
+        self._inert(True)
+        self._show_count()
+        if not self._review(choice, cancel):  # The app has another review on its way.
+            self._taking_picks()
+            self.app.bell()
 
     def action_close(self) -> None:
-        """Close, with nothing done."""
+        """Close, with nothing done. A review on its way is cancelled: its login isn't sent, if
+        it hasn't been, and it never shows."""
+        if self._reviewing is not None:
+            self._reviewing.set()
         self.dismiss(None)
+
+    def on_screen_resume(self) -> None:
+        """Back from the review, the step takes picks again."""
+        if self._reviewing is not None:
+            self._taking_picks()
+
+    def _taking_picks(self) -> None:
+        """Take picks again, with the focus where it was."""
+        self._reviewing = None
+        self._inert(False)
+        self._show_count()
+        if self._focus_before is not None and self._focus_before.is_attached:
+            self._focus_before.focus()
+        self._focus_before = None
+
+    def _inert(self, inert: bool) -> None:
+        """Make the rows take no keys, or take them again."""
+        for widget in self.query("Choices, Input"):
+            widget.disabled = inert
 
 
 @dataclass(frozen=True, slots=True)
@@ -444,6 +484,7 @@ class ReviewScreen(Confirmation[Started | None]):
         super().__init__(**options)
         self.review = review
         self._glyphs = glyphs
+        self._started = False  # Whether it has been answered: started, or sent back.
 
     @property
     def _asks_to_type(self) -> bool:
@@ -466,7 +507,7 @@ class ReviewScreen(Confirmation[Started | None]):
             if review.action is Action.ARCHIVE_DELETE and review.startable:
                 with Horizontal(classes="bulk-row"):
                     yield Static(Text("Verify"), classes="bulk-label")
-                    yield Static(Text("[x] re-read from the disk  "), classes="bulk-word")
+                    yield Static(Text("always re-read from disk · "), classes="bulk-word")
                     yield Checkbox("re-fetch from the server", id="review-refetch")
             with Horizontal(classes="bulk-foot"):
                 if self._asks_to_type:
@@ -495,12 +536,15 @@ class ReviewScreen(Confirmation[Started | None]):
                 (f"{count(plain.messages, 'email')} · {size(plain.size)} on the server", "")
             )
             if plain.in_vault:
+                # Mail in Trash is still on the server: only copy once Trash is emptied, unless
+                # the account expunges (D9, invariant 3; D10).
+                then = (
+                    f"as {only} only copy at once"
+                    if review.server_delete == EXPUNGE
+                    else f"with server copy in Trash; {only} only copy once Trash is emptied"
+                )
                 said.append(
-                    (
-                        f"  {vault} {plain.in_vault:,} in your vault: each stays there, as {only} "
-                        "only copy",
-                        "",
-                    )
+                    (f"  {vault} {plain.in_vault:,} in your vault: each stays there, {then}", "")
                 )
             if plain.not_in_vault:
                 said.append(
@@ -536,6 +580,8 @@ class ReviewScreen(Confirmation[Started | None]):
         places = self._glyphs.places
         vault, only = places[Place.IN_VAULT], places[Place.ONLY_COPY]
         if review.messages == 0:
+            if review.action is Action.ARCHIVE and review.plan is not None and review.plan.in_vault:
+                return [("Nothing to archive: your vault holds all of it already.", "bulk-warning")]
             verb = review.action.value.lower()
             return [(f"Nothing to {verb}: the last sync found no such mail here.", "bulk-warning")]
         if review.action is Action.ARCHIVE:
@@ -579,7 +625,7 @@ class ReviewScreen(Confirmation[Started | None]):
         if review.server_delete == EXPUNGE:
             return "Server copies are expunged: gone from the server for good."
         where = one_line(review.trash or "Trash")
-        words = f"Server copies go to {where}, which the server empties in its own time."
+        words = f"Server copies go to {where}, still on the server until it is emptied."
         if review.overridden:
             words += " On Gmail, deleting moves mail to Trash, whatever server_delete says."
         return words
@@ -596,7 +642,10 @@ class ReviewScreen(Confirmation[Started | None]):
 
     def action_start(self) -> None:
         """Start, once DELETE is typed for a delete action, and what the review shows can have
-        been read; else ring the bell and say why not."""
+        been read; else ring the bell and say why not. Only once: a second ``Enter`` in the same
+        read, after the first has started it, does nothing, rather than dismiss another screen."""
+        if self._started or not self.is_active:
+            return
         review = self.review
         if not review.startable:
             self.app.bell()
@@ -614,8 +663,12 @@ class ReviewScreen(Confirmation[Started | None]):
         refetch = self.query("#review-refetch")
         if review.action is Action.ARCHIVE_DELETE and refetch:
             verify = REFETCH if self.query_one("#review-refetch", Checkbox).value else HASH
+        self._started = True
         self.dismiss(Started(verify))
 
     def action_back(self) -> None:
-        """Go back a step, with nothing sent."""
+        """Go back a step, with nothing sent; not once started."""
+        if self._started or not self.is_active:
+            return
+        self._started = True
         self.dismiss(None)

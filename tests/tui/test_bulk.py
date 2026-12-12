@@ -9,12 +9,14 @@ demo servers; those that start a job have a demo of their own, whose servers it 
 """
 
 import sqlite3
+import threading
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import closing, contextmanager
 from datetime import UTC, timedelta
 
 import pytest
 import tomlkit
+from textual import events
 from textual.pilot import Pilot
 from textual.widgets import Input, Static
 
@@ -37,20 +39,22 @@ from mail_archive.core.jobs import (
     start_archive_delete,
     start_plain_delete,
 )
+from mail_archive.core.logins import LoginInFlight
 from mail_archive.core.models import RawMessage
 from mail_archive.core.state import attach_vault
 from mail_archive.core.sync import sync_account
 from mail_archive.core.vault import open_vault
 from mail_archive.demo.fake_server import FakeImapSession
 from mail_archive.demo.mailbox import DemoMailbox
-from mail_archive.tui import writing
+from mail_archive.tui import clearing, live, writing
 from mail_archive.tui.app import MailArchiveApp
 from mail_archive.tui.archiving import ArchiveRequest
 from mail_archive.tui.clearing import ACTIONS, Action, Review
-from mail_archive.tui.screens.bulk import BulkScreen, Choices, ReviewScreen
+from mail_archive.tui.screens.bulk import CONFIRM_WORD, BulkScreen, Choices, ReviewScreen
 from mail_archive.tui.screens.recovery import RecoveryBanner
 from mail_archive.tui.widgets.explorer import ExplorerTree
 from mail_archive.tui.widgets.message_list import MessageList
+from mail_archive.tui.widgets.sidebar import Sidebar
 from mail_archive.tui.work import Job, JobProgress, Reporter
 from tests.messages import note
 from tests.tui.helpers import NOW, SIZE, app_on, config_of, screen_text, settle
@@ -408,8 +412,12 @@ async def test_d_reviews_the_cursors_message_then_archives_and_deletes_it(
         screen = app.screen
         assert isinstance(screen, ReviewScreen)
         assert screen.review.request.ids == ids
-        words = "the message" if len(ids) == 1 else f"{len(ids)} messages"
-        assert f"Archive & delete · {words} · Work" in "\n".join(screen_text(app))
+        if len(ids) == 1:  # Named by its subject, which the demo's mail all has.
+            assert row.subject
+            words = row.subject
+        else:
+            words = f"{len(ids)} messages"
+        assert f"Archive & delete · {words} · Work" in " ".join(" ".join(screen_text(app)).split())
         before = server_uids(demo, "INBOX")
         await type_and_enter(pilot, "DELETE")
         await until(pilot, lambda: app.screen is not screen, "the start")
@@ -894,3 +902,201 @@ async def test_a_bulk_delete_killed_midway_is_in_the_banner_and_resume_finishes_
     rows = deleted_mail(demo)
     assert len(rows) == journaled and {row[2] for row in rows} == uids
     assert not uids & set(server_uids(demo, "INBOX"))
+
+
+# --- The review's steps, as #15's review of 2026-12-12 probed them ----------------------------
+
+
+def at_once(app: MailArchiveApp, *keys: tuple[str, str | None]) -> None:
+    """Post keys as a terminal sends them when they come in one read: no wait between them."""
+    driver = app._driver
+    assert driver is not None
+    for key, char in keys:
+        event = events.Key(key, char)
+        event.set_sender(app)
+        driver.send_message(event)
+
+
+def screens(app: MailArchiveApp) -> list[str]:
+    """The screens on the app's stack, by class."""
+    return [type(each).__name__ for each in app.screen_stack]
+
+
+async def test_d_from_the_sidebar_reviews_nothing_the_screen_hides(
+    demo_mailbox: DemoMailbox,
+) -> None:
+    """``D`` with the sidebar focused, while Explorer's tree hides the list, reviews nothing:
+    never the hidden list's cursor; the note says where ``D`` works."""
+    app = app_on(demo_mailbox)
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot)
+        await to_folder(pilot, app, WORK, "INBOX")
+        await pilot.press("l")
+        await settle(pilot)
+        await pilot.press("v")
+        await settle(pilot)
+        assert app._tree_shown()
+        await pilot.press("h")
+        await settle(pilot)
+        assert app.focused is app.query_one(Sidebar)
+        await pilot.press("D")
+        await pilot.pause(0.3)
+        await settle(pilot, jobs=False)
+        assert screens(app) == ["MainScreen"] and not app._reviewing
+        assert notes(app)[-1].startswith("D works on the list's selection or message")
+
+
+@pytest.mark.parametrize("expunge", [False, True], ids=["to-trash", "expunged"])
+async def test_deletes_review_says_vault_mail_reads_server_copy_in_trash_until_it_is_emptied(
+    demo: DemoMailbox, expunge: bool
+) -> None:
+    """Delete's review in trash mode never says the vault's copies become only copy at once:
+    they read "server copy in Trash" until Trash is emptied (D9, invariant 3; D10); when the
+    account expunges, they are only copy at once."""
+    if expunge:
+        expunging(demo)
+    app = app_on(demo)
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot)
+        await open_bulk(pilot, app)
+        await pick(pilot, app, "presets", list(Preset).index(Preset.ALL))
+        await pick(pilot, app, "actions", ACTIONS.index(Action.DELETE))
+        screen = await review(pilot, app)
+        text = " ".join(str(each.render()) for each in screen.query(Static))
+    assert screen.review.plain is not None and screen.review.plain.in_vault > 0
+    stays = f"{screen.review.plain.in_vault:,} in your vault: each stays there,"
+    if expunge:
+        assert f"{stays} as ⊘ only copy at once" in text
+    else:
+        assert f"{stays} with server copy in Trash; ⊘ only copy once Trash is emptied" in text
+        assert "as ⊘ only copy" not in text
+
+
+def gate_the_review_login(
+    monkeypatch: pytest.MonkeyPatch, gate: threading.Event, sent: list[bool]
+) -> None:
+    """Have the review's login find another login of the account on its way, and wait for
+    that one's answer until the gate opens; keep each login the review sends."""
+    asked: list[bool] = []
+    real = live.Logins.log_in
+    real_refuses = live.Logins.refuses
+
+    def log_in(self: live.Logins, account: object, *, waits: bool = True) -> object:
+        if not asked:
+            asked.append(waits)
+            raise LoginInFlight("another login of the account is on its way")
+        sent.append(waits)
+        return real(self, account, waits=waits)  # type: ignore[arg-type]
+
+    def refuses(self: live.Logins, account: object) -> bool:
+        if asked:  # Waiting for the login on its way.
+            gate.wait(20)
+        return real_refuses(self, account)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(live.Logins, "log_in", log_in)
+    monkeypatch.setattr(live.Logins, "refuses", refuses)
+
+
+async def test_esc_while_deletes_review_waits_to_log_in_sends_no_login_and_shows_nothing(
+    demo_mailbox: DemoMailbox, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``Esc`` on the first step while Delete's review waits for another login of the account
+    closes the step and cancels the review: its own login is never sent, and no review shows
+    over the main screen (criterion 4)."""
+    gate, sent = threading.Event(), []
+    app = app_on(demo_mailbox)
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot)
+        await open_bulk(pilot, app)
+        await pick(pilot, app, "actions", ACTIONS.index(Action.DELETE))
+        gate_the_review_login(monkeypatch, gate, sent)
+        await pilot.press("enter")
+        await until(pilot, lambda: "Reviewing…" in count_line(app), "the review asked for")
+        await pilot.press("escape")
+        await until(pilot, lambda: screens(app) == ["MainScreen"], "the step closed")
+        gate.set()
+        await until(pilot, lambda: not app._reviewing, "the review dropped")
+        await settle(pilot, jobs=False)
+        assert screens(app) == ["MainScreen"]
+    assert sent == []
+
+
+async def test_the_first_step_takes_no_pick_while_its_review_is_made(
+    demo_mailbox: DemoMailbox, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """While its review is made, the first step says "Reviewing…" and takes no pick: keys
+    change nothing, so the review that shows is of what the step showed; back from it, the step
+    takes picks again."""
+    gate, sent = threading.Event(), []
+    app = app_on(demo_mailbox)
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot)
+        screen = await open_bulk(pilot, app)
+        await pick(pilot, app, "actions", ACTIONS.index(Action.DELETE))
+        picked = screen.choice
+        assert picked is not None
+        gate_the_review_login(monkeypatch, gate, sent)
+        await pilot.press("enter")
+        await until(pilot, lambda: "Reviewing…" in count_line(app), "the review asked for")
+        await pilot.press("tab", "right", "right", "enter")
+        await pilot.pause(0.2)
+        assert screen.choice == picked and app.screen is screen
+        gate.set()
+        shown = await review_shown(pilot, app)
+        assert shown.review.words == picked.picked.words
+        assert shown.review.action is Action.DELETE and len(sent) == 1
+        await pilot.press("escape")
+        await until(pilot, lambda: app.screen is screen, "back to the first step")
+        await until(pilot, lambda: "selected" in count_line(app), "the count again")
+        assert not any(each.disabled for each in screen.query(Choices))
+
+
+async def review_shown(pilot: Pilot[None], app: MailArchiveApp) -> ReviewScreen:
+    """Wait for a review to show."""
+    await until(pilot, lambda: isinstance(app.screen, ReviewScreen), "the review")
+    await settle(pilot, jobs=False)
+    screen = app.screen
+    assert isinstance(screen, ReviewScreen)
+    return screen
+
+
+async def test_two_enters_in_one_read_after_delete_start_one_job_and_crash_nothing(
+    demo: DemoMailbox,
+) -> None:
+    """``DELETE`` typed in ``D``'s review, then ``Enter`` twice in one read: one job starts, the
+    main screen stays, and nothing is dismissed twice."""
+    app = app_on(demo)
+    started = record_jobs(app)
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot)
+        await to_folder(pilot, app, WORK, "INBOX")
+        await pilot.press("l")
+        await settle(pilot)
+        await pilot.press("D")
+        await review_shown(pilot, app)
+        await pilot.press(*CONFIRM_WORD)
+        await pilot.pause()
+        at_once(app, ("enter", "\r"), ("enter", "\r"))
+        await pilot.pause(0.5)
+        await until(pilot, lambda: writing.KIND not in app.jobs, "the job", 120)
+        await settle(pilot)
+        assert screens(app) == ["MainScreen"]
+    assert [job.words for job in started] == [clearing.WORDS]
+
+
+async def test_two_rs_in_one_read_in_the_banner_resume_the_job_once(demo: DemoMailbox) -> None:
+    """``r`` twice in one read in the recovery banner resumes the job once, and the main screen
+    stays."""
+    killed_after_a_batch(demo)
+    app = app_on(demo)
+    started = record_jobs(app)
+    async with app.run_test(size=SIZE) as pilot:
+        await until(pilot, lambda: isinstance(app.screen, RecoveryBanner), "the banner")
+        await settle(pilot, jobs=False)
+        await pilot.pause(0.1)
+        at_once(app, ("r", "r"), ("r", "r"))
+        await pilot.pause(0.5)
+        await until(pilot, lambda: writing.KIND not in app.jobs, "the resume", 120)
+        await settle(pilot)
+        assert screens(app) == ["MainScreen"]
+    assert len(started) == 1

@@ -928,11 +928,13 @@ waits:
   arrow keys, `space` or a click do.
 - **The review** counts what the action would do, as `--dry-run` does, changing nothing: the
   messages and their size on the server, how many your vault holds, how many it will archive
-  first, how many become only copy, where the server's copies go, and how each copy is checked
-  (tick re-fetch to fetch each message again too, as `--verify refetch` does). Archive starts
-  on `enter`; Delete and Archive & delete only once `DELETE` is typed. `esc` goes back a step,
-  before anything is sent. On a server without MOVE or UIDPLUS, the delete actions say why, and
-  start nothing.
+  first, how many become only copy (at once if the account expunges; with Trash, they read
+  "server copy in Trash" until it is emptied), where the server's copies go, and how each copy
+  is checked (tick re-fetch to fetch each message again too, as `--verify refetch` does).
+  Archive starts on `enter`; Delete and Archive & delete only once `DELETE` is typed. While the
+  review is made, the first step says "Reviewing…" and takes no picks; `esc` there cancels it,
+  before its login is sent. `esc` on the review goes back a step, before anything is sent. On a
+  server without MOVE or UIDPLUS, the delete actions say why, and start nothing.
 - **Delete** is a plain delete: it keeps no copy, and its review says how many of the messages
   your vault doesn't hold. The mail goes where `server_delete` sends archive & delete's, to
   Trash by default, and always to Trash on Gmail; each message is written down in the
@@ -945,7 +947,8 @@ waits:
   is synced, while the review is open is left alone, and a folder renumbered since has nothing
   deleted.
 - **`D`** reviews archive & delete of the list's selection, else the message or conversation,
-  or in Explorer the groups `e` would take; one account's mail at a time.
+  or in Explorer the groups `e` would take; one account's mail at a time. From the sidebar it
+  takes nothing, since no message there is chosen: `B` takes a folder's mail by its dates.
 - **Progress** shows in the status bar, and `ctrl+x` stops the job between batches, with
   nothing more sent. A job a lost connection stopped waits for the banner at the next start, or
   `mail-archive jobs resume`.
