@@ -172,7 +172,13 @@ GUARD_WRITE = ("core/imap_guard.py", "GuardedConnection.send", "super().send(rea
 
 #: Findings admitted on review, by module, function (``"Class.method"``, or ``""`` for the
 #: module's top level), rule and name, each with the reason it does no network I/O.
-EXCEPTIONS: dict[tuple[str, str, str, str], str] = {}
+EXCEPTIONS: dict[tuple[str, str, str, str], str] = {
+    ("core/send.py", "connect_smtp", "socket use", "settimeout"): (
+        "once logged in, gives the SMTP connection's socket the timeout a big message's handing "
+        "over needs, after connecting and logging in under CONNECT_TIMEOUT; it reads and writes "
+        "nothing (#461)"
+    ),
+}
 
 POLICY = Policy(ALLOWLIST, GUARDED_CLASSES, GUARD_WRITE, EXCEPTIONS)
 
