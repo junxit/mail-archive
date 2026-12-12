@@ -3766,6 +3766,12 @@ def run_archive_delete(
     that died is written down first. A cancel stops between batches, and before a batch's
     delete step: nothing is sent once it is set.
 
+    The sessions aren't checked against the job's host, port and username, since a session
+    doesn't know them: the caller opens both from the one account it gave
+    :func:`start_archive_delete` or :func:`resume_job`, as ``cli.py`` does. Both on another
+    server than the job's, a run deletes only mail whose bytes it fetched there and found in the
+    vault; but sessions on two servers could verify a UID on one and delete it on the other.
+
     Args:
         session: A logged-in, read-only session on the account's server, for the archive and
             verify steps.
