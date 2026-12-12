@@ -10,6 +10,14 @@ the connection first.
 ``vault.db`` is in rollback-journal mode, so a writer's commit, such as an archive job's
 (#29), can make a reader wait; on this thread that delays a page, never a key press.
 
+**Checkpoints.** The thread's own writes, the UI state and the index of each message opened,
+never checkpoint ``cache.db``'s log: SQLite has the commit that takes the log past 1,000 pages
+copy it into the database and flush both before it returns, which kept an opened message's
+indexing, and whatever the UI handed the thread next, waiting up to 590 ms on a slow disk
+(#439). A thread of its own checkpoints the log every :data:`CHECKPOINT_SECONDS` instead, on a
+connection of its own, which holds up neither the thread's reads nor its writes; other
+connections, such as a sync's, still checkpoint it as their commits fill it.
+
 **Changes from elsewhere.** :meth:`MailData.changed` tells whether another connection has
 committed to either database since it last looked, by ``PRAGMA data_version``: another
 process, such as a ``mail-archive sync``, or the TUI's own jobs, which have connections of
@@ -30,20 +38,24 @@ import contextlib
 import queue
 import sqlite3
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from contextlib import ExitStack
 from pathlib import Path
 from typing import Any
 
 from textual.worker import NoActiveWorker, get_current_worker
 
-from mail_archive.core.db import CACHE, CACHE_FILE
+from mail_archive.core.db import CACHE, CACHE_FILE, DatabaseError
 from mail_archive.core.db import connect as connect_database
 from mail_archive.core.state import VAULT_SCHEMA, attach_vault
 from mail_archive.core.vault import MARKER, VaultError, _unreachable, archived_accounts, open_vault
 
 #: How often the thread looks up from an empty queue, to see whether it was cancelled.
 _POLL_SECONDS = 0.25
+
+#: How often a thread of its own checkpoints ``cache.db``'s log, in seconds: the data thread's
+#: writes add about 60 KiB to it for each message opened and indexed (#439).
+CHECKPOINT_SECONDS = 30.0
 
 
 class DataUnavailable(Exception):
@@ -125,6 +137,7 @@ class MailData:
                 self._ready.set_exception(DataUnavailable(_why(error)))
                 self._fail_waiting()
                 return
+            stack.enter_context(self._checkpointing())  # Stopped before the connection closes.
             self._ready.set_result(None)
             while not self._stopped.is_set() and not (worker is not None and worker.is_cancelled):
                 try:
@@ -153,7 +166,9 @@ class MailData:
         archived_accounts(self.vault_root, strict=True, check_mounts=mounts)
         self.data_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         cache = stack.enter_context(
-            contextlib.closing(connect_database(self.data_dir / CACHE_FILE, CACHE))
+            contextlib.closing(
+                connect_database(self.data_dir / CACHE_FILE, CACHE, checkpoints=False)
+            )
         )
         stack.enter_context(self._attachment)
         self._attach(cache)
@@ -202,6 +217,43 @@ class MailData:
     def _forget_connection(self) -> None:
         """Stop :meth:`stop` interrupting a connection that is closing."""
         self._connection = None
+
+    @contextlib.contextmanager
+    def _checkpointing(self) -> Iterator[None]:
+        """Checkpoint ``cache.db``'s log on a thread of its own while the block runs, since the
+        data thread's commits don't (#439).
+
+        Yields:
+            Nothing; the thread stops, and is joined, as the block ends.
+        """
+        done = threading.Event()
+        thread = threading.Thread(
+            target=self._checkpoint, args=(done,), name="cache-checkpoints", daemon=True
+        )
+        thread.start()
+        try:
+            yield
+        finally:
+            done.set()
+            thread.join()
+
+    def _checkpoint(self, done: threading.Event) -> None:
+        """Checkpoint ``cache.db``'s log every :data:`CHECKPOINT_SECONDS` until told to stop, on
+        a connection of its own: a passive checkpoint, which waits for no reader or writer, and
+        does nothing when the log holds nothing new. One that fails costs only a longer log, which
+        the next, another connection's commit or the last connection's close checkpoints.
+
+        Args:
+            done: Set to stop.
+        """
+        try:
+            connection = connect_database(self.data_dir / CACHE_FILE, CACHE)
+        except sqlite3.Error, DatabaseError:  # The data thread's own connection reads on.
+            return
+        with contextlib.closing(connection):
+            while not done.wait(CHECKPOINT_SECONDS):
+                with contextlib.suppress(sqlite3.Error):
+                    connection.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
 
     def _run(self, cache: sqlite3.Connection, request: _Request) -> None:
         """Run one request, unless its caller no longer wants it."""

@@ -1689,6 +1689,17 @@ message from a label folder only removes the label, so the mail stays in All Mai
   `tests/bench/test_locks_bench.py` times both in CI's bench job (#166): an opened message's
   lookup and indexing while an archive plan holds `vault.db`'s write lock, and how long each of
   a sync's write transactions holds `cache.db`'s.
+- **The data thread never checkpoints `cache.db`'s log (#439).** SQLite has the commit that
+  takes a WAL log past 1,000 pages checkpoint it: copy its pages into the database and flush
+  both to the disk before the commit returns. On the data thread that was, now and then, an
+  opened message's indexing, about one in sixty where nothing else writes, and whatever the UI
+  handed the thread next waited for it: 2 to 15 ms on CI's runners, up to 590 ms on a slow
+  disk. The data thread's
+  connection turns the automatic checkpoint off (`connect(..., checkpoints=False)`), and a
+  thread of its own checkpoints the log every 30 seconds, passively, on a connection of its
+  own, which holds up neither the data thread's reads nor its writes. The other connections,
+  such as a sync's, still checkpoint it as their commits fill it, and the last to close
+  checkpoints what is left.
 - **How long each write holds its lock (#241).** An archive plan holds `vault.db`'s write lock a
   transaction at a time: its first, which selects the mail and journals the first 5,000 items,
   0.32 to 0.40 s of a 50,000-message plan's 0.52 to 0.72 s on CI's runners, then each further
@@ -1701,7 +1712,14 @@ message from a label folder only removes the label, so the mail stays in All Mai
   500 rows at most (§5.5), 18 to 22 ms at the median and 96 at the longest, where a folder's
   threading in one transaction held it 1.4 to 1.7 s; so an opened message's indexing (#113)
   waits for one batch at the most. The lock bench bounds the lookup at the reader's bound on an
-  open, 100 ms, and every batch of either at 500 ms.
+  open, 100 ms, the indexing at 100 ms too, and every batch of either at 500 ms. Its opener
+  connects as the data thread does, leaving the checkpoints to another connection. Where the
+  runner's disk is slow, the plan's commits take up to 400 ms, and the opens beside them wait as
+  long, a lookup for the lock and an indexing's commit at the file system (#439): that time is
+  the disk's, so the indexing is bounded but for any time a commit of the plan's was under way,
+  and a lookup over its bound passes if most of it was, 57 to 99% of each on a slow disk, where
+  a transaction holding the lock outside its commit, as before #241, keeps one waiting while
+  none is, 1 to 28% of it inside one.
 
 ## 6. TUI design
 
@@ -2051,9 +2069,14 @@ message from a label folder only removes the label, so the mail stays in All Mai
     it makes as many cards as stepping through one shows at once, the rest hidden, since a card
     made in a step takes frames of its own to lay out.
     `tests/bench/test_thread_bench.py` times each step through 300 messages in the UI
-    thread's time, all that it sets off counted, and bounds every step but the slowest at
-    40 ms and the median at 7.5 ms on a runner as fast as CI's typical one: one step may
-    take longer, as a spike of the runner's own can make one (#273). On another runner both
+    thread's time, all that it sets off counted, three times through, and bounds every step
+    at 40 ms by its middle time over the three passes, and the median step at 7.5 ms, on a
+    runner as fast as CI's typical one. A spike of the runner's own can make any one step
+    slow, but on one pass, where a slowness the app makes comes every pass: a bound on the
+    second slowest step of one pass failed one bench job of 232 that two such spikes took
+    past it (#273, #439). By its middle time the slowest step is the app's own, 29 to 33 ms,
+    where a busy wait of 60 ms at two steps of each pass reads 63 to 71 ms and a regression
+    that doubles every callback's time 60 to 66 (#439's probes). On another runner both
     bounds are scaled by how long a fixed reference takes there, timed after each step: Textual
     laying out a made message's text, with none of the app's code in it (#202). A loaded
     runner slows the reference as it slows the steps; a regression in the app slows the steps
@@ -2095,10 +2118,15 @@ message from a label folder only removes the label, so the mail stays in All Mai
     so a move of the thumb, a step that changes the cards shown, or a scroll that shows or hides
     cards above the text in view, also scrolls at once to where the card or the text will be,
     each card taken to be as tall as its message's card was, or as the cards on average.
-    The bench times each move of the thumb dragged through the 300 messages the same way, and
-    bounds every move but the slowest at 50 ms, #29's bound on one callback, and the median at
-    29 ms (#273): a move past the cards shown that laid out all 21 cards afresh, as each did
-    before the cards it shares were kept, takes the median past 33 ms.
+    The bench times each move of the thumb dragged through the 300 messages the same way,
+    three times to the bar's top and back, a move being a row and the way it is reached, and
+    bounds every move at 50 ms by its middle time over the three passes, #29's bound on one
+    callback, and the median at 29 ms (#273, #439): a move past the cards shown that laid out
+    all 21 cards afresh, as each did before the cards it shares were kept, takes the median
+    past 33 ms. A bound on the second slowest move failed two bench jobs of 232 on spikes of
+    the runner's, each on a row of its own; by its middle time the slowest move is the app's
+    own, up to row 1, 29 to 33 ms, where a busy wait of 60 ms at two moves of each pass reads
+    77 to 88 ms and doubled callbacks 59 to 65 (#439's probes).
 - **Progress appears in the status bar, never as a modal.** Toasts use Textual's `notify`.
 
 ### 6.2 Keys

@@ -21,7 +21,11 @@ synced into a header cache; :data:`ARCHIVED` of them are archived through core, 
   the rest a batch at a time, each batch in a transaction of its own (#241). It runs in a process
   of its own (:mod:`tests.bench.planning`), as ``mail-archive archive`` runs beside the TUI, so
   that what an open waits for is the lock, not the plan's turn at the GIL. Meanwhile mail is
-  opened as the reader bench opens it, and each open's lookup and indexing are timed apart.
+  opened as the reader bench opens it, on a connection that, as the TUI's data thread's, leaves
+  checkpointing ``cache.db``'s log to another (#439), and each open's lookup and indexing are
+  timed apart. Each of the plan's commits flushes ``vault.db`` to the disk, which on a slow disk
+  keeps a lookup, or an indexing's commit, waiting as long: the bounds allow for that time,
+  which is the disk's (#439).
 - **A sync batch.** The mailbox's sync is timed as it is made, on a connection of its own: how
   long each write transaction holds ``cache.db``'s write lock (:class:`Holds`), which is as long
   as an opened message's indexing can wait behind it. The batches of new header rows are
@@ -87,10 +91,19 @@ CACHED = 100
 #: 3.5 to 3.6 ms on CI's runners.
 TARGET = 0.100
 
-#: The bound on the longest an open's indexing takes while the plan runs: on CI's runners 5 to
-#: 15 ms. An indexing that waited for the plan, as before #113, takes what is left of it: 1.48 s
-#: on a Mac with ``index_body()`` back in ``transaction()``, and 1.76 s with the plan in batches
-#: too (#241), each of which takes the lock before the waiting indexing tries for it again.
+#: The bound on the longest an open's indexing takes while the plan runs, but for any time one of
+#: the plan's commits was under way: on CI's runners 5 to 25 ms at the longest in all but four
+#: of 73 bench jobs (#439). An indexing that waited for the plan, as before #113, takes what is
+#: left of it: with ``index_body()`` back in ``transaction()``, 531 ms on CI and 0.73 to 1.03 s on
+#: a slow disk (#439's probes), and 1.48 s on a Mac, 1.76 s with the plan in batches too (#241),
+#: each of which takes the lock before the waiting indexing tries for it again.
+#:
+#: Those four, 104 to 134 ms, came of the runner's disk, as #439's probes found. The commit that
+#: took ``cache.db``'s log past 1,000 pages checkpointed it, flushing the log and the database to
+#: the disk: up to 15 ms on most runners, and up to 590 ms on a slow disk, which the TUI's data
+#: thread paid too, so neither checkpoints now (:func:`open_until`). And on a slow disk an
+#: indexing's commit waits while one of the plan's commits flushes ``vault.db``, as long as it
+#: does, 54 to 286 ms beside commits of 57 to 390 ms: time that isn't counted.
 INDEX_LIMIT = 0.100
 
 #: The bound on the longest an open's lookup takes while the plan runs: the reader's bound on an
@@ -102,7 +115,18 @@ INDEX_LIMIT = 0.100
 #: no transaction outgrows it, and a lookup waits only for a commit: on CI, 1.2 to 8.4 ms at
 #: the longest, the commits 1 to 6 ms each, where the plan in one transaction kept one waiting
 #: 229 ms on the same runner.
+#:
+#: On a slow disk the plan's commits take up to 400 ms, and the lookups waiting for them up to
+#: 730 ms, spending 57 to 99% of it while one of them was under way, of each over this bound
+#: (#439's probes). A lookup kept waiting by a transaction that holds the lock outside its
+#: commit, as before #241, waits while none is: 1 to 28% of it inside one, 179 to 329 ms in all.
+#: So a lookup over this bound passes if more than :data:`STALLED` of it was spent while one of
+#: the plan's commits was under way.
 LOOKUP_LIMIT = TARGET
+
+#: The share of a lookup over :data:`LOOKUP_LIMIT` that must have been spent while one of the
+#: plan's commits was under way for the lookup to pass, as waiting for the disk, not the lock.
+STALLED = 0.5
 
 #: The bound on the longest a batch of new header rows holds ``cache.db``'s write lock: on CI's
 #: runners 112 to 139 ms at the longest, 45 to 53 ms at the median, in three bench jobs. On a
@@ -381,7 +405,8 @@ class Open:
 def open_until(stop: threading.Event, mailbox: Mailbox) -> list[Open]:
     """Open mail as the data thread does, an archived message and a cached one in turn, until
     told to stop: each looked up on a connection to ``cache.db`` with ``vault.db`` attached,
-    read and laid out, and the first time indexed for search on that connection.
+    read and laid out, and the first time indexed for search on that connection, which, as the
+    data thread's, leaves checkpointing ``cache.db``'s log to another connection (#439).
 
     Args:
         stop: Set to stop.
@@ -392,7 +417,7 @@ def open_until(stop: threading.Event, mailbox: Mailbox) -> list[Open]:
     """
     opens = []
     rows = [(VAULT, Origin.VAULT, mailbox.archived), (SERVER, Origin.CACHE, mailbox.cached)]
-    with closing(connect(mailbox.root / CACHE_FILE, CACHE)) as cache:
+    with closing(connect(mailbox.root / CACHE_FILE, CACHE, checkpoints=False)) as cache:
         with attach_vault(cache, mailbox.vault):
             rounds = 0
             while not stop.is_set():
@@ -412,6 +437,21 @@ def open_until(stop: threading.Event, mailbox: Mailbox) -> list[Open]:
                 rounds += 1
                 time.sleep(0.001)
     return opens
+
+
+def committing(began: int, ended: int, commits: list[tuple[int, int]]) -> float:
+    """How long one of the plan's commits was under way between two moments.
+
+    Args:
+        began: The first moment, by :func:`~tests.bench.planning.now`.
+        ended: The second.
+        commits: When each of the plan's commits began and ended, by the same clock, one after
+            another.
+
+    Returns:
+        The time, in seconds.
+    """
+    return sum(max(0, min(ended, end) - max(began, start)) for start, end in commits) / 1e9
 
 
 def p95(runs: list[float]) -> float:
@@ -436,8 +476,10 @@ async def test_an_opened_messages_indexing_never_waits_for_an_archive_plan(
     """While a plan of all the vault lacks holds ``vault.db``'s write lock, a transaction at a
     time, in a process of its own, mail opens in under 100 ms at the median; an open's indexing,
     which locks ``cache.db`` alone, never waits for the plan, taking under :data:`INDEX_LIMIT` at
-    the longest; and its lookup, which reads ``vault.db``, waits only while one of the plan's
-    transactions commits, taking under :data:`LOOKUP_LIMIT`."""
+    the longest but for any time one of the plan's commits was under way; and its lookup, which
+    reads ``vault.db``, waits only while one of the plan's transactions commits, taking under
+    :data:`LOOKUP_LIMIT`, or longer only if most of it was spent while one did, as on a slow
+    disk (#439)."""
     stop = threading.Event()
     opening = asyncio.create_task(asyncio.to_thread(open_until, stop, mailbox))
     try:
@@ -451,10 +493,19 @@ async def test_an_opened_messages_indexing_never_waits_for_an_archive_plan(
         opens = await opening
     began, ended = plan["began"], plan["ended"]
     held = [(end - start) / 1e9 for start, _, end in plan["held"]]
-    commits = [(end - committing) / 1e9 for _, committing, end in plan["held"]]
+    windows = [(start, end) for _, start, end in plan["held"]]
+    commits = [(end - start) / 1e9 for start, end in windows]
     during = [each for each in opens if each.began < ended and each.ended > began]
     lookups = [each.lookup for each in during]
-    indexing = [each.indexing for each in during if each.indexed]
+    indexed = [each for each in during if each.indexed]
+    indexing = [each.indexing for each in indexed]
+    outside = [each.indexing - committing(each.read, each.ended, windows) for each in indexed]
+    long = [
+        (each.lookup, committing(each.began, each.looked_up, windows) / each.lookup)
+        for each in during
+        if each.lookup >= LOOKUP_LIMIT
+    ]
+    said = ", ".join(f"{spent * 1000:.1f} ms ({share:.0%})" for spent, share in long)
     with capsys.disabled():
         print(f"\n  opening mail while an archive of {plan['planned']:,} messages is planned:")
         print(
@@ -468,11 +519,17 @@ async def test_an_opened_messages_indexing_never_waits_for_an_archive_plan(
             runs = [each.seconds for each in during if each.origin is origin]
             print(f"    {origin.value:<6} {len(runs):4} opens:     {spread(runs)}")
         print(f"    {len(lookups):4} lookups:           {spread(lookups)}")
+        if long:
+            print(
+                f"         over {LOOKUP_LIMIT * 1000:g} ms, with the share spent while one of"
+                f" the plan's commits was under way: {said}"
+            )
         print(f"    {len(indexing):4} of them indexed:  {spread(indexing)}")
+        print(f"         but for the plan's commits: {spread(outside)}")
     assert plan["planned"] > SIZE * 0.9
     assert indexing, "no open indexed a message while the plan ran"
-    assert max(indexing) < INDEX_LIMIT
-    assert max(lookups) < LOOKUP_LIMIT
+    assert max(outside) < INDEX_LIMIT
+    assert all(share > STALLED for _, share in long), said
     assert statistics.median(each.seconds for each in during) < TARGET
     assert len(during) >= 50 and len(indexing) >= 10  # Enough of each while the plan ran.
     # Long enough that an indexing that waited for the plan would miss INDEX_LIMIT: one that
