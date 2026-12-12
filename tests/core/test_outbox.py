@@ -208,6 +208,20 @@ def test_undisclosed_recipients_name_no_one_and_bcc_does() -> None:
     assert prepare(raw, now=NOW).recipients == ("b@example.com",)
 
 
+@pytest.mark.parametrize(
+    "bcc",
+    [b"Bcc:", b"Bcc: ", b"Bcc: (no one (at all))", b"Bcc:\r\n "],
+    ids=["empty", "a space", "a comment", "folded"],
+)
+def test_an_empty_bcc_names_no_one_and_is_no_error(bcc: bytes) -> None:
+    """RFC 5322 lets a Bcc name no one (§3.6.3): it adds no recipient, and goes nowhere."""
+    raw = b"From: a@example.com\r\nTo: b@example.com\r\n" + bcc + b"\r\nSubject: x\r\n\r\nHi\r\n"
+    prepared = prepare(raw, now=NOW)
+    assert prepared.recipients == ("b@example.com",)
+    assert bcc in prepared.data
+    assert b"Bcc" not in transmitted(prepared.data)
+
+
 def test_the_server_is_handed_the_message_without_its_bcc_field() -> None:
     """Bcc and its folded line go; every other byte stays; a message without Bcc goes as it is."""
     data = prepare(MESSAGE, now=NOW).data

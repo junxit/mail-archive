@@ -111,6 +111,8 @@ _FIELD_NAME = re.compile(rb"[!-9;-~]+")
 _ADDRESS = re.compile(r'[^\s@<>()\[\],;:"\\]+@[^\s@<>()\[\],;:"\\]+')
 # A group with no members, as "undisclosed-recipients:;" writes one.
 _EMPTY_GROUP = re.compile(r"\s*[^:;,<>@]+:\s*;\s*")
+# A comment with no comment inside it, quoted pairs allowed (RFC 5322 §3.2.2).
+_COMMENT = re.compile(r"\((?:[^()\\]|\\.)*\)")
 
 
 class OutboxError(Exception):
@@ -354,12 +356,18 @@ def _one(fields: Sequence[tuple[str, bytes]], name: str) -> str | None:
 
 
 def _addresses(fields: Sequence[tuple[str, bytes]], name: str) -> list[str]:
-    """Read the addresses of each field of a name, refusing any that can't be sent to."""
+    """Read the addresses of each field of a name, refusing any that can't be sent to.
+
+    A Bcc may name no one, only white space and comments (RFC 5322 §3.6.3); To, Cc and From
+    may not.
+    """
     found: list[str] = []
     for each, field in fields:
         if each != name:
             continue
         value = _value(field)
+        if name == "bcc" and _blank(value):
+            continue
         for _, address in email.utils.getaddresses([value]):
             if not address and _EMPTY_GROUP.fullmatch(value):
                 continue
@@ -368,6 +376,15 @@ def _addresses(fields: Sequence[tuple[str, bytes]], name: str) -> list[str]:
                 raise OutboxError(f"its {name.title()} holds {shown!r}, which isn't an address")
             found.append(address)
     return found
+
+
+def _blank(value: str) -> bool:
+    """Say whether a field's value is only white space and comments, RFC 5322's CFWS."""
+    while True:
+        stripped = _COMMENT.sub("", value)  # The innermost comments, each time round.
+        if stripped == value:
+            return not value.strip()
+        value = stripped
 
 
 def _recipients(fields: Sequence[tuple[str, bytes]]) -> tuple[str, ...]:
