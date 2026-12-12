@@ -891,9 +891,11 @@ reason), 1 when nothing could be done, and 130 when interrupted.
   `--folder` names All Mail.
 - **Never without a verified copy.** A message leaves the server only once its vault copy has
   been checked, in the same job, against the bytes the server sent and against the disk. A copy
-  that doesn't hold them fails, and its message stays: run `doctor`. Mail you removed from your
-  vault stays on the server too, even when you remove it while a job is open, and the command
-  says how many.
+  that doesn't hold them fails, and its message stays: run `doctor`. So does mail the server
+  has changed since it was archived, as some servers rebuild a message's MIME: `archive` never
+  fetches mail your vault holds already, so it doesn't save the new bytes. Mail you removed from
+  your vault stays on the server too, even when you remove it while a job is open, and the
+  command says how many.
 - **One server per job.** A job records the host, port and username its account pointed to. If
   you change any of them in the config file while a job is open, `jobs resume` refuses it, since
   its UIDs may name other mail there, and the same command starts a job of its own: point the

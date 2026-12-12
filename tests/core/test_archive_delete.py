@@ -791,6 +791,40 @@ def test_a_file_a_dead_run_left_is_compared_with_the_servers_bytes(
     assert item_states(vault_db) == [(1, "failed"), (2, "done")]
 
 
+def test_mail_whose_server_copy_changed_since_it_was_archived_stays_on_the_server(
+    cache: sqlite3.Connection,
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Mail archived earlier, whose server copy has other bytes now, as from a server that
+    rebuilds a message's MIME: its vault copy doesn't hold them, so it stays on the server, and
+    the failure says so plainly."""
+    server = plain_server(2)
+    sync(server, cache)
+    archive(server, cache, vault, vault_db)
+    real = FakeImapSession.fetch_messages
+
+    def rebuilt(self: FakeImapSession, uids: Iterable[int]) -> list[RawMessage]:
+        sent = []
+        for raw in real(self, uids):
+            if raw.uid == 1:
+                data = raw.data.replace(b"\r\n\r\n", b"\r\nX-Rebuilt: yes\r\n\r\n", 1)
+                raw = RawMessage(raw.uid, raw.flags, len(data), data)
+            sent.append(raw)
+        return sent
+
+    monkeypatch.setattr(FakeImapSession, "fetch_messages", rebuilt)
+    result = clear(server, cache, vault, vault_db)
+
+    assert result is not None and (result.deleted, result.failed) == (1, 1)
+    assert list(contents(server, "INBOX")) == [1]
+    ((_, uid, why),) = result.problems
+    assert uid == 1
+    assert why.startswith("the server's copy has other bytes than your vault's, as when a server")
+    assert why.endswith("so it wasn't deleted: it stays on the server")
+
+
 def test_mail_removed_from_the_vault_after_its_job_was_journaled_is_never_deleted(
     cache: sqlite3.Connection, vault: Vault, vault_db: sqlite3.Connection
 ) -> None:

@@ -3043,7 +3043,8 @@ _FILE_CHANGED = (
 )
 _NOT_SENT = "the server didn't send it to compare with its vault copy, so it wasn't deleted"
 _NOT_THE_SERVERS = (
-    "its vault copy doesn't hold the bytes the server sent for it, so it wasn't deleted"
+    "the server's copy has other bytes than your vault's, as when a server changes a message "
+    "after it was archived, so it wasn't deleted: it stays on the server"
 )
 _SENT_OTHER = "the server sent other bytes for it when fetched again, so it wasn't deleted"
 _LEFT_FOLDER = "it had left the folder before the delete, so nothing was sent for it"
