@@ -147,7 +147,7 @@ WRITABLE = frozenset(
         "move_messages",
         "Remover",  # Archive & delete's delete step, on its writable session (#14).
         "record_removed",
-        "delete_plainly",  # Bulk Delete's step, through a Remover (#15).
+        "run_plain_delete",  # Bulk Delete's journaled run, through a Remover (#15).
     }
 )
 

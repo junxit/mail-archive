@@ -2191,6 +2191,58 @@ def purge(
     return report
 
 
+def drop_copies(
+    vault: Vault, vault_db: sqlite3.Connection, entry_ids: Collection[int]
+) -> list[int]:
+    """Delete copies a plain delete kept of mail the server then kept after all (#15).
+
+    Bulk Delete keeps the bytes of cached mail that was never archived in the bin before it sends
+    a delete, so that an expunge can't leave the mail nowhere (:func:`put_copies`); a message
+    the server keeps doesn't need that copy. Each entry named goes as :func:`purge` deletes one
+    that is due: marked purging, its file deleted, its row dropped; so a crash between leaves
+    what a cut-short purge leaves, for the next bin operation's recovery (#147, #201). Only a
+    held ``deleted`` entry is dropped; any other is left as it is, and so is one whose file
+    can't be deleted, which is logged.
+
+    Args:
+        vault: The vault.
+        vault_db: ``vault.db``.
+        entry_ids: The entries.
+
+    Returns:
+        The entries dropped.
+
+    Raises:
+        VaultGone: If the vault's directory or marker is gone.
+    """
+    if not entry_ids:
+        return []
+    recover(vault, vault_db)
+    check_vault_present(vault.root)
+    dropped: list[int] = []
+    for entry_id in sorted(set(entry_ids)):
+        found = entry(vault_db, entry_id)
+        if found is None or found.state != "held" or found.reason != Reason.DELETED:
+            continue
+        with transaction(vault_db):
+            vault_db.execute("UPDATE bin SET state = 'purging' WHERE id = ?", (entry_id,))
+        try:
+            _delete(vault, found)
+        except _Unflushed as error:  # Gone, but the delete may not last: recovery ends it (#201).
+            logger.warning("vault bin entry %d: %s", entry_id, error.strerror or error)
+            continue
+        except (OSError, BinError) as error:
+            with transaction(vault_db):
+                vault_db.execute("UPDATE bin SET state = 'held' WHERE id = ?", (entry_id,))
+            logger.warning("couldn't drop vault bin entry %d: %s", entry_id, error)
+            continue
+        with transaction(vault_db):
+            vault_db.execute("DELETE FROM bin WHERE id = ?", (entry_id,))
+        _prune(vault, found)
+        dropped.append(entry_id)
+    return dropped
+
+
 @contextlib.contextmanager
 def _directories(vault: Vault, names: tuple[str, ...]) -> Iterator[list[int]]:
     """Open ``.bin/`` and the directories below it a level at a time, never following a link.

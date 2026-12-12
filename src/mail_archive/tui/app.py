@@ -3108,7 +3108,7 @@ class MailArchiveApp(App[None]):
             return
         if review.action is Action.DELETE:
             body = partial(
-                writing.bulk_delete,
+                clearing.bulk_delete,
                 backends=self.backends,
                 config=self.config,
                 request=request,
@@ -3116,7 +3116,7 @@ class MailArchiveApp(App[None]):
                 logins=self.logins,
                 batch_size=self.archive_batch_size,
             )
-            self.start_job(Job(writing.KIND, writing.BULK_WORDS), body)
+            self.start_job(Job(writing.KIND, clearing.DELETE_WORDS), body)
             return
         body = partial(
             clearing.archive_delete,

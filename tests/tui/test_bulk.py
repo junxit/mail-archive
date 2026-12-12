@@ -20,7 +20,7 @@ from textual.widgets import Input, Static
 
 from mail_archive.core import jobs as jobs_module
 from mail_archive.core.bulk import Preset, preset_range, today, year_range, years
-from mail_archive.core.clearing import Remover, trash_folder
+from mail_archive.core.clearing import Remover, run_plain_delete, trash_folder
 from mail_archive.core.db import CACHE, CACHE_FILE, connect
 from mail_archive.core.jobs import (
     TRASH,
@@ -32,8 +32,10 @@ from mail_archive.core.jobs import (
     plan_archive_delete,
     plan_plain_delete,
     run_archive_delete,
+    selected_rows,
     selection_counts,
     start_archive_delete,
+    start_plain_delete,
 )
 from mail_archive.core.models import RawMessage
 from mail_archive.core.state import attach_vault
@@ -352,8 +354,8 @@ async def test_delete_typed_archives_verifies_then_deletes_the_year(
 
 
 async def test_bulk_delete_moves_the_year_to_trash_and_writes_each_down(demo: DemoMailbox) -> None:
-    """Delete of a year, once DELETE is typed: a plain delete, its messages to Trash, each with
-    a deleted-mail row; nothing is journaled as a job."""
+    """Delete of a year, once DELETE is typed: a plain delete, journaled as a job of its own
+    kind, its messages to Trash, each with a deleted-mail row; the job ends done."""
     with opened(demo) as (cache, _):
         ((newest, number), *_) = years(cache, WORK, folder="INBOX", tz=UTC)
     before = set(server_uids(demo, "INBOX"))
@@ -376,6 +378,13 @@ async def test_bulk_delete_moves_the_year_to_trash_and_writes_each_down(demo: De
     assert len(rows) == number
     assert {row[3] for row in rows} == {"Trash"}
     assert archive_delete_jobs(demo) == []
+    with opened(demo) as (_, vault_db):
+        (summary,) = [
+            each
+            for each in job_summaries(vault_db, finished=100)
+            if each.job.kind == jobs_module.PLAIN_DELETE
+        ]
+    assert summary.job.state is JobState.DONE and summary.items == {"done": number}
 
 
 async def test_d_reviews_the_cursors_message_then_archives_and_deletes_it(
@@ -814,3 +823,74 @@ async def test_a_folder_renumbered_and_synced_after_the_review_has_nothing_delet
     assert len(server_uids(demo, "INBOX")) == before
     assert deleted_mail(demo) == []
     assert "renumbered" in said[-1] and "review it again" in said[-1]
+
+
+def bulk_delete_killed_after_a_batch(demo: DemoMailbox) -> tuple[int, int]:
+    """Start a Bulk Delete of the work account's INBOX, as the app would, and kill it after its
+    first batch of five, leaving its job active in the journal.
+
+    Returns:
+        The job's id, and how many messages it journaled.
+    """
+    account = next(each for each in config_of(demo.backends).accounts if each.id == WORK)
+    vault = open_vault(demo.vault_root)
+    server = demo.servers[WORK]
+    with opened(demo) as (cache, vault_db):
+        trash = trash_folder(cache, WORK)
+        plan = start_plain_delete(
+            vault,
+            vault_db,
+            cache,
+            WORK,
+            selected_rows(cache, WORK, folder="INBOX"),
+            host=account.host,
+            port=account.port,
+            username=account.username,
+            server_delete=TRASH,
+            trash=trash,
+            folder="INBOX",
+        )
+        assert plan.job is not None
+
+        def kill(done: int, total: int) -> None:
+            raise Killed
+
+        with server.connect_writable() as writer:
+            remover = Remover(writer, cache, WORK, server_delete=TRASH, trash=trash)
+            with pytest.raises(Killed):
+                run_plain_delete(
+                    remover, cache, vault, vault_db, plan, bodies=None, progress=kill, batch_size=5
+                )
+        assert job_summary(vault_db, plan.job.id).job.state is JobState.ACTIVE
+        return plan.job.id, plan.messages
+
+
+async def test_a_bulk_delete_killed_midway_is_in_the_banner_and_resume_finishes_it(
+    demo: DemoMailbox,
+) -> None:
+    """Bulk Delete is a journaled job (D9, invariant 6): killed after its first batch, it shows in
+    the recovery banner at the next start, as a Delete; ``r`` carries it on, and the job
+    finishes, every message written down once in the deleted-mail bin."""
+    job_id, journaled = bulk_delete_killed_after_a_batch(demo)
+    assert len(deleted_mail(demo)) == 5
+    app = app_on(demo)
+    async with app.run_test(size=SIZE) as pilot:
+        await until(pilot, lambda: isinstance(app.screen, RecoveryBanner), "the banner")
+        await settle(pilot, jobs=False)
+        assert f"Delete · {WORK} · INBOX · to Trash" in "\n".join(screen_text(app))
+        await pilot.press("r")
+        await until(pilot, lambda: not isinstance(app.screen, RecoveryBanner), "the banner gone")
+        await until(pilot, lambda: writing.KIND not in app.jobs, "the resume", 120)
+        await settle(pilot)
+        said = notes(app)[-1]
+    assert said.startswith("Deleted: ") and "deleted-mail bin" in said
+    with opened(demo) as (_, vault_db):
+        summary = job_summary(vault_db, job_id)
+        uids = {
+            uid
+            for (uid,) in vault_db.execute("SELECT uid FROM job_items WHERE job_id = ?", (job_id,))
+        }
+    assert summary.job.state is JobState.DONE and summary.items == {"done": journaled}
+    rows = deleted_mail(demo)
+    assert len(rows) == journaled and {row[2] for row in rows} == uids
+    assert not uids & set(server_uids(demo, "INBOX"))

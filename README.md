@@ -937,12 +937,18 @@ waits:
   your vault doesn't hold. The mail goes where `server_delete` sends archive & delete's, to
   Trash by default, and always to Trash on Gmail; each message is written down in the
   deleted-mail bin, with a copy in the vault bin of mail you opened but never archived, as `#`
-  does. `u` doesn't undo it, and Trash still holds it unless the account expunges.
+  does, made before its delete is sent. It is a job, written down in `vault.db` before each
+  delete goes, so a crash or a lost connection leaves it for the banner below, or for
+  `mail-archive jobs resume`, which asks the server what was deleted before sending anything
+  more. `u` doesn't undo it, and Trash still holds it unless the account expunges.
+- **What a delete takes** is the mail its review counted, and only that: mail that comes in, or
+  is synced, while the review is open is left alone, and a folder renumbered since has nothing
+  deleted.
 - **`D`** reviews archive & delete of the list's selection, else the message or conversation,
   or in Explorer the groups `e` would take; one account's mail at a time.
 - **Progress** shows in the status bar, and `ctrl+x` stops the job between batches, with
-  nothing more sent. Archive & delete the same mail again to carry on a job a lost connection
-  stopped.
+  nothing more sent. A job a lost connection stopped waits for the banner at the next start, or
+  `mail-archive jobs resume`.
 - **Unfinished jobs.** As the TUI starts, a banner lists each job a crash or a kill left
   unfinished, archives too: `r` resumes the one highlighted, as `jobs resume` does, `c` cancels
   it for good, as `jobs cancel` does, and `esc` leaves them for the next start.
@@ -1747,7 +1753,7 @@ mail-archive/
 │   │   ├── body_cache.py  the On Demand cache, bodies/: fetched mail, least recently used out first
 │   │   ├── bulk.py      bulk operations' date ranges: years, presets and custom days, in your zone
 │   │   ├── clearing.py  archive & delete's delete step: verified mail off the server, by UID alone,
-│   │   │                and Bulk Delete's plain delete through it
+│   │   │                and Bulk Delete's journaled run through it
 │   │   ├── db.py        SQLite connections, transactions and the migration runner
 │   │   ├── exchange.py  export as MBOX or .eml files, and import from them as a resumable job
 │   │   ├── files.py     replacing a file in one step
@@ -1755,7 +1761,7 @@ mail-archive/
 │   │   ├── imap.py      the IMAP session protocol, its errors and decoding helpers
 │   │   ├── imap_adapter.py  the sessions for real servers, read-only and writable, over IMAPClient and TLS
 │   │   ├── imap_guard.py    the wire guard: refuses every command outside the session's allowlist
-│   │   ├── jobs.py      the job journal: archive jobs, and archive & delete's
+│   │   ├── jobs.py      the job journal: archive jobs, archive & delete's, and Bulk Delete's
 │   │   ├── links.py     after a sweep, links archived mail to the server's by its bytes
 │   │   ├── live.py      live updates: IDLE on each account's background connection, which sweeps borrow
 │   │   ├── listing.py   the TUI's message list: a folder's mail, or All Inboxes', a page at a time, by scope, or a search's

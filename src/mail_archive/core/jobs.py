@@ -87,9 +87,17 @@ between batches when its ``cancel`` event is set. Both belong in a thread worker
 
 **For #15** (bulk operations): the rows a selection takes are one statement's
 (:data:`_SELECTABLE`, :data:`_DATED`), so the TUI counts them by dates
-(:func:`selection_counts`, :func:`selection_dates`), and Bulk Delete, a plain delete that needs no
-vault copy and is no job, takes every one of them (:func:`selected_ids`), after its dry run
-(:func:`plan_plain_delete`).
+(:func:`selection_counts`, :func:`selection_dates`). A delete action's review keeps the rows it
+counted (:func:`selected_rows`), and its run takes only those the last sync still finds under the
+same folder, UIDVALIDITY and UID (:func:`still_selected`): never mail a sync brought in since, and
+nothing of a folder renumbered since (D9, invariant 4). Bulk Delete, a plain delete that needs no
+vault copy (D9, invariant 1), is a job of a kind of its own, :data:`PLAIN_DELETE`, journaled
+before any delete is sent (invariant 6, :func:`start_plain_delete`): its items go pending, then
+marked sent (``sent_at``) with the vault bin's copy of their bytes, then DELETED once ``UID
+SEARCH`` shows them gone, then DONE once written down in the deleted-mail bin (vault migration
+0017). Its run, which takes a writable session, is :mod:`mail_archive.core.clearing`'s
+(:func:`~mail_archive.core.clearing.run_plain_delete`); it resumes and cancels as every job does
+(:func:`resume_job`, :func:`cancel_job`).
 
 Typical usage example:
 
@@ -1414,18 +1422,29 @@ def still_selected(
 class PlainDeletePlan:
     """What Bulk Delete would take off the server (#15): its dry run, by the rows it would
     delete (:func:`selected_ids`) and the List's own test of a vault copy, so that it says of
-    each what the List says of it.
+    each what the List says of it; or, from :func:`start_plain_delete` or :func:`resume_job`,
+    its job, journaled.
 
     Attributes:
-        messages: How many messages.
+        messages: How many messages; for a job, how many of its items haven't ended.
         size: Their total RFC822.SIZE, as sync cached it: the size on the server.
-        in_vault: How many of them the vault holds a copy of: those stay there, as each one's
-            only copy once the server's is gone.
+        in_vault: How many of them the vault holds a copy of: those stay there. Not counted for
+            a job resumed.
+        job: The job to run; None for a dry run, or when there's nothing to delete.
+        gone: Of the messages the review counted, how many the last sync no longer finds under
+            the same folder, UIDVALIDITY and UID, so the job left them out.
+        server_delete: Where the job puts server copies: :data:`TRASH` or :data:`EXPUNGE`;
+            None for a dry run.
+        trash: The Trash folder they go to in trash mode, as sync lists it; else None.
     """
 
     messages: int
     size: int
     in_vault: int
+    job: Job | None = None
+    gone: int = 0
+    server_delete: str | None = None
+    trash: str | None = None
 
     @property
     def not_in_vault(self) -> int:
@@ -3440,12 +3459,16 @@ class Removal:
             nothing was sent.
         refused: Why nothing at all was sent, as when the folder was renumbered since the
             copies were verified; None when the step went ahead.
+        unsure: Of ``kept``, the UIDs the ``UID SEARCH`` after the command couldn't answer for,
+            so whether they left isn't known: a plain delete (#15) leaves their items for the
+            next run to settle, rather than ending them.
     """
 
     gone: Mapping[int, tuple[int, int] | None] = field(default_factory=dict)
     kept: Mapping[int, str] = field(default_factory=dict)
     absent: frozenset[int] = frozenset()
     refused: str | None = None
+    unsure: frozenset[int] = frozenset()
 
 
 class DeleteStep(Protocol):
@@ -3811,7 +3834,7 @@ def resume_job(
     port: int,
     username: str,
     clock: Callable[[], datetime] = _now,
-) -> ArchivePlan | DeletePlan:
+) -> ArchivePlan | DeletePlan | PlainDeletePlan:
     """Plan the rest of an active job, for ``mail-archive jobs resume`` and the TUI's banner.
 
     An archive job is planned again by its own selection (:func:`start_archive`), which rolls
@@ -3820,8 +3843,11 @@ def resume_job(
     verification it was started with, whatever the account's config says now; but only at the
     host and port it was started at, under the same username, since its UIDs name messages on
     that server alone. Those are names: a server re-targeted behind them is caught by the run
-    itself, which deletes only mail whose bytes it fetched (:func:`run_archive_delete`). The
-    caller holds :func:`~mail_archive.core.vault.vault_lock`.
+    itself, which deletes only mail whose bytes it fetched (:func:`run_archive_delete`). A plain
+    delete job (#15) carries on with its items in the mode it was started in, at the same host,
+    port and username, as an archive & delete job does: those whose delete may have been sent
+    first, which its run settles from the server. The caller holds
+    :func:`~mail_archive.core.vault.vault_lock`.
 
     Args:
         vault: The vault.
@@ -3834,14 +3860,14 @@ def resume_job(
         clock: Tells the time.
 
     Returns:
-        The plan: an :class:`ArchivePlan` or a :class:`DeletePlan`, with no job once nothing is
-        left to do, the job then done.
+        The plan: an :class:`ArchivePlan`, a :class:`DeletePlan` or a :class:`PlainDeletePlan`,
+        with no job once nothing is left to do, the job then done.
 
     Raises:
         KeyError: If there's no such job.
         ValueError: If the job has finished or was cancelled, is of a kind this build can't run,
-            or is an archive & delete job started at another host or port, or under another
-            username, than the account's now. Nothing is journaled then.
+            or is a delete job started at another host or port, or under another username, than
+            the account's now. Nothing is journaled then.
     """
     job = load_job(vault_db, job_id)
     if job.state is not JobState.ACTIVE:
@@ -3859,11 +3885,13 @@ def resume_job(
             ids=params.get("ids"),  # type: ignore[arg-type]
             clock=clock,
         )
-    if job.kind != ARCHIVE_DELETE:
+    if job.kind not in (ARCHIVE_DELETE, PLAIN_DELETE):
         raise ValueError(f"job {job_id} is a {job.kind!r} job, which this build can't run")
     elsewhere = _elsewhere(job, host, port, username)
     if elsewhere is not None:
         raise ValueError(elsewhere)
+    if job.kind == PLAIN_DELETE:
+        return _resume_plain_delete(vault, vault_db, job, int(clock().timestamp()))
     now = int(clock().timestamp())
     try:
         with transaction(vault_db):
@@ -4646,6 +4674,424 @@ class _DeleteRun(_ArchiveRun):
         self.progress(
             ArchiveProgress(self.job.id, self.job.account, folder, done, self.result.total)
         )
+
+
+# --- Plain delete (#15) -----------------------------------------------------------------------
+
+#: The kind of a plain delete's job: Bulk Delete (#15), which takes mail off the server with no
+#: vault copy (D9, invariant 1), journaled before any delete is sent, as every multi-message
+#: operation is (invariant 6). Its run is :func:`mail_archive.core.clearing.run_plain_delete`.
+PLAIN_DELETE = "plain-delete"
+
+#: The states a plain delete's item hasn't ended in: PENDING, its delete maybe sent already
+#: (``sent_at``), and DELETED, until it is written down (vault migration 0017).
+PLAIN_OPEN = (ItemState.PENDING, ItemState.DELETED)
+
+
+@dataclass(frozen=True, slots=True)
+class PlainItem:
+    """One message of a plain delete job, as the journal has it now (#15).
+
+    Attributes:
+        id: Its row id.
+        folder: The server folder, as sync listed it. Untrusted text (D20).
+        delimiter: Its hierarchy delimiter, or None.
+        uidvalidity: The folder's UIDVALIDITY when it was journaled.
+        uid: Its UID then.
+        gm_msgid: Its X-GM-MSGID on Gmail, else None.
+        size: Its RFC822.SIZE, as sync cached it.
+        internal_date: Its INTERNALDATE, in Unix seconds, or None.
+        state: PENDING, or DELETED once ``UID SEARCH`` showed it gone, until written down.
+        sent_at: When its delete was about to be sent, in Unix seconds; None before. A message
+            whose delete may have been sent may have left the server: a run asks the server
+            before anything else, and never takes its absence for another client's delete.
+        bin_entry: The vault bin entry keeping a copy of its bytes, or None.
+        trash: Where its delete put it, the Trash UIDVALIDITY and UID, once DELETED, where the
+            server's ``COPYUID`` named them.
+    """
+
+    id: int
+    folder: str
+    delimiter: str | None
+    uidvalidity: int
+    uid: int
+    gm_msgid: int | None
+    size: int
+    internal_date: int | None
+    state: ItemState
+    sent_at: int | None
+    bin_entry: int | None
+    trash: tuple[int, int] | None
+
+
+def start_plain_delete(
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+    cache: sqlite3.Connection,
+    account: str,
+    reviewed: Iterable[Reviewed],
+    *,
+    host: str,
+    port: int,
+    username: str,
+    server_delete: str,
+    trash: str | None,
+    folder: str | None = None,
+    after: datetime | None = None,
+    before: datetime | None = None,
+    clock: Callable[[], datetime] = _now,
+) -> PlainDeletePlan:
+    """Journal a plain delete of the messages a review counted, before anything is sent to the
+    server (#15; D9, invariants 1 and 6).
+
+    It takes the reviewed rows the last sync still finds under the same folder, UIDVALIDITY and
+    UID (:func:`still_selected`), every one, mail in the vault and mail removed from it
+    included, since a plain delete needs no copy; never mail a sync brought in since. The job
+    records the mode, and the host, port and username the account points to, so that it never
+    runs at another (:func:`resume_job`); and the folder and dates picked, for the recovery
+    banner and ``mail-archive jobs`` alone. Each start is a job of its own. Nothing here touches
+    the server. The caller holds :func:`~mail_archive.core.vault.vault_lock`.
+
+    Args:
+        vault: The vault.
+        vault_db: ``vault.db``.
+        cache: The header cache.
+        account: The account id.
+        reviewed: The rows the review counted.
+        host: The host of the server the account points to, from the config file.
+        port: Its port, from the config file.
+        username: The username the account logs in as there.
+        server_delete: :data:`TRASH` or :data:`EXPUNGE`.
+        trash: The Trash folder, as sync lists it, which trash mode needs.
+        folder: The folder picked, if one was; recorded, not selected by.
+        after: The first moment picked; recorded, not selected by.
+        before: The moment after the last one picked; recorded, not selected by.
+        clock: Tells the time, for the journal.
+
+    Returns:
+        The job and how many messages it journaled; no job when none of the reviewed rows is
+        left.
+
+    Raises:
+        ValueError: If ``server_delete`` isn't one of its words, trash mode has no Trash folder,
+            or ``after`` or ``before`` has no time zone.
+        VaultGone: If the vault's directory is gone.
+        sqlite3.Error: If ``vault.db`` can't be written otherwise.
+    """
+    if server_delete not in (TRASH, EXPUNGE):
+        raise ValueError(f"server_delete must be {TRASH!r} or {EXPUNGE!r}, not {server_delete!r}")
+    if server_delete == TRASH and trash is None:
+        raise ValueError("deleting to Trash needs the server's Trash folder")
+    params = _selection(folder, after, before, None)
+    params.update(
+        server_delete=server_delete,
+        trash=trash if server_delete == TRASH else None,
+        **_server_params(host, port, username),
+    )
+    reviewed = list(reviewed)
+    ids = still_selected(cache, account, reviewed)
+    gone = len({each.row for each in reviewed}) - len(ids)
+    candidates = [
+        _Candidate(*row)
+        for row in cache.execute(
+            """SELECT f.name, f.delimiter, m.uidvalidity, m.uid, m.gm_msgid, m.size,
+                m.internal_date, m.labels,
+                CASE WHEN m.gm_msgid IS NOT NULL THEN coalesce(m.gm_thrid, m.minimal_gm_thrid) END
+            FROM server_messages m JOIN folders f ON f.id = m.folder_id
+            WHERE m.id IN (SELECT value FROM json_each(?))
+            ORDER BY f.name, m.uidvalidity, m.uid""",
+            (json.dumps(ids),),
+        )
+    ]
+    idle = PlainDeletePlan(
+        0, 0, 0, gone=gone, server_delete=server_delete, trash=_text_or_none(params["trash"])
+    )
+    if not candidates:
+        return idle
+    now = int(clock().timestamp())
+    try:
+        with transaction(vault_db):
+            job_id = vault_db.execute(
+                "INSERT INTO jobs (kind, account, params, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (PLAIN_DELETE, account, _canonical(params), now, now),
+            ).lastrowid
+            _journal(vault_db, job_id, candidates[:JOURNAL_BATCH])
+        for start in range(JOURNAL_BATCH, len(candidates), JOURNAL_BATCH):
+            with transaction(vault_db):
+                _journal(vault_db, job_id, candidates[start : start + JOURNAL_BATCH])
+        job = load_job(vault_db, job_id)
+    except sqlite3.Error as error:
+        _check_vault(vault, error)
+        raise
+    return replace(
+        idle,
+        messages=len(candidates),
+        size=sum(candidate.size for candidate in candidates),
+        job=job,
+    )
+
+
+def _resume_plain_delete(
+    vault: Vault, vault_db: sqlite3.Connection, job: Job, now: int
+) -> PlainDeletePlan:
+    """Plan the rest of a plain delete job (:func:`resume_job`): its open items, in the mode it
+    was started in; the job done when none is left.
+
+    Args:
+        vault: The vault.
+        vault_db: ``vault.db``.
+        job: The job, active.
+        now: The time, in Unix seconds.
+
+    Returns:
+        The plan, with no job once nothing is left to do.
+    """
+    server_delete = str(job.params.get("server_delete"))
+    trash = _text_or_none(job.params.get("trash"))
+    try:
+        with transaction(vault_db):
+            left, size = vault_db.execute(
+                "SELECT count(*), coalesce(sum(size), 0) FROM job_items WHERE job_id = ? "
+                "AND state IN (SELECT value FROM json_each(?))",
+                (job.id, json.dumps(PLAIN_OPEN)),
+            ).fetchone()
+            vault_db.execute("UPDATE jobs SET updated_at = ? WHERE id = ?", (now, job.id))
+            if not left:
+                vault_db.execute(
+                    "UPDATE jobs SET state = ?, finished_at = ? WHERE id = ?",
+                    (JobState.DONE, now, job.id),
+                )
+    except sqlite3.Error as error:
+        _check_vault(vault, error)
+        raise
+    if not left:
+        return PlainDeletePlan(0, 0, 0, server_delete=server_delete, trash=trash)
+    return PlainDeletePlan(left, size, 0, job=job, server_delete=server_delete, trash=trash)
+
+
+def plain_items(vault_db: sqlite3.Connection, job: Job) -> list[PlainItem]:
+    """List a plain delete job's items that haven't ended, by folder, UIDVALIDITY and UID.
+
+    Args:
+        vault_db: ``vault.db``.
+        job: The job.
+
+    Returns:
+        The items.
+    """
+    return [
+        PlainItem(
+            *row[:8],
+            ItemState(row[8]),
+            row[9],
+            row[10],
+            None if row[11] is None else (row[11], row[12]),
+        )
+        for row in vault_db.execute(
+            "SELECT id, folder, delimiter, uidvalidity, uid, gm_msgid, size, internal_date, "
+            "state, sent_at, bin_entry, trash_uidvalidity, trash_uid FROM job_items "
+            "WHERE job_id = ? AND state IN (SELECT value FROM json_each(?)) "
+            "ORDER BY folder, uidvalidity, uid",
+            (job.id, json.dumps(PLAIN_OPEN)),
+        )
+    ]
+
+
+def made_copies(vault_db: sqlite3.Connection, job: Job) -> dict[tuple[str, int, int], int]:
+    """Find the vault bin copies a run of a plain delete job made that the journal doesn't link:
+    those a kill left between their making and the journal's note of them.
+
+    Each is a ``deleted`` entry, held, of the job's account, made since the job was, whose note
+    names the folder, UIDVALIDITY and UID of one of the job's pending items that links none,
+    and that no deleted-mail row links.
+
+    Args:
+        vault_db: ``vault.db``.
+        job: The job.
+
+    Returns:
+        Each such entry's id, by the folder, UIDVALIDITY and UID its note names.
+    """
+    found: dict[tuple[str, int, int], int] = {}
+    # CASE, not WHERE, keeps a note that isn't JSON from being read as JSON: SQLite may test the
+    # conditions of a WHERE in any order.
+    for entry_id, folder, uidvalidity, uid in vault_db.execute(
+        """WITH made AS (
+            SELECT id,
+                CASE WHEN json_valid(note) THEN note ->> 'folder' END AS folder,
+                CASE WHEN json_valid(note) THEN note ->> 'uidvalidity' END AS uidvalidity,
+                CASE WHEN json_valid(note) THEN note ->> 'uid' END AS uid
+            FROM bin
+            WHERE reason = 'deleted' AND state = 'held' AND account = ? AND removed_at >= ?
+        )
+        SELECT made.id, made.folder, made.uidvalidity, made.uid FROM made
+        JOIN job_items i ON i.folder = made.folder AND i.uidvalidity = made.uidvalidity
+            AND i.uid = made.uid
+        WHERE i.job_id = ? AND i.state = 'pending' AND i.bin_entry IS NULL
+            AND NOT EXISTS (SELECT 1 FROM deleted_mail d WHERE d.bin_entry = made.id)
+            AND NOT EXISTS (SELECT 1 FROM job_items o WHERE o.bin_entry = made.id)
+        ORDER BY made.id""",
+        (job.account, job.created_at, job.id),
+    ):
+        found.setdefault((folder, uidvalidity, uid), entry_id)
+    return found
+
+
+def link_copies(
+    vault_db: sqlite3.Connection, job: Job, copies: Mapping[int, int], *, now: int
+) -> None:
+    """Journal the vault bin entries that keep copies of some items' bytes.
+
+    Args:
+        vault_db: ``vault.db``.
+        job: The job.
+        copies: Each item's entry, by item id.
+        now: The time, in Unix seconds.
+    """
+    if not copies:
+        return
+    with transaction(vault_db):
+        vault_db.executemany(
+            "UPDATE job_items SET bin_entry = ? WHERE id = ? AND job_id = ? AND bin_entry IS NULL",
+            [(entry, item, job.id) for item, entry in copies.items()],
+        )
+        vault_db.execute("UPDATE jobs SET updated_at = ? WHERE id = ?", (now, job.id))
+
+
+def mark_sent(
+    vault_db: sqlite3.Connection,
+    job: Job,
+    items: Iterable[int],
+    copies: Mapping[int, int],
+    *,
+    now: int,
+) -> None:
+    """Journal that some items' delete is about to be sent, each with the vault bin entry
+    keeping its copy, where one was made: in one transaction, before the delete goes (D9,
+    invariant 6). An item marked by an earlier run keeps its first mark.
+
+    Args:
+        vault_db: ``vault.db``.
+        job: The job.
+        items: The items, by id, all pending.
+        copies: The entries made for some of them, by item id.
+        now: The time, in Unix seconds.
+    """
+    with transaction(vault_db):
+        vault_db.executemany(
+            "UPDATE job_items SET bin_entry = ? WHERE id = ? AND job_id = ? AND bin_entry IS NULL",
+            [(entry, item, job.id) for item, entry in copies.items()],
+        )
+        vault_db.executemany(
+            "UPDATE job_items SET sent_at = ? WHERE id = ? AND job_id = ? AND state = ? "
+            "AND sent_at IS NULL",
+            [(now, item, job.id, ItemState.PENDING) for item in items],
+        )
+        vault_db.execute("UPDATE jobs SET updated_at = ? WHERE id = ?", (now, job.id))
+
+
+def journal_removed(
+    vault_db: sqlite3.Connection,
+    job: Job,
+    *,
+    deleted: Mapping[int, tuple[int, int] | None],
+    ended: Sequence[tuple[int, ItemState, str]],
+    now: int,
+) -> None:
+    """Journal what a plain delete's step did, in one transaction: DELETED for the items whose
+    messages left the server, with where each went where the server named it; FAILED or
+    SKIPPED, with why, for the items it ended otherwise.
+
+    Args:
+        vault_db: ``vault.db``.
+        job: The job.
+        deleted: Each item gone, by id, with its Trash UIDVALIDITY and UID, or None.
+        ended: Each item ended otherwise: its id, FAILED or SKIPPED, and why.
+        now: The time, in Unix seconds.
+    """
+    with transaction(vault_db):
+        vault_db.executemany(
+            "UPDATE job_items SET state = ?, trash_uidvalidity = ?, trash_uid = ? "
+            "WHERE id = ? AND job_id = ?",
+            [
+                (ItemState.DELETED, *(where or (None, None)), item, job.id)
+                for item, where in deleted.items()
+            ],
+        )
+        vault_db.executemany(
+            "UPDATE job_items SET state = ?, error = ? WHERE id = ? AND job_id = ?",
+            [(state, reason, item, job.id) for item, state, reason in ended],
+        )
+        vault_db.execute("UPDATE jobs SET updated_at = ? WHERE id = ?", (now, job.id))
+
+
+def end_written_down(
+    vault_db: sqlite3.Connection, job: Job, items: Iterable[int], *, now: int
+) -> None:
+    """End DELETED items DONE, in the caller's transaction: the one that writes their
+    deleted-mail rows, so that neither is written without the other, and a run that dies before
+    it commits writes both again, once.
+
+    Args:
+        vault_db: ``vault.db``, in a transaction.
+        job: The job.
+        items: The items, by id.
+        now: The time, in Unix seconds.
+    """
+    vault_db.executemany(
+        "UPDATE job_items SET state = ? WHERE id = ? AND job_id = ? AND state = ?",
+        [(ItemState.DONE, item, job.id, ItemState.DELETED) for item in items],
+    )
+    vault_db.execute("UPDATE jobs SET updated_at = ? WHERE id = ?", (now, job.id))
+
+
+def finish_plain_delete(
+    vault_db: sqlite3.Connection, job: Job, *, cancelled: bool, now: int
+) -> JobState:
+    """End a plain delete job's run: done once no item is open, cancelled if asked, else left
+    active, as an archive's run ends its job.
+
+    Args:
+        vault_db: ``vault.db``.
+        job: The job.
+        cancelled: Whether the run was asked to stop.
+        now: The time, in Unix seconds.
+
+    Returns:
+        Where the job is now.
+    """
+    (left,) = vault_db.execute(
+        "SELECT count(*) FROM job_items WHERE job_id = ? "
+        "AND state IN (SELECT value FROM json_each(?))",
+        (job.id, json.dumps(PLAIN_OPEN)),
+    ).fetchone()
+    state = JobState.DONE if not left else JobState.CANCELLED if cancelled else JobState.ACTIVE
+    if state is not JobState.ACTIVE:
+        with transaction(vault_db):
+            vault_db.execute(
+                "UPDATE jobs SET state = ?, updated_at = ?, finished_at = ? WHERE id = ?",
+                (state, now, now, job.id),
+            )
+    return state
+
+
+def unsettled(vault_db: sqlite3.Connection, job_id: int) -> int:
+    """Count a plain delete job's items whose delete may have been sent, and that no run has
+    settled: still pending, with ``sent_at`` set. Each may have left the server.
+
+    Args:
+        vault_db: ``vault.db``.
+        job_id: The job.
+
+    Returns:
+        How many.
+    """
+    (number,) = vault_db.execute(
+        "SELECT count(*) FROM job_items WHERE job_id = ? AND state = ? AND sent_at IS NOT NULL",
+        (job_id, ItemState.PENDING),
+    ).fetchone()
+    return int(number)
 
 
 def _messages(count: int) -> str:

@@ -1,15 +1,25 @@
-"""Archive & delete from the TUI (#15): ``D``, bulk operations' Archive & delete, the review
-each delete action gets first, and the recovery banner's Resume and Cancel, through #14's engine
-on thread workers (D6). Bulk Delete, a plain delete, is :func:`mail_archive.tui.writing.
-bulk_delete`'s; bulk Archive is the archive job's (:mod:`mail_archive.tui.archiving`).
+"""Archive & delete from the TUI (#15): ``D``, bulk operations' Archive & delete and Delete,
+the review each delete action gets first, and the recovery banner's Resume and Cancel, through
+the engine on thread workers (D6). Bulk Archive is the archive job's
+(:mod:`mail_archive.tui.archiving`).
 
 **The review** (:func:`review`) is a dry run, which changes nothing. Archive and Archive &
 delete count with the engine's own (:func:`~mail_archive.core.jobs.plan_archive_delete`), Delete
 with its own (:func:`~mail_archive.core.jobs.plan_plain_delete`), so the review's counts are the
-engine's (PLAN §6.3). A delete action logs in, read-only, to ask the server what it offers, as
-``mail-archive archive-delete --dry-run`` does: on Gmail deleting always moves mail to Trash
-(D2), and a server without MOVE or UIDPLUS can't delete, which the review says, starting
-nothing (PLAN §7, Phase 3's exit criteria).
+engine's (PLAN §6.3). A delete action's review keeps the rows it counted (:attr:`Review.rows`),
+and its run takes only those the last sync still finds under the same folder, UIDVALIDITY and
+UID: never mail a sync brought in after the review, nor a renumbered folder's. A delete action
+logs in, read-only, to ask the server what it offers, as ``mail-archive archive-delete
+--dry-run`` does: on Gmail deleting always moves mail to Trash (D2), and a server without MOVE
+or UIDPLUS can't delete, which the review says, starting nothing (PLAN §7, Phase 3's exit
+criteria).
+
+**Bulk Delete** (:func:`bulk_delete`) is a plain delete, which needs no vault copy (D9,
+invariant 1), and a journaled job of its own kind (invariant 6): under the vault's lock it reads
+the config file again, logs in on a writable session of the job's own, journals the reviewed
+messages (:func:`~mail_archive.core.jobs.start_plain_delete`), then runs the job
+(:func:`~mail_archive.core.clearing.run_plain_delete`), which a crash or a lost connection
+leaves for the banner to resume.
 
 **Archive & delete** (:func:`archive_delete`) does what ``mail-archive archive-delete`` does
 (:func:`mail_archive.cli._archive_delete`): it asks whether the account's login would be refused
@@ -54,23 +64,27 @@ from typing import Protocol
 from mail_archive.backends import Backends
 from mail_archive.config import Account, Config, ConfigError
 from mail_archive.core import listing
+from mail_archive.core.body_cache import BODIES_DIR, BodyCache
 from mail_archive.core.clearing import (
+    PlainDeleteResult,
     Remover,
     deletes_by,
     no_trash,
     overridden_on_gmail,
+    run_plain_delete,
     trash_folder,
     why_no_delete,
 )
 from mail_archive.core.db import CACHE, CACHE_FILE, DatabaseError
 from mail_archive.core.db import connect as connect_database
-from mail_archive.core.imap import ImapError, ImapSession
+from mail_archive.core.imap import ImapError, ImapSession, WritableSession
 from mail_archive.core.jobs import (
     ARCHIVE,
     ARCHIVE_DELETE,
     BATCH_SIZE,
     EXPUNGE,
     HASH,
+    PLAIN_DELETE,
     TRASH,
     ArchivePlan,
     ArchiveProgress,
@@ -92,7 +106,9 @@ from mail_archive.core.jobs import (
     run_archive_delete,
     selected_rows,
     start_archive_delete,
+    start_plain_delete,
     still_selected,
+    unsettled,
 )
 from mail_archive.core.logins import LoginInFlight, LoginRefused, RefusedLogins
 from mail_archive.core.state import attach_vault
@@ -632,6 +648,222 @@ def _guarded(reporter: Reporter, what: str, body: Callable[[], None]) -> None:
         reporter.note(f"Can't {what}: a database can't be used: {error}", "error")
 
 
+# --- Bulk Delete ----------------------------------------------------------------------------
+
+#: What the status bar calls Bulk Delete while it runs.
+DELETE_WORDS = "Deleting"
+
+
+def bulk_delete(
+    reporter: Reporter,
+    backends: Backends,
+    config: Config,
+    request: ArchiveRequest,
+    *,
+    rows: Collection[Reviewed],
+    logins: Logins,
+    batch_size: int = BATCH_SIZE,
+) -> None:
+    """Bulk Delete: a plain delete of the messages its review counted, a job's body (#15).
+
+    It needs no vault copy (D9, invariant 1), and it is a job of the engine's, journaled before
+    any delete is sent (invariant 6). As :func:`archive_delete` does, it asks whether the
+    account's login would be refused before it takes the vault's lock; under the lock it reads
+    the config file again, logs in on a writable session of the job's own, whose capabilities
+    say how it deletes (the account's ``server_delete``; on Gmail, to Trash), journals the
+    reviewed messages the last sync still finds unchanged
+    (:func:`~mail_archive.core.jobs.start_plain_delete`), and runs the job
+    (:func:`~mail_archive.core.clearing.run_plain_delete`). ``ctrl+x`` stops it between
+    batches. A crash or a lost connection leaves it for the recovery banner, or
+    ``mail-archive jobs resume``. ``u`` doesn't undo it: the mail is in Trash, or expunged, and
+    the deleted-mail bin says what went. Every error it can expect becomes a notification.
+
+    Args:
+        reporter: The job's reporter.
+        backends: What the run works on.
+        config: The run's config.
+        request: What the review was of: a folder, or a Gmail view, with its dates.
+        rows: The messages the review counted (:attr:`Review.rows`).
+        logins: How the run logs in (#151, #238).
+        batch_size: The most messages each delete names.
+    """
+    _guarded(
+        reporter,
+        "delete",
+        lambda: _bulk_delete(reporter, backends, config, request, rows, logins, batch_size),
+    )
+
+
+def _bulk_delete(
+    reporter: Reporter,
+    backends: Backends,
+    config: Config,
+    request: ArchiveRequest,
+    rows: Collection[Reviewed],
+    logins: Logins,
+    batch_size: int,
+) -> None:
+    """Do what :func:`bulk_delete` says, raising what it can expect."""
+    account = request.account
+    label = request.label
+    with closing(connect_database(backends.data_dir / CACHE_FILE, CACHE)) as cache:
+        vault = open_vault(config.vault, create=True, check_mounts=backends.check_mounts)
+        while True:
+            # Before the lock, since asking waits for a login of the account on its way (#320).
+            if logins.refuses(account):
+                reporter.note(
+                    f"Nothing deleted from {label}: {logins.problem(account.id)}", "error"
+                )
+                return
+            with vault_lock(backends.data_dir / LOCK_DIR, vault), closing(vault.open_db()) as db:
+                if not _listed(backends, account):
+                    reporter.note(_not_deleted(label, _CHANGED_ACCOUNT), "error")
+                    return
+                try:
+                    with writing.log_in(backends, logins, account, waits=False) as writer:
+                        mode, trash, why = _can_delete(cache, account, writer.capabilities())
+                        if why is not None:
+                            reporter.note(
+                                _not_deleted(label, f"deleting is disabled: {why}"), "error"
+                            )
+                            return
+                        if trash is not None and any(row.folder == trash for row in rows):
+                            reporter.note(_not_deleted(label, FROM_TRASH), "warning")
+                            return
+                        plan = start_plain_delete(
+                            vault,
+                            db,
+                            cache,
+                            account.id,
+                            rows,
+                            host=account.host,
+                            port=account.port,
+                            username=account.username,
+                            server_delete=mode,
+                            trash=trash,
+                            folder=request.folder,
+                            after=request.after,
+                            before=request.before,
+                        )
+                        if plan.job is None:
+                            reporter.note(_not_deleted(label, _LEFT_SINCE), "warning")
+                            return
+                        result = _plain_delete_with(
+                            reporter, backends, config, account, writer, cache, vault, db, plan,
+                            request.short, batch_size,
+                        )  # fmt: skip
+                except LoginInFlight:  # Set off since it asked: waited for without the lock.
+                    continue
+                except LoginRefused:  # Refused as this login was made, and said then (#151).
+                    reporter.note(
+                        f"Nothing deleted from {label}: {logins.problem(account.id)}", "error"
+                    )
+                    return
+            break
+    reporter.note(*_plain_said(label, result, gone=plan.gone))
+
+
+#: Why nothing was deleted: the account was removed or changed since the job was asked for.
+_CHANGED_ACCOUNT = "the account was removed from, or changed in, the config file"
+
+#: Why nothing was deleted: none of the reviewed mail is still where the review saw it.
+_LEFT_SINCE = (
+    "the mail you reviewed has left the server, or its folder was renumbered, since the review; "
+    "review it again"
+)
+
+
+def _not_deleted(label: str, why: str) -> str:
+    """Say that Bulk Delete deleted nothing, and why."""
+    return f"Nothing deleted from {label}: {why}."
+
+
+def _plain_delete_with(
+    reporter: Reporter,
+    backends: Backends,
+    config: Config,
+    account: Account,
+    writer: WritableSession,
+    cache: sqlite3.Connection,
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+    plan: PlainDeletePlan,
+    short: str,
+    batch_size: int,
+) -> PlainDeleteResult:
+    """Run a plain delete job on the job's own writable session, in the mode it was journaled
+    in, keeping the bytes of cached mail never archived in the vault bin, as ``#`` does.
+
+    Returns:
+        What the run did.
+    """
+    remover = Remover(
+        writer, cache, account.id, server_delete=str(plan.server_delete), trash=plan.trash
+    )
+    bodies = BodyCache(backends.data_dir / BODIES_DIR, limit=config.body_cache_bytes)
+    reporter.progress(_plain_progress(short, 0, plan.messages))
+
+    def show(done: int, total: int) -> None:
+        reporter.progress(_plain_progress(short, done, total))
+
+    with attach_vault(cache, vault):
+        return run_plain_delete(
+            remover,
+            cache,
+            vault,
+            vault_db,
+            plan,
+            bodies=bodies,
+            progress=show,
+            cancel=reporter.job.event,
+            batch_size=batch_size,
+        )
+
+
+def _plain_progress(label: str, done: int, total: int) -> str:
+    """Say how far Bulk Delete has got, such as ``Deleting INBOX 53% (128/240)``."""
+    percent = done * 100 // total if total else 100
+    return f"{DELETE_WORDS} {label} {percent}% ({done:,}/{total:,})"
+
+
+def _plain_said(label: str, result: PlainDeleteResult, *, gone: int = 0) -> tuple[str, Severity]:
+    """Say what a run of Bulk Delete did, and how sure the notification is.
+
+    Args:
+        label: What it deleted from, safe to draw.
+        result: What the run did.
+        gone: How many messages the review counted that the job left out, as gone since.
+
+    Returns:
+        The words, and the notification's severity.
+    """
+    where = (
+        "expunged" if result.server_delete == EXPUNGE else f"in {one_line(result.trash or 'Trash')}"
+    )
+    words = f"{result.deleted:,} of {result.total:,} deleted from {label}, {where}"
+    if result.in_vault:
+        words += f"; {result.in_vault:,} stay in your vault"
+    if absent := result.absent + gone:
+        words += f"; {absent:,} had gone already"
+    for why, number in result.failed.most_common(3):
+        words += f"; {number:,} still on the server: {one_line(why)}"
+    if len(result.failed) > 3:
+        words += "; the log has the rest"
+    words += ". The deleted-mail bin records each one deleted." if result.deleted else "."
+    if result.unsettled:
+        words += (
+            f" {count(result.unsettled, 'message')} may have been deleted, the server didn't "
+            f"say: job {result.job} asks it when resumed, at the next start or with "
+            f"mail-archive jobs resume {result.job}."
+        )
+    if result.error is not None:
+        return f"Delete stopped: {one_line(result.error)}. So far, {words}", "error"
+    if result.state is JobState.CANCELLED:
+        return f"Delete cancelled: {words} The rest stays on the server.", "warning"
+    severity: Severity = "warning" if result.failed or result.unsettled else "information"
+    return f"Deleted: {words}", severity
+
+
 # --- The recovery banner --------------------------------------------------------------------
 
 
@@ -645,7 +877,8 @@ class Unfinished:
             · work · INBOX · from 2024-01-01 before 2025-01-01``.
         left: How many of its messages it hasn't ended.
         total: How many it journaled.
-        runnable: Whether this build can carry it on: an archive or an archive & delete.
+        runnable: Whether this build can carry it on: an archive, an archive & delete, or a
+            plain delete.
     """
 
     job: int
@@ -689,7 +922,11 @@ def _described(summary: JobSummary, tz: tzinfo | None) -> Unfinished:
     """Describe an unfinished job for the banner, by its params: its kind, account, folder,
     dates and chosen messages, and how many of its messages are left."""
     job = summary.job
-    kinds = {ARCHIVE_DELETE: Action.ARCHIVE_DELETE.value, ARCHIVE: Action.ARCHIVE.value}
+    kinds = {
+        ARCHIVE_DELETE: Action.ARCHIVE_DELETE.value,
+        ARCHIVE: Action.ARCHIVE.value,
+        PLAIN_DELETE: Action.DELETE.value,
+    }
     parts = [kinds.get(job.kind, job.kind), job.account]
     params = job.params
     if isinstance(folder := params.get("folder"), str):
@@ -700,7 +937,7 @@ def _described(summary: JobSummary, tz: tzinfo | None) -> Unfinished:
             parts.append(f"{word} {day}")
     if isinstance(ids := params.get("ids"), list):
         parts.append(count(len(ids), "chosen message"))
-    if job.kind == ARCHIVE_DELETE:
+    if job.kind in (ARCHIVE_DELETE, PLAIN_DELETE):
         parts.append("expunged" if params.get("server_delete") == EXPUNGE else "to Trash")
     left = sum(summary.items.get(state, 0) for state in _OPEN)
     return Unfinished(
@@ -786,8 +1023,8 @@ def _resume(
                             reporter.note(f"Job {job_id} had nothing left to do: it is done.")
                             return
                         result = _carry_on(
-                            reporter, backends, logins, account, session, vault, db, cache, plan,
-                            batch_size,
+                            reporter, backends, config, logins, account, session, vault, db,
+                            cache, plan, batch_size,
                         )  # fmt: skip
                         if result is None:
                             return
@@ -797,6 +1034,9 @@ def _resume(
                     reporter.note(f"Can't carry on {label}: {logins.problem(account.id)}", "error")
                     return
             break
+        if isinstance(result, PlainDeleteResult):
+            reporter.note(*_plain_said(label, result))
+            return  # Nothing was archived.
         if isinstance(result, DeleteResult):
             reporter.note(*_said(label, result))
         else:
@@ -809,21 +1049,34 @@ def _resume(
 def _carry_on(
     reporter: Reporter,
     backends: Backends,
+    config: Config,
     logins: Logins,
     account: Account,
     session: ImapSession,
     vault: Vault,
     vault_db: sqlite3.Connection,
     cache: sqlite3.Connection,
-    plan: ArchivePlan | DeletePlan,
+    plan: ArchivePlan | DeletePlan | PlainDeletePlan,
     batch_size: int,
-) -> ArchiveResult | None:
-    """Run a resumed job's plan: an archive & delete's in the mode it was started in, once the
-    server can still delete; an archive's through the read-only session alone.
+) -> ArchiveResult | PlainDeleteResult | None:
+    """Run a resumed job's plan: an archive & delete's, or a plain delete's on a writable
+    session of the job's own, in the mode it was started in, once the server can still delete;
+    an archive's through the read-only session alone.
 
     Returns:
         What the run did; None once it has said the server can't delete now.
     """
+    if isinstance(plan, PlainDeletePlan):
+        label = f"job {plan.job.id if plan.job is not None else ''} of {account.id}"
+        why = why_no_delete(session.capabilities(), str(plan.server_delete))
+        if why is not None:
+            reporter.note(_not_deleted(label, f"deleting is disabled: {why}"), "error")
+            return None
+        with writing.log_in(backends, logins, account, waits=False) as writer:
+            return _plain_delete_with(
+                reporter, backends, config, account, writer, cache, vault, vault_db, plan,
+                account.id, batch_size,
+            )  # fmt: skip
     if isinstance(plan, DeletePlan):
         label = f"job {plan.job.id if plan.job is not None else ''} of {account.id}"
         why = why_no_delete(session.capabilities(), plan.server_delete)
@@ -889,6 +1142,20 @@ def _cancel(reporter: Reporter, backends: Backends, config: Config, job_id: int)
             reporter.note(f"There's no job {job_id} to cancel.", "error")
             return
         verified = job_summary(vault_db, job.id).items.get("verified", 0)
+        sent = unsettled(vault_db, job.id) if job.kind == PLAIN_DELETE else 0
+    if job.kind == PLAIN_DELETE:
+        words = (
+            f"Cancelled job {job.id}: it won't run again. Mail it hadn't deleted stays on the "
+            "server."
+        )
+        if sent:
+            words += (
+                f" {count(sent, 'message')} may have been deleted: a run stopped after sending "
+                "their delete, before the server said; a sync shows which are still on the "
+                "server, and the vault bin keeps a copy of each that was cached."
+            )
+        reporter.note(words, "warning" if sent else "information")
+        return
     words = (
         f"Cancelled job {job.id}: it won't run again. What it archived stays in your vault, "
         "and mail it hadn't deleted stays on the server."

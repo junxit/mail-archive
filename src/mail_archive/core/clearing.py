@@ -34,29 +34,78 @@ command line refuses archive & delete, with the reason, before anything is journ
 archiving still works (PLAN §5.6); the TUI's delete actions say the same (#15).
 
 **Bulk Delete (#15)** is a plain delete, which needs no vault copy (D9, invariant 1), and it
-goes through the same step, in the account's mode: :func:`delete_plainly` takes a batch off the
-server with :meth:`Remover.remove`, then writes it down in the deleted-mail bin, with the vault
-bin's copy of cached mail that was never archived, as ``#``'s plain delete does
-(:func:`~mail_archive.core.writes.write_down_plain_deletes`).
+goes through the same step, in the account's mode. It is a job of its own kind
+(:data:`~mail_archive.core.jobs.PLAIN_DELETE`), journaled before anything is sent (D9,
+invariant 6): :func:`~mail_archive.core.jobs.start_plain_delete` journals the messages its
+review counted, and :func:`run_plain_delete` takes them off the server batch by batch, keeping
+the bytes of cached mail never archived in the vault bin before each delete is sent, and writing
+each message down in the deleted-mail bin once ``UID SEARCH`` shows it gone, as ``#``'s plain
+delete does. A run that dies or loses its connection leaves the journal saying which deletes may
+have been sent; the next run asks the server about those first.
 
 Nothing here imports Textual, and nothing runs on the UI thread (D6). Folder names and server
 messages are untrusted text (D20).
 """
 
+import itertools
+import json
 import logging
 import sqlite3
-from collections.abc import Collection, Mapping, Sequence
-from dataclasses import dataclass, field
-from datetime import datetime
+import threading
+from collections import Counter
+from collections.abc import Callable, Collection, Mapping, Sequence
+from dataclasses import dataclass, field, replace
+from datetime import UTC, datetime
 
+from mail_archive.core.bin import drop_copies, recover
 from mail_archive.core.body_cache import BodyCache
-from mail_archive.core.imap import NO_UID_EXPUNGE, NO_UIDPLUS, ImapCommandError, WritableSession
-from mail_archive.core.jobs import EXPUNGE, TRASH, Removal
+from mail_archive.core.db import transaction
+from mail_archive.core.imap import (
+    NO_UID_EXPUNGE,
+    NO_UIDPLUS,
+    ImapCommandError,
+    ImapConnectionError,
+    WritableSession,
+)
+from mail_archive.core.jobs import (
+    BATCH_SIZE,
+    EXPUNGE,
+    PLAIN_DELETE,
+    TRASH,
+    ItemState,
+    Job,
+    JobState,
+    PlainDeletePlan,
+    PlainItem,
+    Removal,
+    end_written_down,
+    finish_plain_delete,
+    journal_removed,
+    link_copies,
+    load_job,
+    made_copies,
+    mark_sent,
+    plain_items,
+    unsettled,
+)
 from mail_archive.core.state import TRASH as TRASH_USE
-from mail_archive.core.vault import Vault
-from mail_archive.core.writes import ServerCopy, record_removed, write_down_plain_deletes
+from mail_archive.core.text import safe_line
+from mail_archive.core.vault import Vault, check_vault_present
+from mail_archive.core.writes import (
+    ServerCopy,
+    copies_at,
+    insert_plain_deletes,
+    keep_bytes,
+    record_removed,
+)
 
 logger = logging.getLogger(__name__)
+
+
+def _now() -> datetime:
+    """Tell the time, in UTC."""
+    return datetime.now(UTC)
+
 
 #: Why trash mode can't delete on Gmail when sync lists no Trash folder: there, deleting is
 #: always a move to Trash (D2), so ``server_delete`` can't help.
@@ -208,6 +257,11 @@ class Remover:
         """The Trash folder mail goes to, in trash mode; None in expunge mode."""
         return self._trash
 
+    @property
+    def server_delete(self) -> str:
+        """How it takes mail off: TRASH or EXPUNGE."""
+        return self._server_delete
+
     def remove(self, folder: str, uidvalidity: int, uids: Sequence[int]) -> Removal:
         """Take verified messages off the server, and confirm it with ``UID SEARCH``.
 
@@ -262,7 +316,9 @@ class Remover:
             still = set(self._session.search_uids(wanted))
         except ImapCommandError as error:
             unknown = f"the server couldn't say whether it was deleted: {error}; a sync will tell"
-            return Removal(kept=dict.fromkeys(wanted, unknown), absent=absent)
+            return Removal(
+                kept=dict.fromkeys(wanted, unknown), absent=absent, unsure=frozenset(wanted)
+            )
         gone: dict[int, tuple[int, int] | None] = {}
         for uid in wanted:
             if uid in still:
@@ -285,85 +341,413 @@ class Remover:
         record_removed(self._cache, self._account, folder, uidvalidity, gone, trash=self._trash)
 
 
-@dataclass(frozen=True, slots=True)
-class PlainDeleted:
-    """What a plain delete of one batch did (Bulk Delete, #15).
+# --- Bulk Delete: a plain delete, journaled (#15) ----------------------------------------------
+
+#: Why a plain delete sent nothing for a batch: its folder was renumbered since it was picked.
+_RENUMBERED_PLAIN = (
+    "its folder was renumbered (a new UIDVALIDITY) since it was picked, so nothing was deleted: "
+    "its UID may now name another message; sync, then delete it again"
+)
+
+#: Why a message whose delete an earlier run sent can't be settled now.
+_SENT_RENUMBERED = (
+    "its delete was sent before a run stopped, and its folder has been renumbered (a new "
+    "UIDVALIDITY) since, so whether the server took it can't be known: a sync shows it if it is "
+    "still on the server"
+)
+
+#: Why nothing was sent for a message: it had left its folder before the delete.
+_GONE_BEFORE = "it had left the folder before the delete, so nothing was sent for it"
+
+
+@dataclass(slots=True)
+class PlainDeleteResult:
+    """What a run of a plain delete job did (Bulk Delete, #15).
 
     Attributes:
-        deleted: How many messages left the server, as ``UID SEARCH`` confirmed.
+        job: The job's id.
+        account: The account id.
+        server_delete: Where server copies went: TRASH or EXPUNGE.
+        trash: The Trash folder, in trash mode; else None. Untrusted text (D20).
+        total: How many of the job's items were open when the run started.
+        deleted: How many messages left the server, as ``UID SEARCH`` confirmed, written down.
         in_vault: Of those, how many the vault holds a copy of.
-        kept: Of those, how many had their cached bytes copied into the vault bin.
-        left: The UIDs the server still has, each with why. Untrusted text (D20).
-        absent: How many weren't in the folder any more, so nothing was sent for them.
+        kept: Of those, how many have a copy of their cached bytes in the vault bin.
+        absent: How many had left their folder before the delete, so nothing was sent for them.
+        failed: Why the server kept the others, each reason with how many. Untrusted text.
+        unsettled: How many may have left the server: their delete was sent, and the server
+            hasn't said what it did. The job's next run asks it.
+        state: Where the job is now.
+        error: Why the run stopped, when its connection was lost; else None.
     """
 
+    job: int
+    account: str
+    server_delete: str
+    trash: str | None
+    total: int = 0
     deleted: int = 0
     in_vault: int = 0
     kept: int = 0
-    left: Mapping[int, str] = field(default_factory=dict)
     absent: int = 0
+    failed: Counter[str] = field(default_factory=Counter)
+    unsettled: int = 0
+    state: JobState = JobState.ACTIVE
+    error: str | None = None
 
 
-def delete_plainly(
+def run_plain_delete(
     remover: Remover,
     cache: sqlite3.Connection,
     vault: Vault,
     vault_db: sqlite3.Connection,
-    copies: Sequence[ServerCopy],
+    plan: PlainDeletePlan,
     *,
     bodies: BodyCache | None,
-    now: datetime,
-) -> PlainDeleted:
-    """Take a batch of mail the user chose to delete off the server: Bulk Delete's step (#15).
+    progress: Callable[[int, int], object] | None = None,
+    cancel: threading.Event | None = None,
+    batch_size: int = BATCH_SIZE,
+    clock: Callable[[], datetime] = _now,
+) -> PlainDeleteResult:
+    """Run a plain delete job: Bulk Delete (#15), which needs no vault copy (D9, invariant 1),
+    journaled before each delete is sent (invariant 6).
 
-    A plain delete needs no vault copy (D9, invariant 1). It goes as archive & delete's delete
-    step goes (:meth:`Remover.remove`): ``SELECT``, a check that the folder's UIDVALIDITY is
-    the one the rows were read under, ``UID SEARCH``, the move to Trash or the expunge of those
-    UIDs alone, then ``UID SEARCH`` again, whose answer says what left. Then what left is
-    written down: the header cache's rows (:meth:`Remover.written_down`), then the deleted-mail
-    bin (:func:`~mail_archive.core.writes.write_down_plain_deletes`). The caller holds the
-    vault's lock.
+    The job's items go folder by folder, under each UIDVALIDITY, in batches of ``batch_size``.
+    For each batch:
+
+    1. **Copies.** The bytes of cached mail that was never archived go into the vault bin,
+       flushed (:func:`~mail_archive.core.writes.keep_bytes`), before anything is sent, so that
+       an expunge, or a crash after one, can't leave such a message nowhere.
+    2. **Journal.** One transaction: each item marked sent (``sent_at``), with its copy.
+    3. **Delete.** The delete step (:meth:`Remover.remove`): ``SELECT``, the UIDVALIDITY check,
+       ``UID SEARCH``, the ``UID MOVE`` to Trash or ``UID STORE`` and ``UID EXPUNGE`` of those
+       UIDs alone (D9, invariant 2), and ``UID SEARCH`` again.
+    4. **Journal.** One transaction: DELETED, with where each went, for what left the folder;
+       FAILED, with why, for what the server kept, whose copies are dropped; SKIPPED for what
+       had left before, with nothing sent.
+    5. **Write down.** The header cache (:meth:`Remover.written_down`), then one transaction:
+       a deleted-mail row for each message, with its copy; in expunge mode ``server_gone_at``
+       on its own vault row, which reads only copy at once (D9, invariant 3); and the items DONE.
+
+    A kill, a crash or a lost connection leaves each item where its last transaction left it.
+    The next run carries on: DELETED items are written down first; an item marked sent is asked
+    of the server, under its UIDVALIDITY, before anything else is sent: gone, it is DELETED, as
+    the delete sent before took it; there still, its delete is sent again. A folder renumbered
+    since has nothing sent (D9, invariant 4): an item never sent fails, and one sent before
+    fails as unknown, its copy kept. When the server can't say whether a delete it was sent took
+    a message, its item stays open for the next run. A copy a kill left unlinked, between its
+    making and step 2, is linked rather than made again. A cancel stops between batches.
 
     Args:
-        remover: The delete step, on the job's writable session, in the account's mode.
+        remover: The delete step, on the job's own writable session, in the job's mode.
         cache: The header cache, with ``vault.db`` attached.
         vault: The vault.
         vault_db: ``vault.db``.
-        copies: The messages, all of one folder, under one UIDVALIDITY.
+        plan: What :func:`~mail_archive.core.jobs.start_plain_delete` or
+            :func:`~mail_archive.core.jobs.resume_job` found to do.
         bodies: The On Demand cache, whose bytes are kept for mail never archived; or None.
-        now: When they are deleted.
+        progress: Called after each batch with how many of the run's items it has been through,
+            and how many there are.
+        cancel: Set it to stop.
+        batch_size: The most messages in a batch.
+        clock: Tells the time.
 
     Returns:
-        What it did.
+        What the run did.
 
     Raises:
-        ValueError: If ``copies`` is empty, or spans folders or UIDVALIDITYs.
-        ImapConnectionError: If the connection is lost; what the server took before then is
-            found gone by the next sync.
+        ValueError: If the plan has no job, ``vault.db`` doesn't record it as an active plain
+            delete job, the delete step isn't in the job's mode, or ``batch_size`` is below 1.
+        VaultGone: If the vault's directory is gone.
+        sqlite3.Error: If ``vault.db`` can't be written.
     """
-    places = {(copy.folder, copy.uidvalidity) for copy in copies}
-    if len(places) != 1:
-        raise ValueError("a batch is of one folder, under one UIDVALIDITY")
-    ((folder, uidvalidity),) = places
-    removal = remover.remove(folder, uidvalidity, [copy.uid for copy in copies])
-    if removal.refused is not None:
-        return PlainDeleted(left=dict.fromkeys((copy.uid for copy in copies), removal.refused))
-    if removal.gone:
-        remover.written_down(folder, uidvalidity, removal.gone)
-    gone = [copy for copy in copies if copy.uid in removal.gone]
-    _, kept = write_down_plain_deletes(
-        vault,
-        vault_db,
-        gone,
-        trash=remover.trash,
-        places=removal.gone,
-        bodies=bodies,
-        now=now,
+    if plan.job is None:
+        raise ValueError("the plan has no job: there was nothing to delete")
+    try:
+        job = load_job(vault_db, plan.job.id)
+    except KeyError:
+        raise ValueError(f"vault.db records no job {plan.job.id}") from None
+    if job.kind != PLAIN_DELETE or job.state is not JobState.ACTIVE:
+        raise ValueError(f"job {job.id} isn't an active plain delete job")
+    if (remover.server_delete, remover.trash) != (
+        job.params.get("server_delete"),
+        job.params.get("trash"),
+    ):
+        raise ValueError(f"the delete step isn't in job {job.id}'s mode")
+    if batch_size < 1:
+        raise ValueError("a batch holds at least one message")
+    return _PlainRun(remover, cache, vault, vault_db, job, bodies, progress, cancel, clock).go(
+        batch_size
     )
-    return PlainDeleted(
-        deleted=len(gone),
-        in_vault=sum(1 for copy in gone if copy.in_vault),
-        kept=kept,
-        left=dict(removal.kept),
-        absent=len(removal.absent),
+
+
+class _PlainRun:
+    """One run of a plain delete job (:func:`run_plain_delete`)."""
+
+    def __init__(
+        self,
+        remover: Remover,
+        cache: sqlite3.Connection,
+        vault: Vault,
+        vault_db: sqlite3.Connection,
+        job: Job,
+        bodies: BodyCache | None,
+        progress: Callable[[int, int], object] | None,
+        cancel: threading.Event | None,
+        clock: Callable[[], datetime],
+    ) -> None:
+        """Set the run up."""
+        self.remover = remover
+        self.cache = cache
+        self.vault = vault
+        self.db = vault_db
+        self.job = job
+        self.bodies = bodies
+        self.progress = progress
+        self.cancel = cancel
+        self.clock = clock
+        self.result = PlainDeleteResult(job.id, job.account, remover.server_delete, remover.trash)
+        self.done = 0
+
+    def _now(self) -> int:
+        """The time, in Unix seconds."""
+        return int(self.clock().timestamp())
+
+    def _cancelled(self) -> bool:
+        """Whether the run was asked to stop."""
+        return self.cancel is not None and self.cancel.is_set()
+
+    def go(self, batch_size: int) -> PlainDeleteResult:
+        """Run the job until its items have ended, it is cancelled, or the connection is lost.
+
+        Args:
+            batch_size: The most messages in a batch.
+
+        Returns:
+            What the run did.
+        """
+        items = plain_items(self.db, self.job)
+        self.result.total = len(items)
+        try:
+            if self._relink(items):
+                items = plain_items(self.db, self.job)
+            for (folder, uidvalidity), group in itertools.groupby(
+                items, key=lambda item: (item.folder, item.uidvalidity)
+            ):
+                place = list(group)
+                deleted = [item for item in place if item.state is ItemState.DELETED]
+                if deleted:  # A run that died after its delete step: written down first.
+                    self._write_down(folder, uidvalidity, deleted)
+                    self._report(len(deleted))
+                pending = [item for item in place if item.state is ItemState.PENDING]
+                for batch in itertools.batched(pending, batch_size, strict=False):
+                    if self._cancelled():
+                        break
+                    check_vault_present(self.vault.root)
+                    self._batch(folder, uidvalidity, list(batch))
+                    self._report(len(batch))
+                if self._cancelled():
+                    break
+        except ImapConnectionError as error:
+            # Nothing more can be sent. The job stays active, and its next run settles what
+            # this one may have deleted from the server.
+            self.result.error = str(error)
+            self.result.unsettled = unsettled(self.db, self.job.id)
+            logger.warning(
+                "plain delete job %d of %s stopped: %s",
+                self.job.id,
+                self.job.account,
+                safe_line(str(error)),
+            )
+            return self.result
+        self.result.unsettled = unsettled(self.db, self.job.id)
+        self.result.state = finish_plain_delete(
+            self.db, self.job, cancelled=self._cancelled(), now=self._now()
+        )
+        return self.result
+
+    def _report(self, items: int) -> None:
+        """Count items gone through, and say so."""
+        self.done += items
+        if self.progress is not None:
+            self.progress(self.done, self.result.total)
+
+    def _relink(self, items: Sequence[PlainItem]) -> bool:
+        """Link the vault bin copies a kill left between their making and the journal's note of
+        them, so they aren't made again. The bin's recovery runs first, as before any bin
+        operation, so a copy a kill cut short is held, if it reads back whole, or cleared.
+
+        Returns:
+            Whether any was linked.
+        """
+        waiting = {
+            (item.folder, item.uidvalidity, item.uid): item.id
+            for item in items
+            if item.state is ItemState.PENDING and item.bin_entry is None
+        }
+        if not waiting:
+            return False
+        recover(self.vault, self.db)
+        made = made_copies(self.db, self.job)
+        copies = {waiting[key]: entry for key, entry in made.items() if key in waiting}
+        link_copies(self.db, self.job, copies, now=self._now())
+        return bool(copies)
+
+    def _batch(self, folder: str, uidvalidity: int, batch: list[PlainItem]) -> None:
+        """Take one batch through the delete: copies, journal, delete step, journal, write down.
+
+        Args:
+            folder: The folder.
+            uidvalidity: The UIDVALIDITY every item of the batch has.
+            batch: Its pending items.
+
+        Raises:
+            ImapConnectionError: If the connection is lost: each item is where the journal
+                says, for the next run.
+        """
+        copies = copies_at(
+            self.cache, self.job.account, folder, uidvalidity, (i.uid for i in batch)
+        )
+        wanted = [
+            copies[item.uid] for item in batch if item.bin_entry is None and item.uid in copies
+        ]
+        made = keep_bytes(self.vault, self.db, wanted, self.bodies, now=self.clock())
+        entries = {item.id: made[item.uid] for item in batch if item.uid in made}
+        earlier = {item.id for item in batch if item.sent_at is not None}
+        mark_sent(self.db, self.job, [item.id for item in batch], entries, now=self._now())
+        removal = self.remover.remove(folder, uidvalidity, [item.uid for item in batch])
+        deleted: dict[int, tuple[int, int] | None] = {}
+        ended: list[tuple[int, ItemState, str]] = []
+        dropping: list[int | None] = []
+        for item in batch:
+            entry = item.bin_entry if item.bin_entry is not None else entries.get(item.id)
+            if removal.refused is not None:
+                if item.id not in earlier:  # Nothing was ever sent for it.
+                    why = _RENUMBERED_PLAIN if removal.refused == _RENUMBERED else removal.refused
+                    ended.append((item.id, ItemState.FAILED, why))
+                    dropping.append(entry)
+                elif removal.refused == _RENUMBERED:  # Its UID may name other mail now.
+                    ended.append((item.id, ItemState.FAILED, _SENT_RENUMBERED))
+                # Else its delete may have gone before: the next run asks again.
+            elif item.uid in removal.gone:
+                deleted[item.id] = removal.gone[item.uid]
+            elif item.uid in removal.unsure:
+                continue  # Sent, and unanswered: the next run asks the server.
+            elif item.uid in removal.kept:
+                ended.append((item.id, ItemState.FAILED, removal.kept[item.uid]))
+                dropping.append(entry)
+            elif item.uid in removal.absent:
+                if item.id in earlier:  # The delete an earlier run sent took it.
+                    deleted[item.id] = None
+                else:
+                    ended.append((item.id, ItemState.SKIPPED, _GONE_BEFORE))
+                    dropping.append(entry)
+        journal_removed(self.db, self.job, deleted=deleted, ended=ended, now=self._now())
+        for _, state, why in ended:
+            if state is ItemState.SKIPPED:
+                self.result.absent += 1
+            else:
+                self.result.failed[why] += 1
+                logger.warning("a message of %s stays on the server: %s", safe_line(folder), why)
+        drop_copies(self.vault, self.db, [entry for entry in dropping if entry is not None])
+        if deleted:
+            gone = [
+                replace(
+                    item,
+                    state=ItemState.DELETED,
+                    trash=deleted[item.id],
+                    bin_entry=item.bin_entry or entries.get(item.id),
+                )
+                for item in batch
+                if item.id in deleted
+            ]
+            self._write_down(folder, uidvalidity, gone, copies)
+
+    def _write_down(
+        self,
+        folder: str,
+        uidvalidity: int,
+        items: Sequence[PlainItem],
+        copies: Mapping[int, ServerCopy] | None = None,
+    ) -> None:
+        """Write down the messages that left the server, then end their items DONE.
+
+        The header cache first, which changes nothing the second time after a crash; then one
+        transaction of ``vault.db``: a deleted-mail row for each message, with its copy in the
+        vault bin; in expunge mode ``server_gone_at`` on its own vault row; and its item DONE.
+        A message the deleted-mail bin records already, as another job's run may have written
+        it down, gets no second row.
+
+        Args:
+            folder: The folder they left.
+            uidvalidity: Its UIDVALIDITY.
+            items: Their DELETED items.
+            copies: Their header cache rows, by UID, when read already.
+        """
+        uids = [item.uid for item in items]
+        if copies is None:
+            copies = copies_at(self.cache, self.job.account, folder, uidvalidity, uids)
+        self.remover.written_down(folder, uidvalidity, {item.uid: item.trash for item in items})
+        recorded = {
+            uid
+            for (uid,) in self.db.execute(
+                "SELECT uid FROM deleted_mail WHERE account = ? AND folder = ? "
+                "AND uidvalidity = ? AND uid IN (SELECT value FROM json_each(?))",
+                (self.job.account, folder, uidvalidity, json.dumps(uids)),
+            )
+        }
+        writing = [item for item in items if item.uid not in recorded]
+        rows = [copies.get(item.uid) or _stand_in(self.job.account, item) for item in writing]
+        kept = {item.uid: item.bin_entry for item in writing if item.bin_entry is not None}
+        now = self._now()
+        with transaction(self.db):
+            insert_plain_deletes(
+                self.db,
+                rows,
+                self.remover.trash,
+                {item.uid: item.trash for item in writing if item.trash is not None},
+                kept,
+                now,
+            )
+            if self.remover.server_delete == EXPUNGE:
+                self.db.executemany(
+                    "UPDATE messages SET server_gone_at = ? WHERE id = ? "
+                    "AND server_gone_at IS NULL",
+                    [(now, row.vault_row) for row in rows if row.vault_row is not None],
+                )
+            end_written_down(self.db, self.job, [item.id for item in items], now=now)
+        twins = [item.bin_entry for item in items if item.uid in recorded and item.bin_entry]
+        drop_copies(self.vault, self.db, [entry for entry in twins if entry is not None])
+        self.result.deleted += len(items)
+        self.result.in_vault += sum(1 for row in rows if row.in_vault)
+        self.result.kept += len(kept)
+        logger.info(
+            "%d of %s taken off the server: %s",
+            len(items),
+            safe_line(folder),
+            f"moved to {safe_line(self.remover.trash or '')}" if self.remover.trash else "expunged",
+        )
+
+
+def _stand_in(account: str, item: PlainItem) -> ServerCopy:
+    """What a deleted-mail row records of a message whose header cache row is gone, as after a
+    folder's reset: what the journal kept of it."""
+    return ServerCopy(
+        row=0,
+        account=account,
+        folder=item.folder,
+        delimiter=item.delimiter,
+        special_use=None,
+        uidvalidity=item.uidvalidity,
+        uid=item.uid,
+        flags=frozenset(),
+        labels=None,
+        message_id=None,
+        identity=None,
+        gm_msgid=item.gm_msgid,
+        size=item.size,
+        internal_date=item.internal_date,
+        subject=None,
+        from_name=None,
+        from_address=None,
     )

@@ -224,9 +224,9 @@ mail-archive/
 │   │   ├── writes.py           flags, moves, plain deletes, APPEND and undo on a server (#9)
 │   │   ├── links.py            linking archived mail to the server's rows by its bytes, after a sweep
 │   │   ├── jobs.py             the job journal; journaled archive, and archive & delete (#14);
-│   │   │                       the selection bulk operations count, and Bulk Delete's dry run
+│   │   │                       the selection bulk operations count, and Bulk Delete's journal (#15)
 │   │   ├── clearing.py         archive & delete's delete step, on its own writable session (#14),
-│   │   │                       and Bulk Delete's plain delete through it (#15)
+│   │   │                       and Bulk Delete's journaled run through it (#15)
 │   │   ├── bulk.py             bulk operations' date ranges: years, presets, custom days (#15)
 │   │   ├── db.py               connections and the migration runner for vault.db and cache.db
 │   │   ├── migrations/         vault/ and cache/: numbered SQL files with Up and Down sections
@@ -2381,15 +2381,30 @@ review (`tui/clearing.py`) is a dry run on a thread worker: archive and archive 
 delete by the List's test of a vault copy; a delete action logs in, read-only, to ask what the
 server offers, so on Gmail it says Trash, and without MOVE or UIDPLUS it says why and starts
 nothing. A delete action starts once `DELETE` is typed; `Esc` goes back before anything is sent.
+The review keeps the rows it counted, each with its folder, UIDVALIDITY and UID
+(`jobs.selected_rows()`), and a delete action's run takes only those the last sync still finds
+so (`jobs.still_selected()`): never mail a sync brought in after the review, which a range with
+no end, such as Today or All, would otherwise catch, and nothing of a folder renumbered since
+(D9, invariant 4).
 `D` reviews archive & delete of the List's selection, or the message or conversation, or in
 Explorer the groups `e` would take, one account's mail at a time.
 Archive & delete runs as the CLI's does, both sessions from the one account it was journaled
-for; Bulk Delete is a plain delete (D9, invariant 1), in the account's `server_delete` mode as
-archive & delete's, by batches of one folder and UIDVALIDITY through `clearing.Remover`, each
-written down in the deleted-mail bin (`clearing.delete_plainly()`), under the vault's lock
-throughout; it is no journaled job, and `u` doesn't undo it. As the app starts, a banner
-(`screens/recovery.py`) lists every job left active, of any kind, to resume or cancel. The
-backup mirror (#16) adds "Archive, back up & delete" to `tui/clearing.ACTIONS`.
+for. Bulk Delete is a plain delete (D9, invariant 1), in the account's `server_delete` mode as
+archive & delete's, and a journaled job of its own kind, `plain-delete` (invariant 6), under
+the vault's lock throughout: `jobs.start_plain_delete()` journals the reviewed rows, then
+`clearing.run_plain_delete()` takes them through `clearing.Remover` in batches of one folder and
+UIDVALIDITY. For each batch the bytes of cached mail never archived go into the vault bin,
+flushed, and one transaction marks each item sent (`sent_at`) with its copy, before the delete
+goes; then `DELETED` for what `UID SEARCH` shows gone, `FAILED` for what the server kept (its
+copy dropped), `SKIPPED` for what had gone before; then the header cache, and one transaction
+writing the deleted-mail rows and ending the items `DONE`. A kill or a lost connection leaves
+the journal saying which deletes may have been sent: the next run, from the banner or
+`mail-archive jobs resume`, asks the server about those first, and takes a message gone as
+deleted by them. Vault migration 0017 adds `sent_at` and `bin_entry` to `job_items`, with
+triggers: sent once, while pending, only in a plain delete job; deleted only once sent, done
+only once deleted. `u` doesn't undo it. As the app starts, a banner (`screens/recovery.py`)
+lists every job left active, of any kind, to resume or cancel. The backup mirror (#16) adds
+"Archive, back up & delete" to `tui/clearing.ACTIONS`.
 
 ```text
 ┌─ Q3 report — final numbers · 2 messages · chat view ─────────────┐
