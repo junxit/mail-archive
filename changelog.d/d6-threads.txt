@@ -1,0 +1,1 @@
+- Changed: D6 and PLAN.md name the app's own threads (watchers, cache.db checkpoints, foreground logout, hangup watch); CLAUDE.md defers to D6 (#439)

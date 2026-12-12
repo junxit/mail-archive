@@ -239,7 +239,8 @@ mail-archive/
 │   ├── demo/                   in-memory fake IMAP server, mail generator and the demo mailbox,
 │   │                           which --demo makes in a temporary directory (D12; tests too)
 │   └── tui/
-│       ├── app.py              App, key chords, SIGTERM and SIGHUP
+│       ├── app.py              App, key chords, SIGTERM and SIGHUP; the foreground connections'
+│       │                       logout as the app ends, on a thread of its own
 │       ├── hangup.py           the terminal going away without a SIGHUP, watched on a thread
 │       │                       of its own with poll(), which ends the app as a SIGHUP does
 │       ├── live.py             live updates: each watcher on a thread of its own, the periodic
@@ -248,7 +249,8 @@ mail-archive/
 │       ├── keys.py             the key table: every action, its keys, [keys] overrides
 │       ├── commands.py         the command palette's provider: every action
 │       ├── data.py             reads of cache.db and vault.db, on a thread worker of their own;
-│       │                       the data_version poll that spots other processes' writes
+│       │                       the data_version poll that spots other processes' writes;
+│       │                       cache.db's checkpoints, on a thread of their own
 │       ├── work.py             jobs: network and disk work on thread workers, their progress,
 │       │                       notes and cancel; archiving.py, syncing.py, configuring.py
 │       │                       (the settings' saves, a new account's login test and add),
@@ -1646,10 +1648,14 @@ message from a label folder only removes the label, so the mail stays in All Mai
   renames for flags find the lock held owes them, and whoever finds it free next makes them, on
   its own thread, the end of the TUI's job that held it included (§5.5, step 8a, #420).
 - **The UI thread never touches the network or the disk.** Network and disk writes run in Textual
-  thread workers, and the watchers' on their threads (above). The TUI's reads of SQLite run on a
-  data thread of its own (`tui/data.py`, one thread worker with one connection), since an
-  attached `vault.db`, in rollback-journal mode, can make a reader wait on a writer's commit; the
-  UI thread only renders.
+  thread workers, and on threads of their own where a worker doesn't fit (D6): the watchers'
+  (above), the `cache.db` checkpoints (below), and the foreground connections' logout as the app
+  ends, on a daemon thread, since the run waits for its workers' threads and a slow server would
+  hold up its exit. The TUI's reads of SQLite run on a data thread of its own
+  (`tui/data.py`, one thread worker with one connection), since an attached `vault.db`, in
+  rollback-journal mode, can make a reader wait on a writer's commit; the UI thread only renders.
+  The hangup watch (#93) has a thread of its own too, which waits on the terminal, neither
+  network nor disk.
 - **Garbage collection (#115).** A full collection walks every object the collector tracks, and
   its pause falls on the UI thread, in whatever callback is running. Once the TUI's panes are
   laid out, before any mail is read, the app collects the young generations, which hold the
