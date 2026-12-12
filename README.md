@@ -422,7 +422,9 @@ The TUI:
   While another change of yours to the server is still running, as a star whose login is slow,
   the mark of the message you come to waits for it, shown read, and is sent once that change
   has ended, if you're still reading the message: so `s` pressed as an unread message opens
-  leaves it starred and read, and `u` right after takes the star back first, then the mark.
+  leaves it starred and read, and `u` right after takes the star back first, then the mark; but
+  if that mark, once the star has ended, has to wait for the vault, as below, `u` takes the mark
+  back first, then the star.
   Meanwhile `U` on the message, shown read, takes the mark back: once that change ends, nothing
   is sent while the message is still unread, and if another mark of it got there first, `U`
   marks it unread again; either way no mark of it waiting for the vault follows. Moving on to
