@@ -2372,8 +2372,10 @@ D18): a day whose midnight the clocks skip starts as the skip ends. The presets 
 day it is there: Today since it started; Yesterday the day before; Last week, Last 30 days and
 Last 90 days rolling, today included; This year since January 1; Last year the calendar year
 before; All every message, undated ones too. The years, and the count of what is picked, are
-archive & delete's own selection, counted on the data thread (`jobs.selection_counts()`, the
-rows `_select()` takes). The focus alone picks nothing: arrows, `space` or a click do. The
+archive & delete's own selection, the rows `_select()` takes, counted on the data thread: the
+years from its dates read once (`jobs.selection_dates()`), so a wild date adds one year, not a
+read of each between (#162); a pick by its range (`jobs.selection_counts()`). The focus alone
+picks nothing: arrows, `space` or a click do. The
 review (`tui/clearing.py`) is a dry run on a thread worker: archive and archive & delete's
 `plan_archive_delete()`, and Delete's `plan_plain_delete()`, which counts the rows it would
 delete by the List's test of a vault copy; a delete action logs in, read-only, to ask what the
