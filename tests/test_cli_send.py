@@ -180,19 +180,35 @@ def test_ctrl_c_in_the_undo_window_cancels_and_leaves_it_to_retry(
     assert len(smtp.sent) == 1
 
 
+#: Run the command line in a process of its own as the suite runs it in this one: the vault
+#: reads the stand-in fstab given first (conftest.py's ``fstab``) rather than the machine's.
+CHILD = """
+import sys
+from pathlib import Path
+
+from mail_archive.cli import main
+from mail_archive.core import vault
+
+vault._FSTAB = Path(sys.argv[1])
+sys.exit(main(sys.argv[2:]))
+"""
+
+
 def test_killing_the_app_in_the_undo_window_leaves_it_ready_to_send_or_cancel(
     eml: Path,
     smtp: FakeSmtp,
     imap: FakeImapServer,
+    fstab: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     """A run killed (SIGKILL) while counting down sends nothing; after it, the outbox lists the
-    message as stopped in its undo window, and retry sends it."""
+    message as stopped in its undo window, and retry sends it. The run's keychain is keyring's
+    fail backend, and its fstab the suite's stand-in, so it reads neither of the machine's."""
     write_config(CONFIG.format(undo=300))
     process = subprocess.Popen(  # noqa: S603 - runs this interpreter's own package
-        [sys.executable, "-m", "mail_archive", "send", str(eml)],
+        [sys.executable, "-c", CHILD, str(fstab), "send", str(eml)],
         cwd=ROOT,
-        env=dict(os.environ),
+        env={**os.environ, "PYTHON_KEYRING_BACKEND": "keyring.backends.fail.Keyring"},
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
