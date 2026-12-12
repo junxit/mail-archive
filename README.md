@@ -857,10 +857,11 @@ Archive & delete, to clear mail off the server once the vault holds it:
 # are, and their size on the server. It only reads from the server
 uv run mail-archive archive-delete --account work --folder INBOX --before 2025-01-01 --dry-run
 
-# Archive the folder's mail, check each vault copy on the disk, then take the mail off the server
+# Archive the folder's mail, check each vault copy against the server's bytes and the disk, then
+# take the mail off the server
 uv run mail-archive archive-delete --account work --folder INBOX --before 2025-01-01
 
-# Also fetch each message from the server again, and compare it with its vault copy, first
+# Also fetch each message from the server once more, and compare it with its vault copy, first
 uv run mail-archive archive-delete --account work --folder INBOX --verify refetch
 
 # The jobs: active ones, and the latest that finished, with their messages at each step
@@ -871,9 +872,10 @@ uv run mail-archive jobs cancel 3    # stop it for good, keeping what it did
 
 `archive-delete` takes `--account` and `--folder`, and `--after` and `--before` as `archive` does.
 It works from the header cache, so run `sync` first. In batches of 200, it archives the messages
-the vault doesn't hold yet, exactly as `archive` does, re-reads each message's vault file from
-the disk and checks it holds the bytes the server sent, and only then takes the messages off the
-server, by UID, confirming with the server that they are gone. Every step is written down in
+the vault doesn't hold yet, exactly as `archive` does, fetches those it holds already, re-reads
+each message's vault file from the disk and checks it holds the bytes the server sent, and only
+then takes the messages off the server, by UID, confirming with the server that they are gone.
+Mail already in your vault is downloaded once more for that check. Every step is written down in
 `vault.db` before the next, so a crash, Ctrl-C or a lost connection loses nothing: run the same
 command again, or `mail-archive jobs resume ID`, and it carries on. It exits with 0 when it took
 every message off the server, 2 when it finished but some couldn't be (it names each, with the
@@ -887,9 +889,14 @@ reason), 1 when nothing could be done, and 130 when interrupted.
   deleting always moves mail from All Mail to Trash, which Gmail empties after 30 days, and
   `--folder` names All Mail.
 - **Never without a verified copy.** A message leaves the server only once its vault copy has
-  been checked against the disk in the same job. A copy whose file no longer holds the bytes
-  archived fails, and its message stays: run `doctor`. Mail you removed from your vault stays on
-  the server too, and the command says how many.
+  been checked, in the same job, against the bytes the server sent and against the disk. A copy
+  that doesn't hold them fails, and its message stays: run `doctor`. Mail you removed from your
+  vault stays on the server too, even when you remove it while a job is open, and the command
+  says how many.
+- **One server per job.** A job records the server and username its account pointed to. If you
+  point the account at another server or login in the config file while a job is open,
+  `jobs resume` refuses it, since its UIDs may name other mail there: point the account back, or
+  `jobs cancel` it.
 - **Never a plain EXPUNGE.** Deletes name their messages by UID: `UID MOVE`, or `UID STORE` and
   `UID EXPUNGE` of those UIDs alone, so nothing another client marked deleted goes with them. A
   server without MOVE or UIDPLUS can't delete that way: `archive-delete` says so and does
@@ -898,7 +905,10 @@ reason), 1 when nothing could be done, and 130 when interrupted.
   change) during the job, nothing more is deleted from it: its UIDs may name other messages
   now. Sync, then run it again.
 - **Cancelling.** Ctrl-C stops it; so does `jobs cancel ID` for a job that isn't running. What
-  it archived stays in the vault, and mail it hadn't taken off the server stays there.
+  it archived stays in the vault, and mail it hadn't taken off the server stays there. A delete
+  the server refused, or a run cut off while deleting, may leave mail flagged `\Deleted` in
+  expunge mode or on a server without MOVE; the command says so, since another mail client's
+  expunge could still remove it.
 
 Search:
 
