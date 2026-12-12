@@ -133,6 +133,7 @@ from mail_archive.core.jobs import (
     JobSummary,
     cancel_job,
     job_summaries,
+    job_summary,
     load_job,
     plan_archive_delete,
     resume_job,
@@ -2801,14 +2802,7 @@ def _jobs_cancel(args: argparse.Namespace, backends: Backends) -> int:
         except ValueError as error:
             print(f"mail-archive: error: {error}", file=sys.stderr)
             return 1
-        verified = next(
-            (
-                each.items.get("verified", 0)
-                for each in job_summaries(vault_db)
-                if each.job.id == job.id
-            ),
-            0,
-        )
+        verified = job_summary(vault_db, job.id).items.get("verified", 0)
     print(
         f"Cancelled job {job.id}: it won't run again. What it archived stays in the vault, and "
         "mail it hadn't deleted stays on the server."

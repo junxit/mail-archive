@@ -108,7 +108,7 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
-from typing import Protocol
+from typing import Any, Protocol
 
 from mail_archive.core.bin import RemovedMail, drop_removals, removed_mail
 from mail_archive.core.db import VAULT, load_migrations, migrate, transaction
@@ -3637,6 +3637,45 @@ def job_summaries(vault_db: sqlite3.Connection, *, finished: int = 10) -> list[J
         "ORDER BY id",
         (JobState.ACTIVE, JobState.ACTIVE, finished),
     ).fetchall()
+    return _summaries(vault_db, rows)
+
+
+def job_summary(vault_db: sqlite3.Connection, job_id: int) -> JobSummary:
+    """Summarize one job, whenever it finished: :func:`job_summaries` lists only the latest
+    finished ones, which a job just cancelled may not be among, behind newer ones.
+
+    Args:
+        vault_db: ``vault.db``.
+        job_id: The job.
+
+    Returns:
+        The job, with its items' states.
+
+    Raises:
+        KeyError: If there's no such job.
+    """
+    rows = vault_db.execute(
+        "SELECT id, kind, account, params, state, created_at, updated_at, finished_at FROM jobs "
+        "WHERE id = ?",
+        (job_id,),
+    ).fetchall()
+    if not rows:
+        raise KeyError(job_id)
+    (summary,) = _summaries(vault_db, rows)
+    return summary
+
+
+def _summaries(vault_db: sqlite3.Connection, rows: Sequence[Sequence[Any]]) -> list[JobSummary]:
+    """Summarize some jobs with their items' states.
+
+    Args:
+        vault_db: ``vault.db``.
+        rows: The jobs' rows of ``jobs``: id, kind, account, params, state, created_at,
+            updated_at and finished_at.
+
+    Returns:
+        Their summaries, in the rows' order.
+    """
     counts: dict[int, dict[str, int]] = defaultdict(dict)
     for job_id, state, count in vault_db.execute(
         "SELECT job_id, state, count(*) FROM job_items "

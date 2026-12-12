@@ -1,5 +1,6 @@
 """The archive-delete and jobs commands (#14), against fake servers."""
 
+from contextlib import closing
 from datetime import UTC, datetime
 
 import pytest
@@ -8,6 +9,7 @@ from mail_archive import cli
 from mail_archive.cli import main
 from mail_archive.config import Account, config_path, default_vault, load_config
 from mail_archive.core.imap import ImapSession, WritableSession
+from mail_archive.core.vault import open_vault
 from mail_archive.demo.fake_server import FakeImapServer
 from tests.messages import note
 from tests.test_config import write_config
@@ -195,6 +197,31 @@ def test_jobs_cancel_stops_an_active_job_for_good(
     assert main(["jobs", "resume", "1"]) == 1
     assert "job 1 is cancelled" in capsys.readouterr().err
     assert uids(server, "INBOX") == [1, 2, 3]
+
+
+def test_jobs_cancel_counts_the_jobs_own_mail_behind_newer_finished_jobs(
+    servers: dict[str, FakeImapServer], capsys: pytest.CaptureFixture[str]
+) -> None:
+    """jobs lists only the ten latest finished jobs, but cancelling an older one still counts its
+    own verified mail, which a run cut off after its UID STORE left flagged \\Deleted, and says
+    so."""
+    server = work(servers, extra='server_delete = "expunge"\n')
+    server.fail("UID EXPUNGE")
+    assert main(CLEAR) == 2
+    root = load_config(config_path(), default_vault=default_vault(), check_vault=False).vault
+    with closing(open_vault(root).open_db()) as vault_db:
+        vault_db.executemany(
+            "INSERT INTO jobs (kind, account, params, state, created_at, updated_at, finished_at) "
+            "VALUES ('archive', 'work', '{}', 'done', 1, 1, 1)",
+            [()] * 10,
+        )
+    capsys.readouterr()
+
+    assert main(["jobs", "cancel", "1"]) == 0
+
+    out = capsys.readouterr().out
+    assert "  Verified but not deleted: 3 messages. A run that lost its connection" in out
+    assert "flagged \\Deleted on the server" in out
 
 
 def test_jobs_resume_refuses_a_job_whose_account_points_elsewhere_now(
