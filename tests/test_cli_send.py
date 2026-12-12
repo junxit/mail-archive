@@ -322,13 +322,80 @@ def test_sending_one_file_twice_is_refused_while_the_first_is_in_the_outbox(
 def test_a_from_that_is_no_identity_stages_nothing(
     tmp_path: Path, smtp: FakeSmtp, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """The From picks the identity, so mail from any other address is refused before staging."""
+    """The From picks the identity, so mail from any other address is refused before staging,
+    and exits 1, as mail that wasn't sent does; 2 says it was sent but not filed (#461)."""
     write_config(CONFIG.format(undo=0))
     other = tmp_path / "other.eml"
     other.write_bytes(MESSAGE.replace(b"jade@work.example", b"someone@example.com"))
-    assert main(["send", str(other)]) == 2
-    assert "isn't the address of any identity in the config file" in capsys.readouterr().err
+    assert main(["send", str(other)]) == 1
+    err = capsys.readouterr().err
+    assert "isn't the address of any identity in the config file" in err
+    assert "nothing was staged or sent" in err
     assert smtp.sent == []
+
+
+def interrupt(*args: object, **kwargs: object) -> None:
+    """Ctrl-C, as it reaches whatever the run was waiting on."""
+    raise KeyboardInterrupt
+
+
+def test_ctrl_c_while_the_message_is_on_its_way_says_it_may_have_been_sent(
+    eml: Path,
+    smtp: FakeSmtp,
+    imap: FakeImapServer,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """After the countdown, Ctrl-C leaves the message sending: it says it may have been sent,
+    and exits 1 as for a lost connection, not 130, which says it was cancelled (#461)."""
+    write_config(CONFIG.format(undo=0))
+    smtp.failures.append(KeyboardInterrupt())
+    assert main(["send", str(eml)]) == 1
+    err = capsys.readouterr().err
+    assert "message 1 may have been sent: Ctrl-C stopped mail-archive while it was on its" in err
+    assert "mail-archive outbox retry 1 --resend sends it again" in err
+    assert main(["outbox", "list"]) == 0
+    assert "may have been sent" in capsys.readouterr().out
+
+
+def test_ctrl_c_while_waiting_to_try_again_leaves_it_unsent(
+    eml: Path,
+    smtp: FakeSmtp,
+    imap: FakeImapServer,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Between attempts nothing is on its way: it wasn't sent, it says so, and exits 1."""
+    write_config(CONFIG.format(undo=0))
+    smtp.failures.append(SendError("421 busy", Failure.TRANSIENT, code=421))
+    monkeypatch.setattr(cli, "sleep", interrupt)
+    assert main(["send", str(eml)]) == 1
+    assert "message 1 wasn't sent: 421 busy; Ctrl-C stopped mail-archive." in (
+        capsys.readouterr().err
+    )
+    assert smtp.sent == []
+
+
+def test_ctrl_c_while_filing_leaves_it_sent_for_retry_to_file(
+    eml: Path,
+    smtp: FakeSmtp,
+    imap: FakeImapServer,
+    no_waiting: list[float],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Sent, then stopped before the Sent folder: exits 2, as for any filing that failed, and
+    retry files it without sending it again (#461)."""
+    write_config(CONFIG.format(undo=0))
+    monkeypatch.setattr(cli, "open_writable_session", interrupt)
+    assert main(["send", str(eml)]) == 2
+    err = capsys.readouterr().err
+    assert "message 1 was sent, but Ctrl-C stopped mail-archive before it was added to" in err
+    monkeypatch.setattr(
+        cli, "open_writable_session", lambda account, *, password: imap.connect_writable()
+    )
+    assert main(["outbox", "retry", "1"]) == 0
+    assert len(smtp.sent) == 1
+    assert len(sent_folder(imap)) == 1
 
 
 def test_smtp_password_saves_it_in_the_keychain_under_the_server(
@@ -369,10 +436,6 @@ def test_an_account_whose_only_vault_mail_is_its_outbox_keeps_its_id_retired(
     """Its outbox is the account's mail in the vault (D7): removing it retires its id, so another
     account can't take the id, and that outbox with it (#461)."""
     write_config(CONFIG.format(undo=15))
-
-    def interrupt(seconds: float) -> None:
-        raise KeyboardInterrupt
-
     monkeypatch.setattr(cli, "sleep", interrupt)
     assert main(["send", str(eml)]) == 130
     capsys.readouterr()

@@ -7,7 +7,10 @@ failed; for ``export``, that a vault file couldn't be read; for
 ``doctor``, that it found a problem; for ``rebuild-index``, that it left a file out, a
 record's file is missing or changed, or the vault holds mail of an id the config neither lists
 nor has retired; and for ``bin purge``, that an entry due couldn't be deleted. ``search``
-exits 0 whether or not anything matches, and 2 when the query can't be read. A ``--demo`` run
+exits 0 whether or not anything matches, and 2 when the query can't be read. ``send`` and
+``outbox retry`` exit 2 when a message was sent but not filed, and 1 when it wasn't sent, or
+may have been, Ctrl-C after the countdown included; ``send`` exits 130 only when Ctrl-C
+cancelled the message during it (#18). A ``--demo`` run
 that SIGTERM or SIGHUP stops ends by that signal once its demo is removed, as it would without
 the demo, so a shell reports 143 or 129; so does the TUI, demo or not, once it has restored the
 terminal.
@@ -733,8 +736,10 @@ def _add_sending(commands: argparse._SubParsersAction) -> None:
             "account's Sent folder, which Gmail does itself when its own SMTP server sent it. "
             "Bcc recipients get it, but no Bcc "
             "field goes out; the Sent copy and the vault's keep it. Exits 0 once the message is "
-            "sent and filed, 2 if it was sent but couldn't be added to the Sent folder, 1 if it "
-            "wasn't sent, and 130 if it was cancelled."
+            "sent and filed; 1 if it wasn't sent, or may have been, as when the connection was "
+            "lost or Ctrl-C stopped it while it was on its way (the message says which); 2 if it "
+            "was sent but not added to the Sent folder; and 130 if Ctrl-C cancelled it during "
+            "the countdown."
         ),
     )
     sending.add_argument("file", type=Path, help="the message, as an .eml file")
@@ -771,7 +776,9 @@ def _add_sending(commands: argparse._SubParsersAction) -> None:
         description=(
             "Do what a message of the outbox still needs, at once: send one that failed or "
             "wasn't sent, then add it to the Sent folder; or add a sent one to the Sent folder. "
-            "A message left sending, which may have been sent, is sent again only with --resend."
+            "A message left sending, which may have been sent, is sent again only with --resend. "
+            "Exits as send does: 0 once it is sent and filed, 1 if it wasn't sent, or may have "
+            "been, and 2 if it was sent but not added to the Sent folder."
         ),
     )
     outbox_retry.add_argument(
@@ -3334,11 +3341,10 @@ def _send(args: argparse.Namespace, backends: Backends) -> int:
     prepared = prepare(path.read_bytes())
     identity = config.sender(prepared.sender)
     if identity is None:
-        raise _UsageError(
-            safe_line(
-                f"{path}: its From, {prepared.sender}, isn't the address of any identity in the "
-                "config file; add one under [[identities]]"
-            )
+        # Exits 1, as a message that wasn't sent does; 2 says it was sent but not filed.
+        raise OutboxError(
+            f"{path}: its From, {prepared.sender}, isn't the address of any identity in the "
+            "config file, so nothing was staged or sent; add one under [[identities]]"
         )
     server, account = _sender_parts(config, identity.smtp_server, identity.account)
     # Read before anything is staged, so that a password that can't be had stages nothing.
@@ -3430,9 +3436,12 @@ def _deliver(
 ) -> int:
     """Send a message the user asked to send, then file it, while holding its lock.
 
+    Ctrl-C while it is sent or filed stops the run with what the outbox recorded said, and its
+    code: a message left sending may have been sent, as one whose connection was lost may.
+
     Returns:
         The exit code: 0 once it is sent and filed, 2 if it was sent but not filed, and 1 if it
-        wasn't sent, or may not have been.
+        wasn't sent, or may have been.
     """
 
     def waiting(failed: OutboxMessage, seconds: float) -> None:
@@ -3443,6 +3452,7 @@ def _deliver(
 
     connect = partial(backends.open_smtp, server, password=password)
     del password  # Kept only by connect, for the call that needs it.
+    interrupted = False
     try:
         message = send_staged(
             vault,
@@ -3453,28 +3463,41 @@ def _deliver(
             sleep=sleep,
             waiting=waiting,
         )
+    except KeyboardInterrupt:
+        interrupted = True  # After the countdown: what it left is as recorded.
+        message = outbox_message(vault_db, message.id)
     finally:
         del connect
     number = message.id
+    error = safe_line(message.error or "")
     if message.state is State.SENDING:
+        why = "Ctrl-C stopped mail-archive while it was on its way" if interrupted else error
         print(
-            f"mail-archive: error: message {number} may have been sent: "
-            f"{safe_line(message.error or '')}. Check with a recipient, or in your Sent folder; "
-            f"mail-archive outbox retry {number} --resend sends it again, and mail-archive outbox "
-            f"discard {number} discards it.",
+            f"mail-archive: error: message {number} may have been sent: {why}. Check with a "
+            f"recipient, or in your Sent folder; mail-archive outbox retry {number} --resend "
+            f"sends it again, and mail-archive outbox discard {number} discards it.",
             file=sys.stderr,
         )
         return 1
     if message.state is not State.SENT:
+        if interrupted:
+            error = f"{error}; Ctrl-C stopped mail-archive" if error else "Ctrl-C stopped it"
         print(
-            f"mail-archive: error: message {number} wasn't sent: {safe_line(message.error or '')}. "
-            f"It waits in the outbox: mail-archive outbox retry {number} tries again, and "
-            f"mail-archive outbox discard {number} discards it.",
+            f"mail-archive: error: message {number} wasn't sent: {error}. It waits in the "
+            f"outbox: mail-archive outbox retry {number} tries again, and mail-archive outbox "
+            f"discard {number} discards it.",
             file=sys.stderr,
         )
         return 1
     print(f"Sent message {number}: the server said {safe_line(message.reply or '')!r}.")
+    if interrupted:  # The server took it just before Ctrl-C.
+        note_problem(vault_db, number, _STOPPED_BEFORE_FILING)
+        return _not_filed(number, _STOPPED_BEFORE_FILING)
     return _file(backends, vault, vault_db, number, account, server, lock_dir=lock_dir)
+
+
+#: Why a sent message wasn't filed when Ctrl-C stopped the run first.
+_STOPPED_BEFORE_FILING = "Ctrl-C stopped mail-archive before it was added to the Sent folder"
 
 
 def _file(
@@ -3492,7 +3515,8 @@ def _file(
     SMTP server sends for a Gmail account.
 
     Returns:
-        The exit code: 0 once it is filed, and 2 if it couldn't be.
+        The exit code: 0 once it is filed, and 2 if it couldn't be, Ctrl-C having stopped it
+        first included.
     """
     try:
         password = backends.read_password(account)
@@ -3505,6 +3529,11 @@ def _file(
         return _not_filed(number, problem)
     except OutboxError as error:
         return _not_filed(number, str(error))
+    except KeyboardInterrupt:
+        message = outbox_message(vault_db, number)
+        if message.state is not State.FILED:  # Else it stopped only the logout.
+            note_problem(vault_db, number, _STOPPED_BEFORE_FILING)
+            return _not_filed(number, _STOPPED_BEFORE_FILING)
     if message.sent_folder is None:
         print(f"  Gmail files it in Sent Mail itself; the vault keeps it, {message.path}.")
     else:

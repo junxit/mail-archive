@@ -643,7 +643,7 @@ uv run mail-archive --verbose account list
 
 `mail-archive account add --help` lists every option; each one sets the config key of the same
 name. Commands exit with 0 on success, 1 on an error, 2 on a usage error and 130 when
-interrupted.
+interrupted; `send` and `outbox retry` give their own (see Sending mail, below).
 
 Sync:
 
@@ -1257,8 +1257,10 @@ uv run mail-archive outbox discard 3
   Gmail files what its own SMTP server (`smtp.gmail.com`) sends for a Gmail account itself, so
   then nothing is added; sent through any other server, it is added to Sent Mail. If filing
   fails, `outbox retry` tries it again, and never sends the message again.
-- **Exit codes.** `send` exits 0 once the message is sent and filed, 2 if it was sent but not
-  filed, 1 if it wasn't sent, or may not have been, and 130 if you cancelled it.
+- **Exit codes.** `send` exits 0 once the message is sent and filed; 1 if it wasn't sent, or
+  may have been, as when the connection was lost or Ctrl-C stopped it while it was on its way
+  (the message says which, and so does `outbox list`); 2 if it was sent but not filed; and 130
+  only if Ctrl-C cancelled it during the countdown. `outbox retry` exits as `send` does.
 - **The demo.** With `--demo`, a send sink records the message instead of sending it, and the
   demo's work account files it in its own Sent folder; the demo's identity is
   `robin.ashdown@fennick.test`.
