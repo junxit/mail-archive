@@ -40,6 +40,7 @@ from mail_archive.core import vault
 
 if TYPE_CHECKING:
     from mail_archive.demo.mailbox import DemoMailbox
+    from tests.tls_imap import Certificates
 
 
 class MemoryKeyring(KeyringBackend):
@@ -611,3 +612,19 @@ def copy_demo(demo: DemoMailbox, root: Path, *, servers: bool = False) -> DemoMa
     if servers:
         copy.servers = demo.servers
     return copy
+
+
+@pytest.fixture(scope="session")
+def smtp_certificates(tmp_path_factory: pytest.TempPathFactory) -> Certificates:
+    """A test CA and its server certificates, made once per run for the SMTP tests (#18), or a
+    skip without openssl.
+
+    Returns:
+        The certificates.
+    """
+    from tests.tls_imap import make_certificates  # Only the tests that ask make certificates.
+
+    try:
+        return make_certificates(tmp_path_factory.mktemp("smtp-tls"))
+    except FileNotFoundError:
+        pytest.skip("openssl isn't on PATH; these tests use it to make certificates")
