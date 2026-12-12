@@ -46,6 +46,7 @@ from mail_archive.tui.archiving import ArchiveRequest
 from mail_archive.tui.clearing import Action, Review
 from mail_archive.tui.screens.bulk import BulkScreen, Choices, ReviewScreen
 from mail_archive.tui.screens.recovery import RecoveryBanner
+from mail_archive.tui.widgets.explorer import ExplorerTree
 from mail_archive.tui.widgets.message_list import MessageList
 from mail_archive.tui.work import Job, JobProgress, Reporter
 from tests.tui.helpers import NOW, SIZE, app_on, config_of, screen_text, settle
@@ -674,3 +675,37 @@ async def test_a_login_the_server_refused_stops_the_review_before_any_login(
         problem = screen.review.problem
     assert problem is not None and problem.startswith("Can't check the server: ")
     assert not screen.review.startable and logins == []
+
+
+async def test_d_in_explorer_reviews_the_groups_server_mail(demo_mailbox: DemoMailbox) -> None:
+    """``D`` in Explorer's tree reviews archive & delete of the group under the cursor: the
+    server's rows the List lists in it, as ``e`` takes them, titled by the group."""
+    app = app_on(demo_mailbox)
+    async with app.run_test(size=SIZE) as pilot:
+        await settle(pilot)
+        await to_folder(pilot, app, WORK, "INBOX")
+        await pilot.press("l", "v")
+        await settle(pilot)
+        tree = app.query_one(ExplorerTree)
+        assert app.focused is tree and tree.current is not None
+        year = int(tree.current.path[0])
+        await pilot.press("D")
+        await until(pilot, lambda: isinstance(app.screen, ReviewScreen), "the review")
+        await settle(pilot, jobs=False)
+        screen = app.screen
+        assert isinstance(screen, ReviewScreen)
+    span = year_range(year, UTC)
+    with opened(demo_mailbox) as (cache, _):
+        wanted = {
+            row
+            for (row,) in cache.execute(
+                "SELECT s.id FROM server_messages s JOIN folders f ON f.id = s.folder_id "
+                "WHERE f.account = ? AND f.name = 'INBOX' AND s.present = 1 "
+                "AND s.internal_date >= ? AND s.internal_date < ?",
+                (WORK, span.after, span.before),
+            )
+        }
+    request = screen.review.request
+    assert request.ids is not None and set(request.ids) == wanted
+    assert request.label == f"{year} · Work"
+    assert screen.review.plan is not None and screen.review.plan.matched == len(wanted)

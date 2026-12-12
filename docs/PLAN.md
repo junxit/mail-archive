@@ -2379,7 +2379,8 @@ review (`tui/clearing.py`) is a dry run on a thread worker: archive and archive 
 delete by the List's test of a vault copy; a delete action logs in, read-only, to ask what the
 server offers, so on Gmail it says Trash, and without MOVE or UIDPLUS it says why and starts
 nothing. A delete action starts once `DELETE` is typed; `Esc` goes back before anything is sent.
-`D` reviews archive & delete of the List's selection, or the message or conversation.
+`D` reviews archive & delete of the List's selection, or the message or conversation, or in
+Explorer the groups `e` would take, one account's mail at a time.
 Archive & delete runs as the CLI's does, both sessions from the one account it was journaled
 for; Bulk Delete is a plain delete (D9, invariant 1), in the account's `server_delete` mode as
 archive & delete's, by batches of one folder and UIDVALIDITY through `clearing.Remover`, each

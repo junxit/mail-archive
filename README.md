@@ -590,7 +590,7 @@ The TUI:
 | `b` | Browse by date, sender or conversation, in Explorer | `browse_by` |
 | `d` | Date groups down to days, or back to months, in Explorer | `date_detail` |
 | `B` | Bulk operations on the folder shown: pick its mail by year, preset or custom range of days, then Archive, Delete or Archive & delete, then review it (see Bulk operations, below) | `bulk` |
-| `D` | Archive & delete: archive, verify, then take off the server the selection, else the message or conversation, after its review and `DELETE` typed. In the reader or the list | `archive_delete` |
+| `D` | Archive & delete: archive, verify, then take off the server the selection, else the message or conversation; in Explorer, the selected groups or the one under the cursor; one account's mail at a time, after its review and `DELETE` typed | `archive_delete` |
 | `tab`, `shift+tab`, `h`, `l` | The next or previous pane; the pane to the left or right | `next_pane`, `previous_pane`, `left_pane`, `right_pane` |
 | `\` | Show or hide the sidebar | `toggle_sidebar` |
 | `,` | Settings: the files, the theme and glyphs, the accounts, and adding one | `settings` |
@@ -938,7 +938,8 @@ waits:
   Trash by default, and always to Trash on Gmail; each message is written down in the
   deleted-mail bin, with a copy in the vault bin of mail you opened but never archived, as `#`
   does. `u` doesn't undo it, and Trash still holds it unless the account expunges.
-- **`D`** reviews archive & delete of the list's selection, else the message or conversation.
+- **`D`** reviews archive & delete of the list's selection, else the message or conversation,
+  or in Explorer the groups `e` would take; one account's mail at a time.
 - **Progress** shows in the status bar, and `ctrl+x` stops the job between batches, with
   nothing more sent. Archive & delete the same mail again to carry on a job a lost connection
   stopped.

@@ -2933,18 +2933,80 @@ class MailArchiveApp(App[None]):
     def action_archive_delete(self) -> None:
         """Archive & delete what is chosen (``D``, #15): out of the reader, the list's
         selection; else the reader's or the cursor's message, a conversation's row standing for
-        every message of it. The review comes first, and it starts once DELETE is typed."""
+        every message of it; in Explorer's tree, the selected groups or the cursor's, as ``e``
+        takes them. The review comes first, and it starts once DELETE is typed."""
         if self._open_screen(ReviewScreen) is not None or self._reviewing:
             return
         if self.focused is self.query_one(ExplorerTree):
-            keys = self.keys.keys_for("bulk")
-            by_date = f", or a folder's by date with {display(keys[0])}" if keys else ""
-            self.notify(f"Archive & delete messages from the List{by_date}.", markup=False)
+            self._archive_delete_groups()
             return
         request = self._chosen_request()
         if isinstance(request, str):
             self.notify(request, markup=False)
             return
+        self._start_review(request, Action.ARCHIVE_DELETE, "")
+
+    def _archive_delete_groups(self) -> None:
+        """Review archive & delete of what ``D`` takes in Explorer's tree: the selected groups,
+        else the cursor's; each the server rows the List lists in it, read on the data thread,
+        as ``e`` reads them (:meth:`_archive_groups`), all of one account."""
+        tree = self.query_one(ExplorerTree)
+        place = self._shown_place()
+        source = self._explored(place) if place is not None else None
+        chosen = tree.chosen or ([tree.current] if tree.current is not None else [])
+        if place is None or source is None or not chosen:
+            self.notify("Nothing to archive & delete: no group is chosen.", markup=False)
+            return
+        if isinstance(source, Source) and source.retired:
+            self.notify("Nothing to archive & delete: its account is retired.", markup=False)
+            return
+        mode = self._position_of(place).mode
+        withins = [explorer.within(mode, group.path, tz=self._tz) for group in chosen]
+        names = (
+            " › ".join(tree.crumbs(chosen[0].path))
+            if len(chosen) == 1
+            else count(len(chosen), "group")
+        )
+        self._reviewing = True
+        self.run_worker(
+            later(
+                self._review_groups, source, [each for each in withins if each is not None], names
+            ),
+            group="bulk-groups",
+            exit_on_error=False,
+        )
+
+    async def _review_groups(
+        self, source: listing.Listed, withins: list[listing.Within], names: str
+    ) -> None:
+        """Read the chosen groups' server rows on the data thread, then review their archive &
+        delete, if they are all of one account the config file lists."""
+        try:
+            found = await self.data.call(explorer.server_rows, source, self.scope, withins)
+        except Exception as error:  # Shown as a notification, never as a traceback.
+            self._reviewing = False
+            self.notify(one_line(f"Can't read the groups: {error}"), severity="error", markup=False)
+            return
+        self._reviewing = False
+        rows = {account_id: ids for account_id, ids in found.items() if ids}
+        if not rows:
+            self.notify("Nothing to archive & delete: none of it is on the server.", markup=False)
+            return
+        if len(rows) > 1:
+            self.notify(
+                "Archive & delete works on one account's mail at a time: choose one's.",
+                markup=False,
+            )
+            return
+        ((account_id, ids),) = rows.items()
+        account = self._account(account_id)
+        if account is None:
+            self.notify(
+                "Nothing to archive & delete: its account isn't in the config file.", markup=False
+            )
+            return
+        label = f"{names} · {self._account_name(account)}"
+        request = ArchiveRequest(account, label, names, ids=tuple(sorted(ids)))
         self._start_review(request, Action.ARCHIVE_DELETE, "")
 
     def _chosen_request(self) -> ArchiveRequest | str:
