@@ -223,8 +223,11 @@ mail-archive/
 │   │   ├── views.py            saved views: named queries, kept in vault.db
 │   │   ├── writes.py           flags, moves, plain deletes, APPEND and undo on a server (#9)
 │   │   ├── links.py            linking archived mail to the server's rows by its bytes, after a sweep
-│   │   ├── jobs.py             the job journal; journaled archive, and archive & delete (#14)
-│   │   ├── clearing.py         archive & delete's delete step, on its own writable session (#14)
+│   │   ├── jobs.py             the job journal; journaled archive, and archive & delete (#14);
+│   │   │                       the selection bulk operations count, and Bulk Delete's journal (#15)
+│   │   ├── clearing.py         archive & delete's delete step, on its own writable session (#14),
+│   │   │                       and Bulk Delete's journaled run through it (#15)
+│   │   ├── bulk.py             bulk operations' date ranges: years, presets, custom days (#15)
 │   │   ├── db.py               connections and the migration runner for vault.db and cache.db
 │   │   ├── migrations/         vault/ and cache/: numbered SQL files with Up and Down sections
 │   │   ├── search.py           query parser to FTS5 and SQL
@@ -256,8 +259,10 @@ mail-archive/
 │       │                       removing.py (remove from vault, a message, a selection or a
 │       │                       conversation, a file at a time; the bin screen's reads, restores
 │       │                       and purges, the bin's purge at start) and writing.py (U, s, m, #,
-│       │                       u and \Seen on open, which log in through live.py's logins with
-│       │                       the writable opener, which only writing.py names) and
+│       │                       u and \Seen on open, and B's Delete, which log in through
+│       │                       live.py's logins with the writable opener, which only writing.py
+│       │                       names), clearing.py (D and B's archive & delete, their reviews,
+│       │                       and the recovery banner's resume and cancel, #15) and
 │       │                       exporting.py (X, #17) use it
 │       ├── text.py             one-line fields, dates, fitting text to cells
 │       ├── theme.py            dark and light themes, state colors, glyph sets
@@ -268,8 +273,9 @@ mail-archive/
 │       │                       tree, virtual), status_bar
 │       └── screens/            help, links, source, attachments, settings, add_account, view
 │                               (a saved view's form), removal, bin (the vault bin), writing (the
-│                               folder picker and a delete's question), export (X's dialog);
-│                               later bulk, compose, chat, insights
+│                               folder picker and a delete's question), export (X's dialog),
+│                               bulk (B's two steps and the review, #15), recovery (the banner
+│                               of unfinished jobs); later compose, chat, insights
 └── tests/  core/  demo/  contract/  integration/  tui/  bench/
 ```
 
@@ -2357,6 +2363,53 @@ Bulk operations is two steps: pick the range, then review it. Delete actions nee
 └────────────────────────────────────────────────────┘   │ Type DELETE to start: ______      Esc back         │
                                                          └────────────────────────────────────────────────────┘
 ```
+
+**Bulk operations, as built (#15).** `B` (`screens/bulk.py`) works on the folder shown, a Gmail
+view by its rows (D2). A year, a preset or a custom range of days is a range of INTERNALDATEs
+from the start of its first day to the start of the day after its last, where each day starts
+in the local time zone, as search's `after:` and Explorer's groups take it (`core/bulk.py`,
+D18): a day whose midnight the clocks skip starts as the skip ends. The presets count from the
+day it is there: Today since it started; Yesterday the day before; Last week, Last 30 days and
+Last 90 days rolling, today included; This year since January 1; Last year the calendar year
+before; All every message, undated ones too. The years, and the count of what is picked, are
+archive & delete's own selection, the rows `_select()` takes, counted on the data thread: the
+years from its dates read once (`jobs.selection_dates()`), so a wild date adds one year, not a
+read of each between (#162); a pick by its range (`jobs.selection_counts()`). The focus alone
+picks nothing: arrows, `space` or a click do. The
+review (`tui/clearing.py`) is a dry run on a thread worker: archive and archive & delete's
+`plan_archive_delete()`, and Delete's `plan_plain_delete()`, which counts the rows it would
+delete by the List's test of a vault copy; a delete action logs in, read-only, to ask what the
+server offers, so on Gmail it says Trash, and without MOVE or UIDPLUS it says why and starts
+nothing. A delete action starts once `DELETE` is typed; `Esc` goes back before anything is sent.
+The review keeps the rows it counted, each with its folder, UIDVALIDITY and UID
+(`jobs.selected_rows()`), and a delete action's run takes only those the last sync still finds
+so (`jobs.still_selected()`): never mail a sync brought in after the review, which a range with
+no end, such as Today or All, would otherwise catch, and nothing of a folder renumbered since
+(D9, invariant 4).
+While a review is made, the first step says "Reviewing…" and takes no picks, so the review is
+of what it shows; `Esc` there cancels it before its login is sent (the login waits out another
+of the account's without sending its own), and a review whose step has closed is dropped. A key
+pressed twice in one read answers a review or the banner once.
+`D` reviews archive & delete of the List's selection, or the message or conversation, or in
+Explorer the groups `e` would take, one account's mail at a time; from the sidebar, or while
+Explorer's tree hides the List, it takes nothing.
+Archive & delete runs as the CLI's does, both sessions from the one account it was journaled
+for. Bulk Delete is a plain delete (D9, invariant 1), in the account's `server_delete` mode as
+archive & delete's, and a journaled job of its own kind, `plain-delete` (invariant 6), under
+the vault's lock throughout: `jobs.start_plain_delete()` journals the reviewed rows, then
+`clearing.run_plain_delete()` takes them through `clearing.Remover` in batches of one folder and
+UIDVALIDITY. For each batch the bytes of cached mail never archived go into the vault bin,
+flushed, and one transaction marks each item sent (`sent_at`) with its copy, before the delete
+goes; then `DELETED` for what `UID SEARCH` shows gone, `FAILED` for what the server kept (its
+copy dropped), `SKIPPED` for what had gone before; then the header cache, and one transaction
+writing the deleted-mail rows and ending the items `DONE`. A kill or a lost connection leaves
+the journal saying which deletes may have been sent: the next run, from the banner or
+`mail-archive jobs resume`, asks the server about those first, and takes a message gone as
+deleted by them. Vault migration 0017 adds `sent_at` and `bin_entry` to `job_items`, with
+triggers: sent once, while pending, only in a plain delete job; deleted only once sent, done
+only once deleted. `u` doesn't undo it. As the app starts, a banner (`screens/recovery.py`)
+lists every job left active, of any kind, to resume or cancel. The backup mirror (#16) adds
+"Archive, back up & delete" to `tui/clearing.ACTIONS`.
 
 ```text
 ┌─ Q3 report — final numbers · 2 messages · chat view ─────────────┐

@@ -92,11 +92,14 @@ from mail_archive.config import (
 )
 from mail_archive.core import bin as vault_bin
 from mail_archive.core.bin import REASON_WORDS, BinCheck, BinError, Entry
+from mail_archive.core.body_cache import BODIES_DIR, BodyCache
 from mail_archive.core.clearing import (
+    PlainDeleteResult,
     Remover,
     deletes_by,
     no_trash,
     overridden_on_gmail,
+    run_plain_delete,
     trash_folder,
     why_no_delete,
 )
@@ -123,6 +126,7 @@ from mail_archive.core.jobs import (
     ARCHIVE_DELETE,
     EXPUNGE,
     HASH,
+    PLAIN_DELETE,
     REFETCH,
     TRASH,
     ArchivePlan,
@@ -131,6 +135,7 @@ from mail_archive.core.jobs import (
     DeletePlan,
     DeleteResult,
     JobSummary,
+    PlainDeletePlan,
     cancel_job,
     job_summaries,
     job_summary,
@@ -141,6 +146,7 @@ from mail_archive.core.jobs import (
     run_archive_delete,
     start_archive,
     start_archive_delete,
+    unsettled,
 )
 from mail_archive.core.links import Linked, LinkProgress, link_by_bytes, mark_renumbered
 from mail_archive.core.listing import (
@@ -2762,7 +2768,7 @@ def _job_line(summary: JobSummary) -> str:
             asked.append(f"{word} {day}")
     if isinstance(ids := params.get("ids"), list):
         asked.append(_count(len(ids), "message") + " chosen")
-    if job.kind == ARCHIVE_DELETE:
+    if job.kind in (ARCHIVE_DELETE, PLAIN_DELETE):
         asked.append("expunged" if params.get("server_delete") == EXPUNGE else "to Trash")
     return (
         f"{job.id:>5}  {safe_line(job.kind):<14}  {safe_line(job.account)}  {job.state:<9}  "
@@ -2803,10 +2809,17 @@ def _jobs_cancel(args: argparse.Namespace, backends: Backends) -> int:
             print(f"mail-archive: error: {error}", file=sys.stderr)
             return 1
         verified = job_summary(vault_db, job.id).items.get("verified", 0)
+        sent = unsettled(vault_db, job.id) if job.kind == PLAIN_DELETE else 0
     print(
         f"Cancelled job {job.id}: it won't run again. What it archived stays in the vault, and "
         "mail it hadn't deleted stays on the server."
     )
+    if sent:
+        print(
+            f"  May have been deleted: {_count(sent, 'message')}. A run stopped after sending "
+            "their delete, before the server said; a sync shows which are still on the server, "
+            "and the vault bin keeps a copy of each that was cached."
+        )
     if job.kind == ARCHIVE_DELETE and verified:
         print(
             f"  Verified but not deleted: {_count(verified, 'message')}. A run that lost its "
@@ -2855,7 +2868,11 @@ def _jobs_resume(args: argparse.Namespace, backends: Backends) -> int:
                 print(f"Job {job.id} had nothing left to do: it is done.")
                 return 0
             try:
-                if isinstance(plan, DeletePlan):
+                if isinstance(plan, PlainDeletePlan):
+                    outcome = _resume_plain_delete(
+                        backends, config.body_cache_bytes, account, vault, vault_db, cache, plan
+                    )
+                elif isinstance(plan, DeletePlan):
                     outcome = _resume_archive_delete(
                         backends, account, vault, vault_db, cache, plan
                     )
@@ -2868,6 +2885,8 @@ def _jobs_resume(args: argparse.Namespace, backends: Backends) -> int:
                 return 1
             if isinstance(outcome, int):
                 return outcome
+        if isinstance(outcome, PlainDeleteResult):
+            return _report_plain_delete(account.id, outcome)
         if isinstance(outcome, DeleteResult):
             status = _report_archive_delete(account.id, outcome)
         else:
@@ -2925,6 +2944,92 @@ def _resume_archive_delete(
             return 1
         _announce_delete(account, plan)
         return _delete_with(backends, account, session, vault, vault_db, cache, plan)
+
+
+def _resume_plain_delete(
+    backends: Backends,
+    body_cache_bytes: int,
+    account: Account,
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+    cache: sqlite3.Connection,
+    plan: PlainDeletePlan,
+) -> PlainDeleteResult | int:
+    """Carry a plain delete job on (Bulk Delete, #15), in the mode it was started in, on a
+    writable session of the job's own, logged out at its end (D6): what an earlier run may have
+    deleted is asked of the server first.
+
+    Returns:
+        What the run did; or 1, once it has said the server can't delete now.
+    """
+    progress = _Progress(sys.stderr) if sys.stderr.isatty() else None
+    writer = backends.open_writable_session(account, password=backends.read_password(account))
+    try:
+        with writer:
+            why = why_no_delete(writer.capabilities(), str(plan.server_delete))
+            if why is not None:
+                _refuse_delete(account.id, why)
+                return 1
+            noun = "message" if plan.messages == 1 else "messages"
+            where = "expunged" if plan.server_delete == EXPUNGE else "to Trash"
+            job = plan.job.id if plan.job is not None else 0
+            print(
+                f"Carrying on with delete job {job} of {account.id} ({account.host}): "
+                f"{plan.messages:,} {noun}, {where}"
+            )
+            remover = Remover(
+                writer, cache, account.id, server_delete=str(plan.server_delete), trash=plan.trash
+            )
+            bodies = BodyCache(backends.data_dir / BODIES_DIR, limit=body_cache_bytes)
+
+            def show(done: int, total: int) -> None:
+                if progress is not None:
+                    progress(ArchiveProgress(job, account.id, account.id, done, total))
+
+            with attach_vault(cache, vault):
+                return run_plain_delete(
+                    remover, cache, vault, vault_db, plan, bodies=bodies, progress=show
+                )
+    finally:
+        if progress is not None:
+            progress.clear()
+
+
+def _report_plain_delete(account: str, result: PlainDeleteResult) -> int:
+    """Print what a run of a plain delete job did.
+
+    Returns:
+        0 if it deleted every message, 2 if it finished with some left or unsettled, else 1.
+    """
+    where = (
+        f"moved to {safe_line(result.trash or 'Trash')}"
+        if result.server_delete == TRASH
+        else "expunged"
+    )
+    line = f"Deleted from {account}: {result.deleted:,} of {result.total:,}, {where}"
+    for number, what in (
+        (result.in_vault, "stay in the vault"),
+        (result.absent, "had gone already"),
+        (sum(result.failed.values()), "still on the server"),
+    ):
+        if number:
+            line += f"; {number:,} {what}"
+    print(f"{line}.")
+    for why, number in result.failed.most_common():
+        print(f"  {number:,} still on the server: {safe_line(why)}")
+    if result.unsettled:
+        print(
+            f"  May have been deleted: {_count(result.unsettled, 'message')}; the server didn't "
+            f"say. Run mail-archive jobs resume {result.job} again to find out."
+        )
+    if result.error is not None:
+        print(
+            f"mail-archive: error: {account}: {safe_line(result.error)}; run mail-archive jobs "
+            f"resume {result.job} to carry on",
+            file=sys.stderr,
+        )
+        return 2 if result.deleted else 1
+    return 2 if result.failed or result.unsettled else 0
 
 
 def _doctor(args: argparse.Namespace, backends: Backends) -> int:

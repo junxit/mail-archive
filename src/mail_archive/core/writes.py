@@ -68,6 +68,7 @@ import sqlite3
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
+from typing import Any
 
 from mail_archive.core import bin as vault_bin
 from mail_archive.core.body_cache import BodyCache
@@ -488,16 +489,50 @@ def server_copy(cache: sqlite3.Connection, kind: int, row_id: int) -> ServerCopy
         row_id, kind = found[0], SERVER
     if kind != SERVER:
         raise ValueError(f"a row is SERVER or VAULT, not {kind!r}")
-    found = cache.execute(
-        "SELECT s.id, s.account, f.name, f.delimiter, f.special_use, s.uidvalidity, s.uid, "
-        "s.flags, s.labels, s.message_id, s.identity, s.gm_msgid, s.size, s.internal_date, "
-        "s.subject, s.from_name, s.from_address "
-        "FROM server_messages s JOIN folders f ON f.id = s.folder_id "
-        "WHERE s.id = ? AND s.present = 1",
-        (row_id,),
-    ).fetchone()
+    found = cache.execute(_COPY_OF + "WHERE s.id = ? AND s.present = 1", (row_id,)).fetchone()
     if found is None:
         return None
+    return _copy_of(cache, found)
+
+
+#: What :class:`ServerCopy` is read from: a header cache row and its folder's.
+_COPY_OF = (
+    "SELECT s.id, s.account, f.name, f.delimiter, f.special_use, s.uidvalidity, s.uid, "
+    "s.flags, s.labels, s.message_id, s.identity, s.gm_msgid, s.size, s.internal_date, "
+    "s.subject, s.from_name, s.from_address "
+    "FROM server_messages s JOIN folders f ON f.id = s.folder_id "
+)
+
+
+def copies_at(
+    cache: sqlite3.Connection, account: str, folder: str, uidvalidity: int, uids: Iterable[int]
+) -> dict[int, ServerCopy]:
+    """Read some messages' header cache rows by folder, UIDVALIDITY and UID, as
+    :func:`server_copy` reads one, whether the last sync found them on the server or not: for a
+    plain delete's journaled items (#15), whose rows leave the folder's list as soon as their
+    delete is written down in the header cache, maybe by a run that died since.
+
+    Args:
+        cache: The header cache, with ``vault.db`` attached.
+        account: The account id.
+        folder: The folder, as sync lists it.
+        uidvalidity: The UIDVALIDITY the UIDs belong to.
+        uids: The UIDs.
+
+    Returns:
+        Each message's copy, by UID; none for a UID the cache has no row of.
+    """
+    rows = cache.execute(
+        _COPY_OF + "WHERE s.account = ? AND f.name = ? AND s.uidvalidity = ? "  # noqa: S608 - built from constants
+        "AND s.uid IN (SELECT value FROM json_each(?))",
+        (account, folder, uidvalidity, json.dumps(sorted(set(uids)))),
+    ).fetchall()
+    return {copy.uid: copy for copy in (_copy_of(cache, found) for found in rows)}
+
+
+def _copy_of(cache: sqlite3.Connection, found: Sequence[Any]) -> ServerCopy:
+    """Make a :class:`ServerCopy` of a row :data:`_COPY_OF` read, with whether the vault holds a
+    copy of its message, and which vault row follows it."""
     copy = ServerCopy(
         row=found[0],
         account=found[1],
@@ -2262,7 +2297,7 @@ def plain_delete(
     # Now that the mail has left the folder, so a move the server refuses leaves no entry
     # behind. The bytes are in the On Demand cache, on this machine, so the move doesn't
     # take them away.
-    kept = _keep_bytes(vault, vault_db, gone, bodies, now=moment)
+    kept = keep_bytes(vault, vault_db, gone, bodies, now=moment)
     rows = _record_deletes(vault_db, gone, trash, moved, kept, when)
     # Both are keyed by the UID the message had before the move, which is the one every
     # reversal can be traced back to; its own UID is the Trash UID, which a message the move
@@ -2328,7 +2363,7 @@ def _uid_of(uids: Mapping[int, int], reversal: Reversal) -> int:
     return uids.get(reversal.cache_row, 0)
 
 
-def _keep_bytes(
+def keep_bytes(
     vault: Vault,
     vault_db: sqlite3.Connection,
     copies: Sequence[ServerCopy],
@@ -2390,7 +2425,7 @@ def _keep_batch(
     batch: Sequence[tuple[int, vault_bin.Copy]],
     now: datetime,
 ) -> dict[int, int]:
-    """Keep one batch of copies in the vault bin (:func:`_keep_bytes`).
+    """Keep one batch of copies in the vault bin (:func:`keep_bytes`).
 
     Args:
         vault: The vault.
@@ -2468,45 +2503,90 @@ def _record_deletes(
         Each message's ``deleted_mail`` row, by the UID it had before the move: the Trash UID
         is missing for a message the move gave no ``COPYUID`` for, so it can't key these.
     """
-    rows: dict[int, int] = {}
+    places = {uid: (moved.uidvalidity, new) for uid, new in moved.new_uids.items()}
+    return _record_plain(vault_db, copies, trash.name, places, kept, when)
+
+
+def _record_plain(
+    vault_db: sqlite3.Connection,
+    copies: Sequence[ServerCopy],
+    trash: str | None,
+    places: Mapping[int, tuple[int | None, int]],
+    kept: Mapping[int, int],
+    when: int,
+) -> dict[int, int]:
+    """Write a deleted-mail row for each message, in a transaction of its own
+    (:func:`insert_plain_deletes`).
+
+    Returns:
+        Each message's ``deleted_mail`` row, by the UID it had before the delete.
+    """
     with transaction(vault_db):
-        for copy in copies:
-            new_uid = moved.new_uids.get(copy.uid)
-            cursor = vault_db.execute(
-                """INSERT INTO deleted_mail (
-                    account, folder, uidvalidity, uid, message_id, identity, gm_msgid, flags,
-                    subject, from_name, from_address, internal_date, size, deleted_at,
-                    trash_folder, trash_uidvalidity, trash_uid, bin_entry, in_vault
-                ) VALUES (
-                    :account, :folder, :uidvalidity, :uid, :message_id, :identity, :gm_msgid,
-                    :flags, :subject, :from_name, :from_address, :internal_date, :size,
-                    :deleted_at, :trash_folder, :trash_uidvalidity, :trash_uid, :bin_entry,
-                    :in_vault
-                )""",
-                {
-                    "account": copy.account,
-                    "folder": copy.folder,
-                    "uidvalidity": copy.uidvalidity,
-                    "uid": copy.uid,
-                    "message_id": copy.message_id,
-                    "identity": copy.identity,
-                    "gm_msgid": copy.gm_msgid,
-                    "flags": json.dumps(sorted(copy.flags)),
-                    "subject": copy.subject,
-                    "from_name": copy.from_name,
-                    "from_address": copy.from_address,
-                    "internal_date": copy.internal_date,
-                    "size": copy.size,
-                    "deleted_at": when,
-                    "trash_folder": trash.name,
-                    "trash_uidvalidity": None if new_uid is None else moved.uidvalidity,
-                    "trash_uid": new_uid,
-                    "bin_entry": kept.get(copy.uid),
-                    "in_vault": int(copy.in_vault),
-                },
-            )
-            if cursor.lastrowid is not None:
-                rows[copy.uid] = cursor.lastrowid
+        return insert_plain_deletes(vault_db, copies, trash, places, kept, when)
+
+
+def insert_plain_deletes(
+    vault_db: sqlite3.Connection,
+    copies: Sequence[ServerCopy],
+    trash: str | None,
+    places: Mapping[int, tuple[int | None, int]],
+    kept: Mapping[int, int],
+    when: int,
+) -> dict[int, int]:
+    """Write a deleted-mail row for each message, for a move or an expunge, in the caller's
+    transaction: :func:`_record_deletes`'s, and Bulk Delete's (#15), whose transaction ends its
+    journal's items too.
+
+    Args:
+        vault_db: ``vault.db``, in a transaction.
+        copies: The messages, all of one account and folder.
+        trash: The Trash folder they went to; None when they were expunged.
+        places: Each UID's Trash UIDVALIDITY and UID, where the server named them.
+        kept: Each UID's vault bin entry.
+        when: When they were deleted, in Unix seconds.
+
+    Returns:
+        Each message's ``deleted_mail`` row, by the UID it had before the delete.
+    """
+    rows: dict[int, int] = {}
+    for copy in copies:
+        where = places.get(copy.uid)
+        new_uid = None if where is None else where[1]
+        cursor = vault_db.execute(
+            """INSERT INTO deleted_mail (
+                account, folder, uidvalidity, uid, message_id, identity, gm_msgid, flags,
+                subject, from_name, from_address, internal_date, size, deleted_at,
+                trash_folder, trash_uidvalidity, trash_uid, bin_entry, in_vault
+            ) VALUES (
+                :account, :folder, :uidvalidity, :uid, :message_id, :identity, :gm_msgid,
+                :flags, :subject, :from_name, :from_address, :internal_date, :size,
+                :deleted_at, :trash_folder, :trash_uidvalidity, :trash_uid, :bin_entry,
+                :in_vault
+            )""",
+            {
+                "account": copy.account,
+                "folder": copy.folder,
+                "uidvalidity": copy.uidvalidity,
+                "uid": copy.uid,
+                "message_id": copy.message_id,
+                "identity": copy.identity,
+                "gm_msgid": copy.gm_msgid,
+                "flags": json.dumps(sorted(copy.flags)),
+                "subject": copy.subject,
+                "from_name": copy.from_name,
+                "from_address": copy.from_address,
+                "internal_date": copy.internal_date,
+                "size": copy.size,
+                "deleted_at": when,
+                "trash_folder": trash,
+                "trash_uidvalidity": None if where is None or new_uid is None else where[0],
+                "trash_uid": new_uid,
+                "bin_entry": kept.get(copy.uid),
+                "in_vault": int(copy.in_vault),
+            },
+        )
+        if cursor.lastrowid is not None:
+            rows[copy.uid] = cursor.lastrowid
     return rows
 
 

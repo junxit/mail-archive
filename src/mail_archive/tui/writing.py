@@ -19,6 +19,9 @@ actions use: sync and archive take the read-only one (D9, invariants 1 and 7).
   archived. Its confirmation has already said whether the vault holds a copy (D9, invariant 1).
 - :func:`undo` reverses the last of them (``u``), newest first, from the run's in-memory stack.
 
+Bulk operations' Delete (#15) is a journaled job of the engine, run from
+:func:`mail_archive.tui.clearing.bulk_delete` on a session from :func:`log_in`.
+
 **Logging in (#238).** A write logs in as every other login of the run does, by the reader's
 rules (#125): through the run's one :class:`~mail_archive.core.logins.RefusedLogins`, which the
 app's :class:`~mail_archive.tui.live.Logins` holds and hands each job. The writable opener is
@@ -881,6 +884,25 @@ def _log_in(
         partial(_open_with, backends.open_writable_session, account),
         waits=waits,
     )
+
+
+def log_in(
+    backends: Backends, logins: Logins, account: Account, *, waits: bool = True
+) -> WritableSession:
+    """Log in to change an account's mail, as a write does (:func:`_log_in`): for the delete
+    step of archive & delete, and of Bulk Delete (#15), on the session of its job's own, which
+    the engine hands only the UIDs of its journaled items (D9, invariants 1 and 6).
+
+    Args:
+        backends: What the run works on.
+        logins: How the run logs in.
+        account: The account: the one the job was journaled for.
+        waits: Wait for the account's turn; one made under the vault's lock doesn't (#320).
+
+    Returns:
+        The session, to be used in a ``with`` block.
+    """
+    return _log_in(backends, logins, account, waits=waits)
 
 
 def _open_with(

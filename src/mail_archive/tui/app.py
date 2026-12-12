@@ -183,12 +183,13 @@ from textual.worker import WorkerCancelled, WorkerFailed
 
 from mail_archive.backends import Backends
 from mail_archive.config import Account, Config
-from mail_archive.core import explorer, listing, ui_state, views
+from mail_archive.core import bulk, explorer, listing, ui_state, views
 from mail_archive.core.body_cache import BODIES_DIR, BodyCache
+from mail_archive.core.bulk import DateRange
 from mail_archive.core.db import read_transaction
 from mail_archive.core.explorer import Group, Mode, Position
 from mail_archive.core.imap import ImapSession
-from mail_archive.core.jobs import BATCH_SIZE
+from mail_archive.core.jobs import BATCH_SIZE, selection_counts
 from mail_archive.core.listing import (
     SERVER,
     VAULT,
@@ -217,8 +218,17 @@ from mail_archive.core.state import Place
 from mail_archive.core.vault import MAILDIR, RetiredAccount
 from mail_archive.core.views import View
 from mail_archive.core.writes import MoveFolder, Undoable, UndoStack, delete_warning
-from mail_archive.tui import archiving, configuring, exporting, removing, syncing, writing
+from mail_archive.tui import (
+    archiving,
+    clearing,
+    configuring,
+    exporting,
+    removing,
+    syncing,
+    writing,
+)
 from mail_archive.tui.archiving import ArchiveRequest, IndexFailed
+from mail_archive.tui.clearing import Action, Review, Unfinished
 from mail_archive.tui.commands import ActionCommands
 from mail_archive.tui.configuring import AccountAdded, LoginTested, ServersFound
 from mail_archive.tui.data import DataUnavailable, MailData
@@ -228,8 +238,10 @@ from mail_archive.tui.live import NO_PASSWORD, LiveChanged, LiveUpdates, Logins,
 from mail_archive.tui.screens.add_account import AddAccountScreen
 from mail_archive.tui.screens.attachments import downloads
 from mail_archive.tui.screens.bin import BinScreen
+from mail_archive.tui.screens.bulk import BulkChoice, BulkScreen, ReviewScreen, Started
 from mail_archive.tui.screens.export import ExportChoice, ExportScreen
 from mail_archive.tui.screens.help import HelpScreen
+from mail_archive.tui.screens.recovery import CANCEL, RecoveryBanner
 from mail_archive.tui.screens.removal import ConfirmLastCopy, ConfirmRemoval
 from mail_archive.tui.screens.settings import SettingsScreen
 from mail_archive.tui.screens.view import ViewSaved, ViewScreen
@@ -604,6 +616,8 @@ class MailArchiveApp(App[None]):
         # The vault bin's purge at startup (#33): not one of the jobs, as it neither shows nor
         # changes the mail on the screen; its notes come as theirs do.
         self._purge = Job("purge", "Purging the vault bin")
+        # Whether a bulk action's dry run is on its way to its review (#15), one at a time.
+        self._reviewing = False
         self._search: _Search | None = None
         self._scope_picked = False  # Whether z or a click has picked a scope since the start.
         self._index_at_start = index
@@ -850,6 +864,13 @@ class MailArchiveApp(App[None]):
             name="bin-purge",
             group="bin-purge",
             description=self._purge.words,
+            exit_on_error=False,
+        )
+        self.run_worker(
+            self._look_for_unfinished,
+            thread=True,
+            name="unfinished",
+            group="unfinished",
             exit_on_error=False,
         )
 
@@ -2823,6 +2844,423 @@ class MailArchiveApp(App[None]):
             return owner
         return self.folder.account if isinstance(self.folder, Folder) else None
 
+    # --- Bulk operations and archive & delete (#15) ------------------------------------------
+
+    def action_bulk(self) -> None:
+        """Open bulk operations on the open folder (``B``, #15): its mail by year, preset or
+        custom range, then Archive, Delete or Archive & delete, then the review. The years and
+        the counts are read on the data thread, the review's dry run on a thread worker."""
+        if self._open_screen(BulkScreen) is not None or self._open_screen(ReviewScreen):
+            return
+        target = self._bulk_target()
+        if isinstance(target, str):
+            self.notify(target, markup=False)
+            return
+        if self._shown_place() is None and self._search is not None:
+            self.notify(
+                "Bulk operations work on the whole folder by its dates, not on the search typed "
+                "over it.",
+                markup=False,
+            )
+        self.run_worker(later(self._ask_bulk, target), group="bulk-ask", exit_on_error=False)
+
+    def _bulk_target(self) -> ArchiveRequest | str:
+        """What ``B`` works on: the open folder, by its name, or a Gmail view by its rows (D2),
+        a search typed over it or not; without the disk.
+
+        Returns:
+            The request, with no dates yet; or why there's nothing to work on.
+        """
+        place = self._shown_place()
+        if place is None and self._search is not None:  # A search typed: the folder under it.
+            place = self.folder
+        if not isinstance(place, Folder) or place.source is None:
+            return "Bulk operations work on one folder: open one of an account's folders."
+        account = self._account(place.account)
+        source = place.source
+        owner = self._account_name(account) if account is not None else one_line(place.account)
+        label = f"{one_line(place.name)} · {owner}"
+        if source.retired:
+            return f"No bulk operations on {label}: its account is retired."
+        if account is None:
+            return f"No bulk operations on {label}: its account isn't in the config file."
+        if source.server_folder is None:
+            return f"No bulk operations on {label}: the server no longer lists it."
+        short = one_line(place.path[-1] if place.path else place.name)
+        if source.label is not None or source.flag is not None:
+            return ArchiveRequest(account, label, short, view=source)
+        return ArchiveRequest(account, label, short, folder=place.name)
+
+    async def _ask_bulk(self, target: ArchiveRequest) -> None:
+        """Read the years of the folder's mail on the data thread, then open the first step."""
+        try:
+            ids = (
+                None
+                if target.view is None
+                else await self.data.call(listing.server_ids, target.view)
+            )
+            years = await self.data.call(
+                partial(bulk.years, folder=target.folder, ids=ids, tz=self._tz), target.account.id
+            )
+        except Exception as error:  # Shown as a notification, never as a traceback.
+            self.notify(one_line(f"Can't count the mail: {error}"), severity="error", markup=False)
+            return
+        if self._open_screen(BulkScreen) is not None:
+            return
+        screen = BulkScreen(
+            target.label,
+            years,
+            bulk.today(self._now(), self._tz),
+            self._tz,
+            counter=partial(self._count_bulk, target, ids),
+            review=partial(self._review_bulk, target),
+        )
+        self.push_screen(screen)
+
+    async def _count_bulk(
+        self, target: ArchiveRequest, ids: list[int] | None, picked: DateRange
+    ) -> int:
+        """Count the messages some dates pick, as archive & delete would select them."""
+        counted = partial(
+            selection_counts,
+            ranges=[(picked.after, picked.before)],
+            folder=target.folder,
+            ids=ids,
+        )
+        (number,) = await self.data.call(counted, target.account.id)
+        return number
+
+    def _review_bulk(
+        self, target: ArchiveRequest, choice: BulkChoice, cancel: threading.Event
+    ) -> bool:
+        """Make the review of what bulk operations' first step picked, unless ``cancel`` is set
+        first; it shows only while that step is open (#15's review).
+
+        Returns:
+            Whether the review is on its way: not while another is.
+        """
+        after, before = choice.picked.bounds
+        request = dataclasses.replace(target, after=after, before=before)
+        origin = self.screen if isinstance(self.screen, BulkScreen) else None
+        return self._start_review(
+            request, choice.action, choice.picked.words, cancel=cancel, origin=origin
+        )
+
+    def action_archive_delete(self) -> None:
+        """Archive & delete what is chosen (``D``, #15): out of the reader, the list's
+        selection; else the reader's or the cursor's message, a conversation's row standing for
+        every message of it; in Explorer's tree, the selected groups or the cursor's, as ``e``
+        takes them. The review comes first, and it starts once DELETE is typed."""
+        if self._open_screen(ReviewScreen) is not None or self._reviewing:
+            return
+        if self.focused is self.query_one(ExplorerTree):
+            self._archive_delete_groups()
+            return
+        request = self._chosen_request()
+        if isinstance(request, str):
+            self.notify(request, markup=False)
+            return
+        self._start_review(request, Action.ARCHIVE_DELETE, "")
+
+    def _archive_delete_groups(self) -> None:
+        """Review archive & delete of what ``D`` takes in Explorer's tree: the selected groups,
+        else the cursor's; each the server rows the List lists in it, read on the data thread,
+        as ``e`` reads them (:meth:`_archive_groups`), all of one account."""
+        tree = self.query_one(ExplorerTree)
+        place = self._shown_place()
+        source = self._explored(place) if place is not None else None
+        chosen = tree.chosen or ([tree.current] if tree.current is not None else [])
+        if place is None or source is None or not chosen:
+            self.notify("Nothing to archive & delete: no group is chosen.", markup=False)
+            return
+        if isinstance(source, Source) and source.retired:
+            self.notify("Nothing to archive & delete: its account is retired.", markup=False)
+            return
+        mode = self._position_of(place).mode
+        withins = [explorer.within(mode, group.path, tz=self._tz) for group in chosen]
+        names = (
+            " › ".join(tree.crumbs(chosen[0].path))
+            if len(chosen) == 1
+            else count(len(chosen), "group")
+        )
+        self._reviewing = True
+        self.run_worker(
+            later(
+                self._review_groups, source, [each for each in withins if each is not None], names
+            ),
+            group="bulk-groups",
+            exit_on_error=False,
+        )
+
+    async def _review_groups(
+        self, source: listing.Listed, withins: list[listing.Within], names: str
+    ) -> None:
+        """Read the chosen groups' server rows on the data thread, then review their archive &
+        delete, if they are all of one account the config file lists."""
+        try:
+            found = await self.data.call(explorer.server_rows, source, self.scope, withins)
+        except Exception as error:  # Shown as a notification, never as a traceback.
+            self._reviewing = False
+            self.notify(one_line(f"Can't read the groups: {error}"), severity="error", markup=False)
+            return
+        self._reviewing = False
+        rows = {account_id: ids for account_id, ids in found.items() if ids}
+        if not rows:
+            self.notify("Nothing to archive & delete: none of it is on the server.", markup=False)
+            return
+        if len(rows) > 1:
+            self.notify(
+                "Archive & delete works on one account's mail at a time: choose one's.",
+                markup=False,
+            )
+            return
+        ((account_id, ids),) = rows.items()
+        account = self._account(account_id)
+        if account is None:
+            self.notify(
+                "Nothing to archive & delete: its account isn't in the config file.", markup=False
+            )
+            return
+        label = f"{names} · {self._account_name(account)}"
+        request = ArchiveRequest(account, label, names, ids=tuple(sorted(ids)))
+        self._start_review(request, Action.ARCHIVE_DELETE, "")
+
+    def _chosen_request(self) -> ArchiveRequest | str:
+        """What ``D`` works on, from what is on the screen, without the disk: the server rows
+        chosen, all of one account. Never a row the screen doesn't show: from the sidebar, or
+        while Explorer's tree hides the list, it works on nothing (#15's review).
+
+        Returns:
+            The request, by the rows' ids; or why there's nothing to work on.
+        """
+        if self.focused is self.query_one(Sidebar) or self._tree_shown():
+            return (
+                "D works on the list's selection or message, or on Explorer's groups: move "
+                "there first. B works on a folder's mail by its dates."
+            )
+        messages = self.query_one(MessageList)
+        reader = self.query_one(ReaderPane)
+        row = None
+        if self.focused is not reader and messages.selected:
+            keys = set(messages.selected)
+        else:
+            if self.focused is reader:
+                row = reader.current if reader.in_conversation else reader.row
+            else:
+                row = messages.current
+            keys = set(row.keys) if row is not None else set()
+        by_account: dict[str, list[int]] = {}
+        for kind, row_id in keys:
+            account_id = self._row_account(kind, row_id)
+            if kind == SERVER and account_id is not None:
+                by_account.setdefault(account_id, []).append(row_id)
+        if not by_account:
+            return "Nothing to archive & delete: no message chosen is on the server."
+        if len(by_account) > 1:
+            return "Archive & delete works on one account's mail at a time: choose one's."
+        ((account_id, ids),) = by_account.items()
+        account = self._account(account_id)
+        if account is None:
+            return "Nothing to archive & delete: its account isn't in the config file."
+        # Named by the server rows it takes, which a row's vault copies don't add to; a lone
+        # message by its subject (D20: drawn through one_line()).
+        if row is None:
+            words = count(len(ids), "chosen message")
+        elif len(ids) == 1 and row.subject:
+            words = one_line(row.subject)
+        else:
+            words = "the message" if len(ids) == 1 else f"{len(ids):,} messages"
+        label = f"{words} · {self._account_name(account)}"
+        return ArchiveRequest(account, label, words, ids=tuple(sorted(ids)))
+
+    def _start_review(
+        self,
+        request: ArchiveRequest,
+        action: Action,
+        words: str,
+        *,
+        cancel: threading.Event | None = None,
+        origin: Screen[Any] | None = None,
+    ) -> bool:
+        """Make a bulk action's dry run on a thread worker, then show its review, one at a
+        time (#15).
+
+        Args:
+            request: What the action works on.
+            action: What it does.
+            words: The dates picked, as the first step calls them.
+            cancel: Set to drop the review, before its login is sent if it hasn't been.
+            origin: The first step that asked for it, which must still be open to show it.
+
+        Returns:
+            Whether it is on its way: not while another is, nor while a job of the kind it
+            would start runs, which is said now, before the review, so the picks stay.
+        """
+        if self._reviewing:
+            return False
+        running = (
+            ("archive", "An archive is running already")
+            if action is Action.ARCHIVE
+            else (writing.KIND, "A change to the server is running already")
+        )
+        if running[0] in self.jobs:
+            self._tell_running(running[1])
+            return False
+        self._reviewing = True
+        self.run_worker(
+            partial(self._make_review, request, action, words, cancel, origin),
+            thread=True,
+            name="review",
+            group="bulk-review",
+            exit_on_error=False,
+        )
+        return True
+
+    def _make_review(
+        self,
+        request: ArchiveRequest,
+        action: Action,
+        words: str,
+        cancel: threading.Event | None,
+        origin: Screen[Any] | None,
+    ) -> None:
+        """Make the dry run on the worker's thread, never the UI's (D6), and hand it over."""
+        try:
+            found = clearing.review(
+                self.backends,
+                self.config,
+                request,
+                action,
+                words=words,
+                logins=self.logins,
+                cancel=cancel,
+            )
+        except Exception as error:  # Shown in the review, never as a traceback.
+            problem = one_line(f"Can't make the review: {error}")
+            found = Review(request, action, words, problem=problem)
+        try:
+            self.call_from_thread(self._show_review, found, cancel, origin)
+        except RuntimeError:  # The app has stopped meanwhile.
+            return
+
+    def _show_review(
+        self,
+        review: Review | None,
+        cancel: threading.Event | None = None,
+        origin: Screen[Any] | None = None,
+    ) -> None:
+        """Show a bulk action's review, over bulk operations' first step, if it is open; drop
+        one cancelled, or whose first step has closed meanwhile (#15's review)."""
+        self._reviewing = False
+        if review is None or (cancel is not None and cancel.is_set()):
+            return
+        if origin is not None and origin not in self.screen_stack:
+            return
+        if self._open_screen(ReviewScreen) is not None:
+            return
+        self.push_screen(
+            ReviewScreen(review, self.glyphs), callback=partial(self._reviewed, review)
+        )
+
+    def _reviewed(self, review: Review, started: Started | None) -> None:
+        """Start what the review was told to, as a job, closing bulk operations' first step;
+        sent back, do nothing (#15)."""
+        if started is None:
+            return
+        if isinstance(self.screen, BulkScreen):
+            self.pop_screen()
+        request = review.request
+        if review.action is Action.ARCHIVE:
+            if "archive" in self.jobs:
+                self._tell_running("An archive is running already")
+                return
+            body = partial(
+                archiving.archive,
+                backends=self.backends,
+                config=self.config,
+                requests=[request],
+                logins=self.logins,
+                batch_size=self.archive_batch_size,
+            )
+            self.start_job(Job("archive", "Archiving"), body)
+            return
+        if writing.KIND in self.jobs:
+            self._tell_running("A change to the server is running already")
+            return
+        # Each action that takes mail off the server is named here: one this doesn't know, as
+        # #16's would be until it is added, starts nothing rather than archive & delete.
+        match review.action:
+            case Action.DELETE:
+                body = partial(
+                    clearing.bulk_delete,
+                    backends=self.backends,
+                    config=self.config,
+                    request=request,
+                    rows=review.rows,
+                    logins=self.logins,
+                    batch_size=self.archive_batch_size,
+                )
+                self.start_job(Job(writing.KIND, clearing.DELETE_WORDS), body)
+            case Action.ARCHIVE_DELETE:
+                body = partial(
+                    clearing.archive_delete,
+                    backends=self.backends,
+                    config=self.config,
+                    request=request,
+                    rows=review.rows,
+                    verify=started.verify,
+                    logins=self.logins,
+                    batch_size=self.archive_batch_size,
+                )
+                self.start_job(Job(writing.KIND, clearing.WORDS), body)
+            case _:
+                self.notify(
+                    f"Nothing started: {one_line(review.action.value)} has no job in this build.",
+                    severity="error",
+                    markup=False,
+                )
+
+    def _look_for_unfinished(self) -> None:
+        """Find the jobs a run left unfinished, on a thread worker, and offer them in the
+        recovery banner (#15)."""
+        found = clearing.unfinished(self.backends, self.config, self._tz)
+        if not found:
+            return
+        try:
+            self.call_from_thread(self._offer_recovery, found)
+        except RuntimeError:  # The app has stopped meanwhile.
+            return
+
+    def _offer_recovery(self, found: list[Unfinished]) -> None:
+        """Show the recovery banner, unless it is open."""
+        if self._open_screen(RecoveryBanner) is not None:
+            return
+        self.push_screen(RecoveryBanner(found), callback=self._recover)
+
+    def _recover(self, answer: tuple[str, int] | None) -> None:
+        """Resume or cancel the job the banner was told to, as a write job, one at a time."""
+        if answer is None:
+            return
+        verb, job_id = answer
+        if writing.KIND in self.jobs:
+            self._tell_running("A change to the server is running already")
+            return
+        if verb == CANCEL:
+            body = partial(
+                clearing.cancel, backends=self.backends, config=self.config, job_id=job_id
+            )
+            self.start_job(Job(writing.KIND, f"Cancelling job {job_id}"), body)
+            return
+        body = partial(
+            clearing.resume,
+            backends=self.backends,
+            config=self.config,
+            job_id=job_id,
+            logins=self.logins,
+            batch_size=self.archive_batch_size,
+        )
+        self.start_job(Job(writing.KIND, f"Carrying on job {job_id}"), body)
+
     def action_export(self) -> None:
         """Export vault mail to an MBOX file or ``.eml`` files (#17), once a format and a path
         are given: in the sidebar, the folder, All Inboxes or the view under its cursor; else,
@@ -3057,8 +3495,10 @@ class MailArchiveApp(App[None]):
             elif not self._index_failed:  # One that failed doesn't count as run (#131).
                 self._indexed = True
                 self._index_said = None  # It ran to its end: a failure from now on is news.
-        elif job.stopping and job.kind == "archive":
-            self._indexed = False  # Its indexing may be cut short; the next search does the rest.
+        elif job.stopping and job.kind in ("archive", writing.KIND):
+            # Its indexing may be cut short, as archive & delete's may (#15); the next search
+            # does the rest.
+            self._indexed = False
         self._show_jobs()
         if job.kind == "look" and self._unsaved_look:
             self._save_look()

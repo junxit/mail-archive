@@ -7,8 +7,12 @@ import pytest
 
 from mail_archive import cli
 from mail_archive.cli import main
-from mail_archive.config import Account, config_path, default_vault, load_config
+from mail_archive.config import Account, config_path, data_dir, default_vault, load_config
+from mail_archive.core.clearing import Remover, run_plain_delete
+from mail_archive.core.db import CACHE, CACHE_FILE, connect
 from mail_archive.core.imap import ImapSession, WritableSession
+from mail_archive.core.jobs import TRASH, selected_rows, start_plain_delete
+from mail_archive.core.state import attach_vault
 from mail_archive.core.vault import open_vault
 from mail_archive.demo.fake_server import FakeImapServer
 from tests.messages import note
@@ -339,3 +343,66 @@ def test_archive_delete_needs_a_folder(capsys: pytest.CaptureFixture[str]) -> No
         main(["archive-delete", "--account", "work"])
     assert raised.value.code == 2
     assert "--folder" in capsys.readouterr().err
+
+
+def stopped_bulk_delete(server: FakeImapServer) -> int:
+    """Start a Bulk Delete of the work account's INBOX, as the TUI does, and lose its connection
+    as its UID MOVE goes: the job stays active, each message's delete maybe sent.
+
+    Returns:
+        The job's id.
+    """
+    config = load_config(config_path(), default_vault=default_vault(), check_vault=False)
+    vault = open_vault(config.vault, create=True)
+    with (
+        closing(connect(data_dir() / CACHE_FILE, CACHE)) as cache,
+        closing(vault.open_db()) as vault_db,
+    ):
+        plan = start_plain_delete(
+            vault, vault_db, cache, "work", selected_rows(cache, "work", folder="INBOX"),
+            host="mail.work.example", port=993, username="jade@work.example",
+            server_delete=TRASH, trash="Trash", folder="INBOX",
+        )  # fmt: skip
+        assert plan.job is not None
+        server.fail("UID MOVE")
+        with server.connect_writable() as writer, attach_vault(cache, vault):
+            remover = Remover(writer, cache, "work", server_delete=TRASH, trash="Trash")
+            stopped = run_plain_delete(remover, cache, vault, vault_db, plan, bodies=None)
+        assert stopped.error is not None and stopped.unsettled == 3
+        return plan.job.id
+
+
+def test_jobs_lists_a_stopped_bulk_delete_and_resume_settles_it_from_the_server(
+    servers: dict[str, FakeImapServer], capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Bulk Delete is a job of its own kind (#15): jobs lists one a lost connection stopped,
+    and jobs resume asks the server about each message, then deletes and writes down each."""
+    server = work(servers)
+    job = stopped_bulk_delete(server)
+    capsys.readouterr()
+    assert main(["jobs"]) == 0
+    (line,) = capsys.readouterr().out.splitlines()
+    assert line.startswith(f"{job:>5}  plain-delete    work  active ")
+    assert line.endswith("  3 pending  (INBOX; to Trash)")
+
+    assert main(["jobs", "resume", str(job)]) == 0
+    out = capsys.readouterr().out
+    assert f"Carrying on with delete job {job} of work (mail.work.example): 3 messages" in out
+    assert "Deleted from work: 3 of 3, moved to Trash." in out
+    assert uids(server, "INBOX") == []
+    assert len(uids(server, "Trash")) == 3
+
+
+def test_jobs_cancel_of_a_bulk_delete_says_what_may_have_been_deleted(
+    servers: dict[str, FakeImapServer], capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Cancelling a Bulk Delete whose deletes may have been sent says how many, and that a sync
+    shows which are still on the server."""
+    server = work(servers)
+    job = stopped_bulk_delete(server)
+    capsys.readouterr()
+    assert main(["jobs", "cancel", str(job)]) == 0
+    out = capsys.readouterr().out
+    assert f"Cancelled job {job}: it won't run again." in out
+    assert "  May have been deleted: 3 messages. A run stopped after sending their delete" in out
+    assert uids(server, "INBOX") == [1, 2, 3]

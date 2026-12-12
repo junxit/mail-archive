@@ -48,6 +48,7 @@ import sqlite3
 from collections.abc import Collection, Iterable, Sequence
 from contextlib import closing
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Protocol
 
@@ -163,7 +164,8 @@ class Logins(Protocol):
 class ArchiveRequest:
     """What one press of ``e`` archives in one account.
 
-    Give at most one of ``folder``, ``view`` and ``ids``; with none, the whole account.
+    Give at most one of ``folder``, ``view`` and ``ids``; with none, the whole account. Bulk
+    operations (#15) keep any of them to a range of dates, by INTERNALDATE (D18).
 
     Attributes:
         account: The account.
@@ -174,6 +176,8 @@ class ArchiveRequest:
         folder: Only this folder, as sync lists it.
         view: Only this Gmail view's mail, such as INBOX's or a label's, by its rows.
         ids: Only these rows of the header cache's ``server_messages``: a message or a selection.
+        after: Only mail received at or after this time.
+        before: Only mail received before this time.
     """
 
     account: Account
@@ -182,6 +186,8 @@ class ArchiveRequest:
     folder: str | None = None
     view: Source | None = None
     ids: tuple[int, ...] | None = None
+    after: datetime | None = None
+    before: datetime | None = None
 
 
 def archive(
@@ -358,6 +364,8 @@ def _plan(
         cache,
         request.account.id,
         folder=request.folder,
+        after=request.after,
+        before=request.before,
         ids=ids,
         by_hand=request.ids is not None,
     )
