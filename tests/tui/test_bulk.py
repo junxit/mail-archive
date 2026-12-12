@@ -99,8 +99,11 @@ async def pick(pilot: Pilot[None], app: MailArchiveApp, row: str, index: int) ->
     home and right as far as the choice."""
     screen = bulk_screen(app)
     choices = screen.query_one(f"#bulk-{row}", Choices)
-    while app.focused is not choices:
+    for _ in range(8):  # Five stops in the dialog: a bound, so a focus gone astray fails.
+        if app.focused is choices:
+            break
         await pilot.press("tab")
+    assert app.focused is choices
     await pilot.press("home", *["right"] * index)
     await pilot.pause()
 
