@@ -28,7 +28,7 @@ from mail_archive.core.jobs import (
 )
 from mail_archive.core.sync import sync_account
 from mail_archive.core.vault import MAILDIR, Vault, doctor, open_vault
-from tests.integration.harness import DovecotContractServer
+from tests.integration.harness import HOST, DovecotContractServer
 from tests.messages import note
 
 pytestmark = pytest.mark.integration
@@ -125,7 +125,15 @@ def run(
         assert sync_account(session, cache, ACCOUNT).swept
     trash = trash_folder(cache, ACCOUNT) if mode == TRASH else None
     plan = start_archive_delete(
-        vault, vault_db, cache, ACCOUNT, folder="INBOX", server_delete=mode, trash=trash
+        vault,
+        vault_db,
+        cache,
+        ACCOUNT,
+        host=HOST,
+        username=dovecot.user,
+        folder="INBOX",
+        server_delete=mode,
+        trash=trash,
     )
     assert plan.job is not None
     with dovecot.connect() as session, dovecot.connect_writable() as writer:

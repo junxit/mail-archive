@@ -194,6 +194,38 @@ def test_jobs_cancel_stops_an_active_job_for_good(
     assert uids(server, "INBOX") == [1, 2, 3]
 
 
+def test_jobs_resume_refuses_a_job_whose_account_points_elsewhere_now(
+    servers: dict[str, FakeImapServer], capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The config file points the account at another server while a job is open: jobs resume
+    says so and does nothing, with no session opened, since the job's UIDs may name other mail
+    there. Pointed back, the job carries on."""
+    server = work(servers)
+    server.fail("UID MOVE")
+    assert main(CLEAR) == 2
+    write_config(WORK.replace("mail.work.example", "imap.elsewhere.example"))
+    other = servers["work"] = FakeImapServer()
+    other.add_folder("Trash", special_use="\\Trash")
+    for number in (7, 8, 9):
+        other.add_message("INBOX", note(number), internal_date=WHEN)
+    capsys.readouterr()
+
+    assert main(["jobs", "resume", "1"]) == 1
+
+    err = capsys.readouterr().err
+    assert "job 1 was started as " in err
+    assert " at mail.work.example, but account work now logs in as " in err
+    assert " at imap.elsewhere.example, where its UIDs may name other mail" in err
+    assert "nothing was archived or deleted" in err
+    assert "mail-archive jobs cancel 1" in err
+    assert len(other.calls) == 0  # No session was opened.
+    write_config(WORK)
+    servers["work"] = server
+    assert main(["jobs", "resume", "1"]) == 0
+    assert uids(server, "INBOX") == []
+    assert uids(other, "INBOX") == [1, 2, 3]
+
+
 def test_archive_delete_needs_a_folder(capsys: pytest.CaptureFixture[str]) -> None:
     """--folder is required, so no command takes a whole account's mail off at once."""
     with pytest.raises(SystemExit) as raised:

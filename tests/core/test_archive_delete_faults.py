@@ -67,6 +67,9 @@ CRASHES = 3
 #: The states an item hasn't ended in.
 OPEN = (ItemState.PENDING, ItemState.WRITTEN, ItemState.VERIFIED, ItemState.DELETED)
 
+#: Where the account points, which the job records.
+HOST, USERNAME = "imap.example.com", "me@example.com"
+
 
 class Crash(BaseException):
     """A run killed at a chosen step: nothing in the engine catches it, as nothing catches a
@@ -298,13 +301,17 @@ def clear(world: World, scenario: Scenario, job: int | None) -> None:
                 world.vault_db,
                 world.cache,
                 ACCOUNT,
+                host=HOST,
+                username=USERNAME,
                 folder="INBOX",
                 verify=scenario.verify,
                 server_delete=scenario.server_delete,
                 trash="Trash",
             )
         else:
-            plan = resume_job(world.vault, world.vault_db, world.cache, job)
+            plan = resume_job(
+                world.vault, world.vault_db, world.cache, job, host=HOST, username=USERNAME
+            )
         if plan.job is None:
             return
         remover = Remover(
