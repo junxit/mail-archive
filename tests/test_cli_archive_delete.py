@@ -85,7 +85,7 @@ def test_a_dry_run_counts_by_state_and_size_and_only_reads(
     assert out[1].endswith(" on the server:")
     assert out[2:4] == [
         "    server only: 3, archived first",
-        "    in your vault: 0, each copy checked on the disk first",
+        "    in your vault: 0, each fetched and checked against its copy first",
     ]
     assert "Trash" in out[4]
     assert not {call.method for call in server.calls} & WRITES
@@ -227,6 +227,41 @@ def test_jobs_resume_refuses_a_job_whose_account_points_elsewhere_now(
     assert main(["jobs", "resume", "1"]) == 0
     assert uids(server, "INBOX") == []
     assert uids(other, "INBOX") == [1, 2, 3]
+
+
+def test_on_gmail_it_says_expunge_gives_way_to_a_move_to_trash(
+    servers: dict[str, FakeImapServer], capsys: pytest.CaptureFixture[str]
+) -> None:
+    """server_delete = "expunge" on Gmail, where deleting is a move to Trash (D2): the dry run
+    and the run say the setting doesn't apply."""
+    write_config(WORK + 'server_delete = "expunge"\n')
+    server = servers["work"] = FakeImapServer(gmail=True)
+    server.add_message("INBOX", note(1), internal_date=WHEN)
+    assert main(["sync"]) == 0
+    all_mail = server.special_folder("\\All")
+    capsys.readouterr()
+
+    assert main(["archive-delete", "--account", "work", "--folder", all_mail, "--dry-run"]) == 0
+    assert 'whatever server_delete says, so "expunge" doesn\'t apply' in capsys.readouterr().out
+    assert main(["archive-delete", "--account", "work", "--folder", all_mail]) == 0
+    assert 'whatever server_delete says, so "expunge" doesn\'t apply' in capsys.readouterr().out
+
+
+def test_trash_itself_is_archived_and_said_to_stay_there(
+    servers: dict[str, FakeImapServer], capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Archive & delete of Trash itself archives its mail and leaves it there, and says so."""
+    server = work(servers)
+    server.add_message("Trash", note(5), internal_date=WHEN)
+    assert main(["sync"]) == 0
+    capsys.readouterr()
+
+    assert main(["archive-delete", "--account", "work", "--folder", "Trash"]) == 0
+
+    out = capsys.readouterr().out
+    assert "1 left in Trash" in out
+    assert "The mail in Trash itself is archived and stays there, still on the server" in out
+    assert uids(server, "Trash") == [1]
 
 
 def test_archive_delete_needs_a_folder(capsys: pytest.CaptureFixture[str]) -> None:

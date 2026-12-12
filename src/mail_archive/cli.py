@@ -92,7 +92,14 @@ from mail_archive.config import (
 )
 from mail_archive.core import bin as vault_bin
 from mail_archive.core.bin import REASON_WORDS, BinCheck, BinError, Entry
-from mail_archive.core.clearing import NO_TRASH, Remover, deletes_by, trash_folder, why_no_delete
+from mail_archive.core.clearing import (
+    Remover,
+    deletes_by,
+    no_trash,
+    overridden_on_gmail,
+    trash_folder,
+    why_no_delete,
+)
 from mail_archive.core.conversations import update_indexed
 from mail_archive.core.db import CACHE, CACHE_FILE, DatabaseError, is_corrupt, read_transaction
 from mail_archive.core.db import connect as connect_database
@@ -2471,8 +2478,15 @@ def _can_delete(
     trash = trash_folder(cache, account.id) if mode == TRASH else None
     why = why_no_delete(capabilities, mode)
     if why is None and mode == TRASH and trash is None:
-        why = NO_TRASH
+        why = no_trash(capabilities)
     return mode, trash, why
+
+
+#: Said when an account's server_delete = "expunge" gives way to Gmail's move to Trash (D2).
+_ON_GMAIL = (
+    '  On Gmail, deleting moves mail to Trash whatever server_delete says, so "expunge" '
+    "doesn't apply."
+)
 
 
 def _refuse_delete(account: str, why: str) -> None:
@@ -2539,6 +2553,8 @@ def _archive_delete(args: argparse.Namespace, backends: Backends) -> int:
                         print(_nothing_to_delete(account.id, plan))
                         return 0
                     _announce_delete(account, plan)
+                    if overridden_on_gmail(account.server_delete, session.capabilities()):
+                        print(_ON_GMAIL)
                     result = _delete_with(backends, account, session, vault, vault_db, cache, plan)
             except (ImapError, CredentialError) as error:
                 print(
@@ -2591,12 +2607,14 @@ def _archive_delete_dry_run(
         "server:"
     )
     print(f"    server only: {plan.server_only:,}, archived first")
-    print(f"    in your vault: {plan.in_vault:,}, each copy checked on the disk first")
+    print(f"    in your vault: {plan.in_vault:,}, each fetched and checked against its copy first")
     if plan.removed:
         print(
             f"  {_count(plan.removed, 'message')} you removed from your vault stay on the server."
         )
     print(f"  {_where_copies_go(mode, trash)}")
+    if overridden_on_gmail(account.server_delete, capabilities):
+        print(_ON_GMAIL)
     if verify == REFETCH:
         print("  Each message is fetched again and compared with its vault copy before it goes.")
     if why is not None:
@@ -2704,6 +2722,11 @@ def _report_archive_delete(account: str, result: DeleteResult) -> int:
         print(
             '  They read "server copy in Trash" until Trash is emptied; then the next sync '
             "finds them only in your vault."
+        )
+    if result.in_trash:
+        print(
+            f"  The mail in {safe_line(result.trash or 'Trash')} itself is archived and stays "
+            "there, still on the server: empty Trash in your mail client to take it off."
         )
     _report_details(account, result)
     if result.error is not None:

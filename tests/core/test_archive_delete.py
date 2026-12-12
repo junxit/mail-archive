@@ -17,7 +17,14 @@ import pytest
 
 from mail_archive.core import bin as vault_bin
 from mail_archive.core import jobs as jobs_module
-from mail_archive.core.clearing import NO_TRASH, Remover, deletes_by, trash_folder, why_no_delete
+from mail_archive.core.clearing import (
+    NO_TRASH,
+    Remover,
+    deletes_by,
+    no_trash,
+    trash_folder,
+    why_no_delete,
+)
 from mail_archive.core.db import CACHE, connect
 from mail_archive.core.imap import (
     NO_UID_EXPUNGE,
@@ -561,13 +568,17 @@ def test_on_gmail_deleting_moves_mail_from_all_mail_to_trash(
 
 
 def test_trash_mode_needs_a_trash_folder(cache: sqlite3.Connection) -> None:
-    """A server that names no Trash folder can't delete to it, and says so."""
+    """A server that names no Trash folder can't delete to it, and says so; on Gmail without
+    advising server_delete = "expunge", which can't apply there (D2)."""
     server = FakeImapServer()
     server.add_message("INBOX", note(1), internal_date=WHEN)
     sync(server, cache)
 
     assert trash_folder(cache, ACCOUNT) is None
-    assert "Trash" in NO_TRASH
+    assert no_trash(server.capabilities) == NO_TRASH
+    assert "Trash" in NO_TRASH and "expunge" in NO_TRASH
+    gmail = no_trash(FakeImapServer(gmail=True).capabilities)
+    assert "Trash" in gmail and "expunge" not in gmail
 
 
 def test_the_journal_lets_only_a_verified_item_be_deleted(vault_db: sqlite3.Connection) -> None:

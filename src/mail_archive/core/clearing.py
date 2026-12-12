@@ -48,11 +48,18 @@ from mail_archive.core.writes import record_removed
 
 logger = logging.getLogger(__name__)
 
-#: Why trash mode can't delete on an account whose server names no Trash folder.
-NO_TRASH = (
+#: Why trash mode can't delete on Gmail when sync lists no Trash folder: there, deleting is
+#: always a move to Trash (D2), so ``server_delete`` can't help.
+_NO_TRASH_FOLDER = (
     "the server names no Trash folder (SPECIAL-USE \\Trash) that sync lists, so mail can't be "
-    'moved there: sync first, or set server_delete to "expunge" for this account'
+    "moved there: sync first"
 )
+
+#: Why trash mode can't delete on an account whose server names no Trash folder.
+NO_TRASH = _NO_TRASH_FOLDER + ', or set server_delete to "expunge" for this account'
+
+#: The capability Gmail's IMAP offers, where deleting is a move to Trash (D2).
+_GMAIL = "X-GM-EXT-1"
 
 #: Why a batch's delete sent nothing: the folder was renumbered since its copies were verified.
 _RENUMBERED = (
@@ -72,6 +79,32 @@ MAY_BE_FLAGGED = (
 )
 
 
+def no_trash(capabilities: Collection[str]) -> str:
+    """Say why trash mode can't delete when sync lists no Trash folder.
+
+    Args:
+        capabilities: What the server offers.
+
+    Returns:
+        :data:`NO_TRASH`; on Gmail without its advice, since deleting there is always a move to
+        Trash (D2), whatever ``server_delete`` says.
+    """
+    return _NO_TRASH_FOLDER if _GMAIL in capabilities else NO_TRASH
+
+
+def overridden_on_gmail(server_delete: str | None, capabilities: Collection[str]) -> bool:
+    """Whether an account's ``server_delete = "expunge"`` gives way to Gmail's move to Trash.
+
+    Args:
+        server_delete: The account's ``server_delete`` setting, or None for the default.
+        capabilities: What the server offers.
+
+    Returns:
+        Whether the setting asks to expunge on Gmail, where deleting moves mail to Trash (D2).
+    """
+    return server_delete == EXPUNGE and _GMAIL in capabilities
+
+
 def deletes_by(server_delete: str | None, capabilities: Collection[str]) -> str:
     """Work out how archive & delete takes an account's mail off its server.
 
@@ -83,7 +116,7 @@ def deletes_by(server_delete: str | None, capabilities: Collection[str]) -> str:
         :data:`~mail_archive.core.jobs.TRASH` or :data:`~mail_archive.core.jobs.EXPUNGE`: on
         Gmail always TRASH, since deleting there moves mail from All Mail to Trash (D2).
     """
-    if "X-GM-EXT-1" in capabilities:
+    if _GMAIL in capabilities:
         return TRASH
     return EXPUNGE if server_delete == EXPUNGE else TRASH
 
