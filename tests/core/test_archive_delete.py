@@ -681,6 +681,33 @@ def test_a_file_a_dead_run_left_is_compared_with_the_servers_bytes(
     assert item_states(vault_db) == [(1, "failed"), (2, "done")]
 
 
+def test_mail_removed_from_the_vault_after_its_job_was_journaled_is_never_deleted(
+    cache: sqlite3.Connection, vault: Vault, vault_db: sqlite3.Connection
+) -> None:
+    """A job journaled, its run stopped before it began (as when the writable session's login
+    fails), then a message removed from the vault: the resumed run skips it, writes nothing
+    back, and leaves it on the server (#124; D9, invariant 1)."""
+    server = plain_server(2)
+    sync(server, cache)
+    archive(server, cache, vault, vault_db)
+    plan = start_archive_delete(vault, vault_db, cache, ACCOUNT, folder="INBOX", trash="Trash")
+    assert plan.job is not None
+    ((row,),) = vault_db.execute("SELECT id FROM messages WHERE uid = 1").fetchall()
+    vault_bin.remove(vault, vault_db, row)
+    kept = digests(vault)
+
+    again = resume_job(vault, vault_db, cache, plan.job.id)
+    with server.connect() as session, server.connect_writable() as writer:
+        remover = Remover(writer, cache, ACCOUNT, server_delete=TRASH, trash="Trash")
+        result = run_archive_delete(session, vault, vault_db, again, remover)  # type: ignore[arg-type]
+
+    assert (result.archived, result.deleted, result.skipped) == (0, 1, 1)
+    assert list(contents(server, "INBOX")) == [1]
+    assert digests(vault) == kept  # Nothing was written back.
+    assert item_states(vault_db) == [(1, "skipped"), (2, "done")]
+    assert "removed it from your vault" in result.problems[0][2]
+
+
 def test_mail_of_an_account_pointed_at_another_server_is_compared_with_its_bytes(
     cache: sqlite3.Connection, vault: Vault, vault_db: sqlite3.Connection
 ) -> None:

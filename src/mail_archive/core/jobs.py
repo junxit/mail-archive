@@ -3046,6 +3046,10 @@ _NOT_THE_SERVERS = (
 )
 _SENT_OTHER = "the server sent other bytes for it when fetched again, so it wasn't deleted"
 _LEFT_FOLDER = "it had left the folder before the delete, so nothing was sent for it"
+_REMOVED_KEPT = (
+    "you removed it from your vault since the job was started, so it is neither saved again nor "
+    "deleted: it stays on the server"
+)
 _UNANSWERED = "the delete step said nothing of it, so it may still be on the server"
 _RENUMBERED_KEPT = (
     "its folder was renumbered (a new UIDVALIDITY) since it was picked, so it is archived but "
@@ -3870,6 +3874,15 @@ class _DeleteRun(_ArchiveRun):
         """
         rows = self._rows(batch)
         pending = [item for item in batch if rows[item.id].state is ItemState.PENDING]
+        if pending:
+            # Mail the user has removed from the vault since the job was journaled is neither
+            # saved again nor deleted (#124; D9, invariant 1), as an archive job's roll forward
+            # skips it.
+            removed = removed_mail(self.db, self.job.account)
+            left = [item for item in pending if _was_removed(removed, item)]
+            if left:
+                self._end_all(here.folder, left, ItemState.SKIPPED, _REMOVED_KEPT, here.counts)
+                pending = [item for item in pending if not _was_removed(removed, item)]
         if pending:
             self._record(here, pending, self._batch(here, pending))
             rows = self._rows(batch)
