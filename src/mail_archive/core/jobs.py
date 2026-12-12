@@ -85,6 +85,12 @@ as a verified one's.
 message or a selection, and :func:`run_archive` reports :class:`ArchiveProgress` and stops
 between batches when its ``cancel`` event is set. Both belong in a thread worker (D6).
 
+**For #15** (bulk operations): the rows a selection takes are one statement's
+(:data:`_SELECTABLE`, :data:`_DATED`), so the TUI counts them by dates
+(:func:`selection_counts`, :func:`selection_span`), and Bulk Delete, a plain delete that needs no
+vault copy and is no job, takes every one of them (:func:`selected_ids`), after its dry run
+(:func:`plan_plain_delete`).
+
 Typical usage example:
 
     with vault_lock(lock_dir, vault):
