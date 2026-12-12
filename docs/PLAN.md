@@ -464,7 +464,7 @@ mail-archive/
 - **Sent mail is kept in the outbox** (#18). Each message the user sends is staged in its
   identity's account's outbox, `Local/<account>/Outbox/`, by `LocalWriter`, with the `S` flag,
   before it goes, and stays there once filed, as the vault's copy of it. `vault.db` records it
-  apart from the server's mail too (vault migration 0016): `outbox`, one row a message, its state
+  apart from the server's mail too (vault migration 0017): `outbox`, one row a message, its state
   moving only forward (§7, Phase 4). Like imported mail, `doctor`, `rebuild-index`, the lists and
   search don't read it yet.
 - **`cache.db` is disposable.** A re-sync and re-index rebuild it, the same way gmail-archiver's
@@ -2540,7 +2540,7 @@ This is the phase that makes the app different from other clients.
   300 seconds, `undo_send_seconds`, 15 by default). A failed send stays in the Outbox with Retry.
   On success the message is appended to Sent (except on Gmail, which saves it itself) and
   archived to the vault.
-  - As #18 built it (`core/outbox.py`, vault migration 0016): the staged file,
+  - As #18 built it (`core/outbox.py`, vault migration 0017): the staged file,
     `Local/<account>/Outbox/cur/L<hash>:2,S.eml`, is never rewritten, renamed or removed but by
     Discard, which moves it to the vault bin (D9, invariant 5); once filed it is the vault's copy
     of the sent message, byte for byte the Sent copy, Bcc kept. `vault.db`'s `outbox` table

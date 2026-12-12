@@ -5,7 +5,7 @@ every line, adds a ``Message-ID`` and a ``Date`` if the message has none, and re
 from and to. :func:`stage` then writes it to its identity's account's outbox,
 ``Local/<account>/Outbox/`` in the vault (D2), as an ``L<hash>`` file with the ``S`` flag,
 through :class:`~mail_archive.core.vault.LocalWriter`, and records it in ``vault.db``'s
-``outbox`` table (vault migration 0016). From then on its bytes never change: the server is
+``outbox`` table (vault migration 0017). From then on its bytes never change: the server is
 handed them less their ``Bcc`` field (:func:`transmitted`), with every Bcc recipient in the
 envelope, and the Sent folder gets them whole, so the Sent copy and the vault's keep Bcc.
 

@@ -799,7 +799,7 @@ def archived_accounts(
         _check_records_readable(root, check_mounts=check_mounts)
     rows = _query(root, "SELECT account FROM messages UNION SELECT account FROM jobs")
     held = {account for (account,) in rows}
-    # Nothing migrates vault.db here, so it may be one made before vault migration 0016.
+    # Nothing migrates vault.db here, so it may be one made before vault migration 0017.
     if _query(root, "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'outbox'"):
         held |= {account for (account,) in _query(root, "SELECT DISTINCT account FROM outbox")}
     if (root / MARKER).is_file():  # Only a vault's directories are an account's.

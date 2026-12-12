@@ -5,7 +5,7 @@
 - Added: the outbox refuses a file it holds already, by its Message-ID or, for one without, by its bytes, until the first is discarded (#18)
 - Added: sent mail is added to the account's Sent folder as staged, unless Gmail's own SMTP server sent it; Bcc goes in the envelope only (#18)
 - Added: `mail-archive send FILE`, `outbox list|retry|discard` and `smtp password NAME`; `--demo` records what it sends in a send sink (#18)
-- Added: vault migration 0016 records the outbox, each message's state moving only forward; identities' addresses count as "me" (#18)
+- Added: vault migration 0017 records the outbox, each message's state moving only forward; identities' addresses count as "me" (#18)
 - Changed: `account remove` also removes the identities that send from the account, keeping the file's comments; the SMTP servers stay (#18)
 - Changed: an account's outbox counts as its mail in the vault, so `account remove` retires its id, and another account can't take it (#18)
 - Added: aiosmtpd 1.4.6 (Apache-2.0), a dev dependency, for the SMTP tests over real TLS (#18)
