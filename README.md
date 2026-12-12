@@ -850,6 +850,71 @@ folder or view under the cursor (see the keys, above).
   that read `>From ` before it was quoted. A source's hidden files and symbolic links are left
   out, as are empty messages, which it counts.
 
+Archive & delete, to clear mail off the server once the vault holds it:
+
+```bash
+# Say what it would do, changing nothing: how many messages aren't in your vault yet, how many
+# are, and their size on the server. It only reads from the server
+uv run mail-archive archive-delete --account work --folder INBOX --before 2025-01-01 --dry-run
+
+# Archive the folder's mail, check each vault copy against the server's bytes and the disk, then
+# take the mail off the server
+uv run mail-archive archive-delete --account work --folder INBOX --before 2025-01-01
+
+# Also fetch each message from the server once more, and compare it with its vault copy, first
+uv run mail-archive archive-delete --account work --folder INBOX --verify refetch
+
+# The jobs: active ones, and the latest that finished, with their messages at each step
+uv run mail-archive jobs
+uv run mail-archive jobs resume 3    # carry an interrupted job on
+uv run mail-archive jobs cancel 3    # stop it for good, keeping what it did
+```
+
+`archive-delete` takes `--account` and `--folder`, and `--after` and `--before` as `archive` does.
+It works from the header cache, so run `sync` first. In batches of 200, it archives the messages
+the vault doesn't hold yet, exactly as `archive` does, fetches those it holds already, re-reads
+each message's vault file from the disk and checks it holds the bytes the server sent, and only
+then takes the messages off the server, by UID, confirming with the server that they are gone.
+Mail already in your vault is downloaded once more for that check, as is the batch an
+interrupted run had downloaded, when the job carries on. Every step is written down in
+`vault.db` before the next, so a crash, Ctrl-C or a lost connection loses nothing: run the same
+command again, or `mail-archive jobs resume ID`, and it carries on. It exits with 0 when it took
+every message off the server, 2 when it finished but some couldn't be (it names each, with the
+reason), 1 when nothing could be done, and 130 when interrupted.
+
+- **Where the server's copy goes.** By default, to the server's Trash, where it still counts as on
+  the server: the row says "server copy in Trash" until Trash is emptied, and only once a sync
+  then finds it nowhere does it read as only in your vault. An account set to
+  `server_delete = "expunge"` (see The config file, below) has its mail expunged instead, gone
+  for good, which frees quota; each message then reads as only in your vault at once. On Gmail,
+  deleting always moves mail from All Mail to Trash, which Gmail empties after 30 days, and
+  `--folder` names All Mail.
+- **Never without a verified copy.** A message leaves the server only once its vault copy has
+  been checked, in the same run, against the bytes the server sent and against the disk. A copy
+  that doesn't hold them fails, and its message stays: run `doctor`. So does mail the server
+  has changed since it was archived, as some servers rebuild a message's MIME: `archive` never
+  fetches mail your vault holds already, so it doesn't save the new bytes. Mail you removed from
+  your vault stays on the server too, even when you remove it while a job is open, and the
+  command says how many.
+- **One server per job.** A job records the host, port and username its account pointed to. If
+  you change any of them in the config file while a job is open, `jobs resume` refuses it, since
+  its UIDs may name other mail there, and the same command starts a job of its own: point the
+  account back, or `jobs cancel` it. Those are only names, and a tunnel or a DNS name can lead
+  to another server with none of them changed, so a run also deletes only mail whose bytes it
+  fetched itself, in that run, and found in your vault.
+- **Never a plain EXPUNGE.** Deletes name their messages by UID: `UID MOVE`, or `UID STORE` and
+  `UID EXPUNGE` of those UIDs alone, so nothing another client marked deleted goes with them. A
+  server without MOVE or UIDPLUS can't delete that way: `archive-delete` says so and does
+  nothing, and `archive` still saves the mail. Expunging needs UIDPLUS.
+- **A renumbered folder is left alone.** If the server renumbers the folder (a UIDVALIDITY
+  change) during the job, nothing more is deleted from it: its UIDs may name other messages
+  now. Sync, then run it again.
+- **Cancelling.** Ctrl-C stops it; so does `jobs cancel ID` for a job that isn't running. What
+  it archived stays in the vault, and mail it hadn't taken off the server stays there. A delete
+  the server refused, or a run cut off while deleting, may leave mail flagged `\Deleted` in
+  expunge mode or on a server without MOVE; the command says so, since another mail client's
+  expunge could still remove it.
+
 Search:
 
 ```bash
@@ -1195,6 +1260,7 @@ email = "me@work.example"
 host = "mail.work.example"
 tls = "starttls"
 password_cmd = "security find-generic-password -s work-imap -w"
+server_delete = "expunge" # archive-delete expunges, rather than moving mail to Trash
 
 [keys]                   # the names are in the table under The TUI, above
 next_message = "n, down" # replaces j and the down arrow
@@ -1218,6 +1284,7 @@ go_to_sent = "g t"       # a chord: g, then t within a second
 | `accounts[].tls` | `implicit` (TLS from the start) or `starttls`. Unencrypted IMAP isn't offered | `implicit` |
 | `accounts[].username` | The IMAP login, with no control characters or line breaks | the email address |
 | `accounts[].password_cmd` | A command that prints the password (see Passwords) | none: the keychain |
+| `accounts[].server_delete` | Where `archive-delete` puts the server's copy of mail it has archived and verified: `"trash"`, the server's Trash, where it still counts as on the server until Trash is emptied; or `"expunge"`, gone for good, which needs UIDPLUS. On Gmail, deleting moves mail to Trash either way | `"trash"` |
 | `sync_minutes` | How often the open TUI syncs every account, in minutes, from 1 to 1,440. New INBOX mail comes sooner, through IDLE | 5 |
 | `bin_retention_days` | How many days the vault bin (`.bin/` in the vault) keeps what leaves the vault before it is purged, from 1 to 36,500 (see The vault bin) | 30 |
 | `mark_read_on_open` | `true` to set `\Seen` on the server for each message you open in the TUI, as other mail clients do; `false` leaves the server alone, and `U` is then the only thing that marks mail read | `true` |
@@ -1644,6 +1711,7 @@ mail-archive/
 │   ├── credentials.py   passwords: the keychain, or a password_cmd
 │   ├── core/            the library under the TUI and CLI; never imports Textual
 │   │   ├── body_cache.py  the On Demand cache, bodies/: fetched mail, least recently used out first
+│   │   ├── clearing.py  archive & delete's delete step: verified mail off the server, by UID alone
 │   │   ├── db.py        SQLite connections, transactions and the migration runner
 │   │   ├── exchange.py  export as MBOX or .eml files, and import from them as a resumable job
 │   │   ├── files.py     replacing a file in one step
@@ -1651,7 +1719,7 @@ mail-archive/
 │   │   ├── imap.py      the IMAP session protocol, its errors and decoding helpers
 │   │   ├── imap_adapter.py  the sessions for real servers, read-only and writable, over IMAPClient and TLS
 │   │   ├── imap_guard.py    the wire guard: refuses every command outside the session's allowlist
-│   │   ├── jobs.py      the job journal, and the archive job
+│   │   ├── jobs.py      the job journal: archive jobs, and archive & delete's
 │   │   ├── links.py     after a sweep, links archived mail to the server's by its bytes
 │   │   ├── live.py      live updates: IDLE on each account's background connection, which sweeps borrow
 │   │   ├── listing.py   the TUI's message list: a folder's mail, or All Inboxes', a page at a time, by scope, or a search's

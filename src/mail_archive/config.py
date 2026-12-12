@@ -207,6 +207,11 @@ class Account:
         username: The IMAP login.
         password_cmd: A command that prints the password, run without a shell. ``None`` means
             the password is in the OS keychain.
+        server_delete: Where archive & delete puts the server's copy of mail it has archived
+            and verified (#14, D10): ``"trash"``, the server's Trash folder, or ``"expunge"``,
+            gone for good, as for clearing quota. ``None``, when the config doesn't say, means
+            ``"trash"``, so a new account's table doesn't spell it out. On Gmail, deleting moves
+            mail to Trash either way (D2).
     """
 
     id: str
@@ -218,6 +223,7 @@ class Account:
     tls: TlsMode
     username: str
     password_cmd: str | None = None
+    server_delete: str | None = None
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -506,6 +512,18 @@ def _check_password_cmd(value: object) -> str:
     return text
 
 
+#: Where archive & delete can put the server's copy (#14, D10): Trash, the default, or nowhere.
+SERVER_DELETE_MODES = ("trash", "expunge")
+
+
+def _check_server_delete(value: object) -> str:
+    for mode in SERVER_DELETE_MODES:
+        if value == mode:
+            return mode
+    shown = repr(value) if isinstance(value, str) else _kind(value)
+    raise _Invalid(f'must be "trash" or "expunge", not {shown}')
+
+
 _FIELDS: Mapping[str, Callable[[object], object]] = {
     "id": _check_id,
     "name": _string,
@@ -516,6 +534,7 @@ _FIELDS: Mapping[str, Callable[[object], object]] = {
     "tls": _check_tls,
     "username": _check_username,
     "password_cmd": _check_password_cmd,
+    "server_delete": _check_server_delete,
 }
 
 
@@ -597,6 +616,7 @@ def make_account(fields: Mapping[str, object]) -> Account:
         tls=tls,
         username=checked.get("username", checked["email"]),
         password_cmd=checked.get("password_cmd"),
+        server_delete=checked.get("server_delete"),
     )
 
 

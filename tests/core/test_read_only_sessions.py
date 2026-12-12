@@ -145,6 +145,8 @@ WRITABLE = frozenset(
         "plain_delete",
         "change_flags",
         "move_messages",
+        "Remover",  # Archive & delete's delete step, on its writable session (#14).
+        "record_removed",
     }
 )
 
@@ -152,8 +154,18 @@ WRITABLE = frozenset(
 #: Every call of one under src/ has its arguments checked. ``link_by_bytes`` is the step of a
 #: sync after its sweep, with the sweep's session; ``lend`` is ``AccountWatcher``'s, which logs
 #: in with the opener it is given when the watcher has no connection to lend.
+#: ``run_archive_delete`` archives and verifies through its session, which must not write; the
+#: delete step it is handed is the one writer, which only :data:`EXCEPTIONS` admits.
 ENTRIES = frozenset(
-    {"sync_account", "link_by_bytes", "start_archive", "run_archive", "AccountWatcher", "lend"}
+    {
+        "sync_account",
+        "link_by_bytes",
+        "start_archive",
+        "run_archive",
+        "run_archive_delete",
+        "AccountWatcher",
+        "lend",
+    }
 )
 
 #: inspect's functions that hand out every attribute of an object with its name, for a key the
@@ -187,11 +199,29 @@ RULES = {
 }
 
 #: Findings admitted on review, by module, function (``"Class.method"``, or ``""`` for the
-#: module's top level), rule and name, each with the reason it reaches no write.
-EXCEPTIONS: dict[tuple[str, str, str, str], str] = {}
+#: module's top level), rule and name, each with the reason it reaches no write. An argument's
+#: name carries the start and the argument it reaches (:attr:`Finding.key`), so that the same
+#: name handed to another start, or as another argument, isn't admitted.
+EXCEPTIONS: dict[tuple[str, str, str, str], str] = {
+    ("cli.py", "_delete_with", "argument", "Remover in run_archive_delete's argument 5"): (
+        "archive & delete's delete step (#14): the one writer run_archive_delete is handed, on "
+        "the job's own writable session, which only sends the delete of what the run verified; "
+        "the run's archive and verify steps take the read-only session, as refuse_writable "
+        "checks when it starts"
+    ),
+    (
+        "cli.py",
+        "_delete_with",
+        "argument",
+        "open_writable_session in run_archive_delete's argument 5",
+    ): (
+        "the writable session the delete step above takes mail off the server through, opened "
+        "for the job alone and logged out at its end (D6)"
+    ),
+}
 
 #: The writes a read-only session must not have.
-WRITES = ("select", "store_flags", "store_labels", "move", "append", "why_no_move")
+WRITES = ("select", "store_flags", "store_labels", "move", "expunge", "append", "why_no_move")
 
 SCANNED = "core/sync.py"  # Any module of READ_ONLY.
 UNSCANNED = "cli.py"  # A module that isn't, whose starts of sync and archive are checked.
@@ -209,6 +239,8 @@ class Finding(NamedTuple):
         name: What breaks it, such as ``"store_flags"`` or ``"getattr"``.
         function: The function or class it is in, such as ``"Logins.log_in"``; ``""`` for the
             module's top level.
+        slot: For the argument rule, the start and the argument the name reaches, such as
+            ``"run_archive_delete's argument 5"`` or ``"sync_account's flags_changed="``.
     """
 
     path: str
@@ -216,16 +248,20 @@ class Finding(NamedTuple):
     rule: str
     name: str
     function: str = ""
+    slot: str = ""
 
     @property
     def key(self) -> tuple[str, str, str, str]:
-        """The entry of :data:`EXCEPTIONS` that would admit it."""
-        return self.path, self.function, self.rule, self.name
+        """The entry of :data:`EXCEPTIONS` that would admit it: an argument's name with its
+        slot, so that an exception admits it in that argument of that start alone."""
+        name = f"{self.name} in {self.slot}" if self.slot else self.name
+        return self.path, self.function, self.rule, name
 
     def __str__(self) -> str:
         """Say where, why and what, as ``path:line: why: what``, and the function it is in."""
+        what = f"{self.name}, as {self.slot}" if self.slot else self.name
         where = f" (in {self.function})" if self.function else ""
-        return f"{self.path}:{self.line}: {RULES[self.rule]}: {self.name}{where}"
+        return f"{self.path}:{self.line}: {RULES[self.rule]}: {what}{where}"
 
 
 class Scan:
@@ -332,10 +368,15 @@ class _Module:
                 yield self.finding(node, "handed on", entry)
                 continue
             self.started.add(entry)
-            for argument in [*arguments, *(keyword.value for keyword in call.keywords)]:
+            slots = [
+                *(f"argument {position}" for position in range(1, len(arguments) + 1)),
+                *(f"{keyword.arg}=" if keyword.arg else "**" for keyword in call.keywords),
+            ]
+            values = [*arguments, *(keyword.value for keyword in call.keywords)]
+            for slot, argument in zip(slots, values, strict=True):
                 names, lookups = self.reach(argument)
                 for name in names & WRITABLE:
-                    yield self.finding(argument, "argument", name)
+                    yield self.finding(argument, "argument", name, f"{entry}'s {slot}")
                 for lookup in lookups:
                     yield self.finding(lookup, "computed", self.computed(lookup) or "")
 
@@ -497,15 +538,17 @@ class _Module:
         self._bound[scope] = found
         return found
 
-    def finding(self, node: ast.AST, rule: str, name: str) -> Finding:
-        """A finding at a node, with the functions and classes it is in."""
+    def finding(self, node: ast.AST, rule: str, name: str, slot: str = "") -> Finding:
+        """A finding at a node, with the functions and classes it is in, and for an argument,
+        the start and the argument it reaches."""
         names = []
         up = self.parent.get(node)
         while up is not None:
             if isinstance(up, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
                 names.append(up.name)
             up = self.parent.get(up)
-        return Finding(self.path, getattr(node, "lineno", 0), rule, name, ".".join(names[::-1]))
+        function = ".".join(names[::-1])
+        return Finding(self.path, getattr(node, "lineno", 0), rule, name, function, slot)
 
 
 def _readable(lookup: str, call: ast.Call) -> bool:
@@ -681,10 +724,10 @@ def test_the_read_only_modules_cant_name_a_writable_session(path: str) -> None:
 def test_the_write_names_are_the_ones_that_exist() -> None:
     """The list above names what is really there, so it can't go stale and pass by accident."""
     from mail_archive import backends
-    from mail_archive.core import imap, imap_adapter, writes
+    from mail_archive.core import clearing, imap, imap_adapter, writes
     from mail_archive.demo import fake_server
 
-    where = (backends, imap, imap_adapter, writes, fake_server)
+    where = (backends, clearing, imap, imap_adapter, writes, fake_server)
     holders = (imap.WritableSession, imap_adapter.WritableImapSession)
     fields = set(backends.Backends.__dataclass_fields__)
     for name in WRITABLE:
@@ -703,6 +746,7 @@ def test_the_entries_are_the_ones_that_exist(src_scan: Scan) -> None:
         "link_by_bytes": links,
         "start_archive": jobs,
         "run_archive": jobs,
+        "run_archive_delete": jobs,
         "AccountWatcher": live,
         "lend": live.AccountWatcher,
     }
@@ -715,6 +759,7 @@ def test_the_entries_are_the_ones_that_exist(src_scan: Scan) -> None:
         ("cli.py", "link_by_bytes"),
         ("cli.py", "start_archive"),
         ("cli.py", "run_archive"),
+        ("cli.py", "run_archive_delete"),
         ("tui/syncing.py", "sync_account"),
         ("tui/syncing.py", "link_by_bytes"),
         ("tui/archiving.py", "run_archive"),
@@ -1032,6 +1077,40 @@ def test_an_exception_admits_only_its_function_rule_and_name() -> None:
     scan = Scan({SCANNED: textwrap.dedent(source)}, exceptions)
     assert [(f.line, f.rule, f.name) for f in scan.findings] == [(5, "computed", "getattr")]
     assert scan.excepted == {used}
+
+
+#: The start in cli._delete_with that its two exceptions admit the writable session to.
+DELETE_STEP = (
+    "return run_archive_delete(session, vault, vault_db, plan, remover, progress=progress)"
+)
+
+
+@pytest.mark.parametrize(
+    ("new", "slot"),
+    [
+        pytest.param(
+            DELETE_STEP.replace("(session,", "(writer,"),
+            "run_archive_delete's argument 1",
+            id="the writer as the read-only session",
+        ),
+        pytest.param(
+            f"run_archive(writer, vault, vault_db, plan)\n            {DELETE_STEP}",
+            "run_archive's argument 1",
+            id="the writer handed to another start",
+        ),
+    ],
+)
+def test_the_delete_steps_exceptions_admit_the_writer_as_the_delete_step_alone(
+    new: str, slot: str
+) -> None:
+    """cli._delete_with's exceptions admit its writable session in run_archive_delete's delete
+    step, and nowhere else: handed in as the read-only session there, or to another start in the
+    same function, it fails the scan, as refuse_writable would at run time."""
+    scan = Scan({"cli.py": _changed("cli.py", DELETE_STEP, new)})
+
+    found = [(f.rule, f.name, f.slot) for f in scan.findings]
+    assert found == [("argument", "open_writable_session", slot)]
+    assert len(scan.excepted) == 2
 
 
 # --- What sync, archive and the watchers are handed --------------------------------------------

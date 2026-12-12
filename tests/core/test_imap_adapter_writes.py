@@ -365,6 +365,31 @@ def test_a_move_without_move_copies_flags_and_uid_expunges(server: ScriptedServe
     assert b" EXPUNGE\r\n" not in sent  # Never a plain EXPUNGE (D9, invariant 2).
 
 
+def test_an_expunge_stores_deleted_then_uid_expunges_those_uids_alone(
+    server: ScriptedServer,
+) -> None:
+    """``expunge`` (#14): ``UID STORE +FLAGS.SILENT (\\Deleted)``, then ``UID EXPUNGE`` of the
+    same UIDs, never a plain ``EXPUNGE`` (D9, invariant 2)."""
+    with WritableImapSession(_client()) as writer:
+        writer.select("INBOX")
+        writer.expunge([5, 3, 3])
+        assert server.commands == ["LOGIN", "ENABLE", "SELECT", "UID STORE", "UID EXPUNGE"]
+        sent = bytes(server.received)
+    assert b"UID STORE 3,5 +FLAGS.SILENT (\\Deleted)\r\n" in sent
+    assert b"UID EXPUNGE 3,5\r\n" in sent
+    assert b" EXPUNGE\r\n" not in sent
+
+
+def test_an_expunge_without_uidplus_sends_nothing(server: ScriptedServer) -> None:
+    """Without UIDPLUS there is no ``UID EXPUNGE``, so nothing is flagged or expunged."""
+    server.after_login = AFTER_LOGIN.replace(" UIDPLUS", "")
+    with WritableImapSession(_client()) as writer:
+        writer.select("INBOX")
+        with pytest.raises(ImapCommandError, match="UIDPLUS"):
+            writer.expunge([3])
+        assert server.commands == ["LOGIN", "ENABLE", "SELECT"]
+
+
 def test_a_move_without_uidplus_is_refused_with_a_reason(server: ScriptedServer) -> None:
     """Without MOVE and without UIDPLUS, moves are disabled rather than done unsafely."""
     server.after_login = AFTER_LOGIN.replace(" MOVE", "").replace(" UIDPLUS", "")

@@ -223,7 +223,8 @@ mail-archive/
 │   │   ├── views.py            saved views: named queries, kept in vault.db
 │   │   ├── writes.py           flags, moves, plain deletes, APPEND and undo on a server (#9)
 │   │   ├── links.py            linking archived mail to the server's rows by its bytes, after a sweep
-│   │   ├── jobs.py             the job journal; journaled archive, delete, archive and delete
+│   │   ├── jobs.py             the job journal; journaled archive, and archive & delete (#14)
+│   │   ├── clearing.py         archive & delete's delete step, on its own writable session (#14)
 │   │   ├── db.py               connections and the migration runner for vault.db and cache.db
 │   │   ├── migrations/         vault/ and cache/: numbered SQL files with Up and Down sections
 │   │   ├── search.py           query parser to FTS5 and SQL
@@ -1291,9 +1292,65 @@ mount point behind, the vault's directory, empty, on the disk below (#66). A fil
 written by the run is read back from the disk right after its write; a file found already in the
 vault, or recorded from a file a crash left, is hashed as it is read, maybe from the system's
 cache, and done without being compared with the server's bytes, so #14's delete steps must
-verify it, against the disk, in the same job. For a message linked by its bytes, that is the
-file its item's row names, which may be in another folder's directory under another message's
-name: the fetched bytes matched only the sha256 its row records.
+verify it, against the server's bytes and the disk, in the same job. For a message linked by
+its bytes, that is the file its item's row names, which may be in another folder's directory
+under another message's name: the fetched bytes matched only the sha256 its row records.
+
+**Archive & delete, as built (#14).** A job of its own kind, `archive-delete`, journaled as an
+archive's is (`start_archive_delete`). Its selection takes the messages in the vault already
+too, and leaves out, on the server, mail the user removed from the vault (#124), even named by
+id; its params record the selection, `verify` (`hash`, or `refetch`) and `server_delete`
+(`trash`, with Trash's name, or `expunge`), so a resume runs as it started, whatever the config
+says by then; and the host, port and username the account pointed to, since its UIDs name
+messages on that server alone: `resume_job` refuses a job whose account the config file has
+pointed elsewhere since (another host, port or username), journaling nothing, and the same
+command starts a job of its own there.
+`--dry-run` makes the same selection and journals nothing (`plan_archive_delete`),
+asking the server only its capabilities. A run (`run_archive_delete`) works folder by folder
+under `EXAMINE` on the read-only session, then batch by batch, each step journaled before the
+next. A pending item whose message the user has removed from the vault since the job was
+journaled is skipped, neither saved again nor deleted (#124). The archive steps above end an
+item `written` rather than `done`, with the sha256 of the bytes the server sent for it
+(`job_items.server_sha256`). The check compares each copy with the bytes the server sent in this
+run, never with a vault row's sha256 alone, which may be its file's own, as rebuild-index
+records it, or another server's message's under the same folder, UIDVALIDITY and UID; nor with
+a sha256 an earlier run recorded, since the same host, port and login may lead to another
+server by then (a tunnel, or a DNS name pointed elsewhere). So a message this run's archive
+steps didn't fetch (one they found in the vault, or recorded from a file a crash left, and one
+an earlier run fetched) is fetched now, as every message is again with `refetch`, and must send
+the bytes any run recorded for it; the run keeps its own digests in memory, since 0016 lets
+`server_sha256` be written once. Then it re-reads each item's vault file from the disk, asking
+the system not to serve it from its cache (`vault.sha256_on_disk`: `POSIX_FADV_DONTNEED` on
+Linux; on macOS `F_NOCACHE`, which can't evict pages read before), which must hold the server's
+bytes too: `verified`, with their sha256; `failed`; or `skipped`, for a message gone from the
+folder. An item a run that died left `verified` is fetched and checked on the disk again before
+its delete, so every delete follows a check against the server and the disk in its own run.
+Then each directory from the vault's down to the copies' `cur/` is flushed, once a run, since a
+folder's writer leaves the levels it finds unflushed (#302). The delete step is in
+`core/clearing.py`, apart from `jobs.py`, which never names a writable session: on a writable session opened for the job (D6), `SELECT`, and a check that the
+UIDVALIDITY is the one the copies were verified under, else nothing more is sent and the batch
+fails; `UID SEARCH` of the UIDs; `UID MOVE` to the Trash SPECIAL-USE names, or its `UID COPY`
+fallback, or in expunge mode `UID STORE +FLAGS.SILENT (\Deleted)` and `UID EXPUNGE` of those
+UIDs (`WritableSession.expunge`); then `UID SEARCH` again, whose answer, never the tagged `OK`,
+says what left. What left is `deleted`, with the Trash UID its `COPYUID` named, then written down
+in the header cache (`writes.record_removed`): its row out of the folder's list and, in trash
+mode, into Trash's, with the account marked dirty as after any move, so it reads "server copy in
+Trash"; in expunge mode nothing marks the account, and the message's own vault row takes
+`server_gone_at` as the item goes `done`, so it reads only copy at once. On Gmail, deleting
+moves mail from All Mail to Trash whatever `server_delete` says. A server without MOVE or UIDPLUS,
+or for `expunge` without UIDPLUS, gets no job: the command says why before journaling, and
+`archive` still works. A refused `UID EXPUNGE` after its `UID STORE` (expunge mode, or the copy
+fallback) leaves its mail flagged `\Deleted`, which its failure says, as `jobs cancel` does of
+a job's `verified` mail. `vault.db`'s triggers (vault migration 0016) let an item reach
+`verified` only with a `server_sha256` its vault row records, and `deleted` only from
+`verified` while its row still records it, both only in an archive & delete job and never when
+journaled; and they never let an item's job, folder, delimiter, UIDVALIDITY or UID change, nor
+its `server_sha256` once set, nor a job's kind. They can't tell where a `server_sha256` came
+from: that it is the sha256 of what the server sent, in the run that deletes, is the code's to
+keep (`_DeleteRun._verify`), and its tests'. `mail-archive jobs` lists the jobs, `jobs resume ID` carries
+one on and `jobs cancel ID` stops one for good. Hypothesis kills runs before and after each durable step against the fake
+server (`tests/core/test_archive_delete_faults.py`): a few examples in the default run, 1,000
+in CI's bench job.
 
 **Safety invariants.** Tests enforce these; they are not left to convention.
 

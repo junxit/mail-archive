@@ -62,7 +62,7 @@ import sys
 import unicodedata
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import closing
-from datetime import date, datetime, time, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from functools import partial
 from pathlib import Path
 from typing import Literal, TextIO
@@ -92,6 +92,14 @@ from mail_archive.config import (
 )
 from mail_archive.core import bin as vault_bin
 from mail_archive.core.bin import REASON_WORDS, BinCheck, BinError, Entry
+from mail_archive.core.clearing import (
+    Remover,
+    deletes_by,
+    no_trash,
+    overridden_on_gmail,
+    trash_folder,
+    why_no_delete,
+)
 from mail_archive.core.conversations import update_indexed
 from mail_archive.core.db import CACHE, CACHE_FILE, DatabaseError, is_corrupt, read_transaction
 from mail_archive.core.db import connect as connect_database
@@ -111,7 +119,29 @@ from mail_archive.core.exchange import (
     vault_copies,
 )
 from mail_archive.core.imap import ImapError, ImapSession, WritableSession
-from mail_archive.core.jobs import ArchiveProgress, ArchiveResult, run_archive, start_archive
+from mail_archive.core.jobs import (
+    ARCHIVE_DELETE,
+    EXPUNGE,
+    HASH,
+    REFETCH,
+    TRASH,
+    ArchivePlan,
+    ArchiveProgress,
+    ArchiveResult,
+    DeletePlan,
+    DeleteResult,
+    JobSummary,
+    cancel_job,
+    job_summaries,
+    job_summary,
+    load_job,
+    plan_archive_delete,
+    resume_job,
+    run_archive,
+    run_archive_delete,
+    start_archive,
+    start_archive_delete,
+)
 from mail_archive.core.links import Linked, LinkProgress, link_by_bytes, mark_renumbered
 from mail_archive.core.listing import (
     Gathered,
@@ -444,6 +474,90 @@ def build_parser() -> argparse.ArgumentParser:
         )
         source.set_defaults(handler=_import_mail)
 
+    clear = commands.add_parser(
+        "archive-delete",
+        help="archive a folder's mail, verify each copy, then take the mail off the server",
+        description=(
+            "Save a folder's messages that the last sync found on the server to the vault, as "
+            "archive does, check each vault copy by re-reading it from the disk, then take the "
+            "messages off the server: to its Trash, where they still count as on the server, or "
+            'for good where the account sets server_delete = "expunge". Nothing leaves the '
+            "server without a copy verified in the vault, mail you removed from your vault "
+            "stays on the server, and on Gmail, deleting moves mail from All Mail to Trash. "
+            "Every step is journaled, so an interrupted run carries on when run again, or with "
+            "mail-archive jobs resume ID. Exits 0 when everything was taken off the server, 2 "
+            "when it finished but something failed, 1 when nothing could be done, and 130 when "
+            "interrupted."
+        ),
+    )
+    clear.add_argument("--account", metavar="A", required=True, help="the account")
+    clear.add_argument(
+        "--folder",
+        metavar="F",
+        required=True,
+        help="the folder, as sync lists it; on Gmail, All Mail",
+    )
+    clear.add_argument(
+        "--after",
+        metavar="D",
+        type=_day,
+        help="only mail the server received on or after this day, written YYYY-MM-DD",
+    )
+    clear.add_argument(
+        "--before",
+        metavar="D",
+        type=_day,
+        help="only mail the server received before this day, written YYYY-MM-DD",
+    )
+    clear.add_argument(
+        "--dry-run",
+        action="store_true",
+        help=(
+            "say what it would do, and change nothing: counts by state, and the size on the "
+            "server; it only reads from the server"
+        ),
+    )
+    clear.add_argument(
+        "--verify",
+        choices=[REFETCH],
+        help="also fetch each message again, and compare it with its vault copy, before deleting",
+    )
+    clear.set_defaults(handler=_archive_delete, check=_archive_account)
+
+    jobs = commands.add_parser(
+        "jobs",
+        help="list the jobs, or resume or cancel one",
+        description=(
+            "List the active jobs, and the latest that finished, each with its id, kind, "
+            "account, state, and how many of its messages are at each step. An archive or "
+            "archive & delete that a crash, Ctrl-C or a lost connection stopped stays active, "
+            "and resume carries it on; cancel stops it for good, keeping what it did."
+        ),
+    )
+    job_actions = jobs.add_subparsers(dest="action", metavar="ACTION", title="actions")
+    jobs.set_defaults(handler=_jobs_list)
+    resume = job_actions.add_parser(
+        "resume",
+        help="carry an active job on from where it stopped",
+        description=(
+            "Carry an active job on from where it stopped: an archive with its own selection, "
+            "an archive & delete with the items it has, in the mode it was started in. Exits "
+            "as archive and archive-delete do."
+        ),
+    )
+    resume.add_argument("id", type=_job_id, help="the job's id, as jobs shows it")
+    resume.set_defaults(handler=_jobs_resume)
+    cancel = job_actions.add_parser(
+        "cancel",
+        help="stop an active job for good",
+        description=(
+            "Stop an active job for good: it never runs again. What it archived stays in the "
+            "vault, and mail it hadn't taken off the server stays there."
+        ),
+    )
+    cancel.add_argument("id", type=_job_id, help="the job's id, as jobs shows it")
+    cancel.set_defaults(handler=_jobs_cancel)
+
     finder = commands.add_parser(
         "search",
         help="search every message, offline",
@@ -602,6 +716,13 @@ def _entry_id(text: str) -> int:
     """Read a vault bin entry's id, as ``bin list`` shows it."""
     if not text.isascii() or not text.isdigit() or int(text) < 1:
         raise argparse.ArgumentTypeError(f"{text!r} isn't an entry id, such as 12")
+    return int(text)
+
+
+def _job_id(text: str) -> int:
+    """Read a job's id, as ``jobs`` shows it."""
+    if not text.isascii() or not text.isdigit() or int(text) < 1:
+        raise argparse.ArgumentTypeError(f"{text!r} isn't a job id, such as 3")
     return int(text)
 
 
@@ -2297,6 +2418,20 @@ def _report_archive(account: str, result: ArchiveResult) -> int:
         if count:
             line += f"; {count:,} {what}"
     print(f"{line}.")
+    _report_details(account, result)
+    if result.error is not None:
+        print(
+            f"mail-archive: error: {account}: {safe_line(result.error)}; run the same command "
+            "again to carry on",
+            file=sys.stderr,
+        )
+        return 2 if result.archived or result.already else 1
+    return 2 if result.problems else 0
+
+
+def _report_details(account: str, result: ArchiveResult) -> None:
+    """Print what an archive run, or an archive & delete run, found on the way: sizes the server
+    misreported, temporary files, and each problem, up to :data:`_MAX_PROBLEMS`."""
     if result.size_mismatches:
         print(
             f"  {result.size_mismatches:,} of them had a size on the server that didn't match "
@@ -2326,14 +2461,470 @@ def _report_archive(account: str, result: ArchiveResult) -> int:
             "more; the log has them all",
             file=sys.stderr,
         )
+
+
+# --- archive-delete and jobs (#14) -------------------------------------------------------------
+
+
+def _can_delete(
+    cache: sqlite3.Connection, account: Account, capabilities: frozenset[str]
+) -> tuple[str, str | None, str | None]:
+    """Work out how archive & delete would take an account's mail off its server.
+
+    Returns:
+        The mode, TRASH or EXPUNGE; the Trash folder, in trash mode; and why it can't delete,
+        safe to print, or None when it can.
+    """
+    mode = deletes_by(account.server_delete, capabilities)
+    trash = trash_folder(cache, account.id) if mode == TRASH else None
+    why = why_no_delete(capabilities, mode)
+    if why is None and mode == TRASH and trash is None:
+        why = no_trash(capabilities)
+    return mode, trash, why
+
+
+#: Said when an account's server_delete = "expunge" gives way to Gmail's move to Trash (D2).
+_ON_GMAIL = (
+    '  On Gmail, deleting moves mail to Trash whatever server_delete says, so "expunge" '
+    "doesn't apply."
+)
+
+
+def _refuse_delete(account: str, why: str) -> None:
+    """Say that archive & delete can't delete on an account's server, and what still works."""
+    print(
+        f"mail-archive: error: {account}: deleting is disabled: {why}. Nothing was archived or "
+        "deleted; mail-archive archive still saves the mail to the vault.",
+        file=sys.stderr,
+    )
+
+
+def _where_copies_go(mode: str, trash: str | None) -> str:
+    """Say where archive & delete puts the server's copies."""
+    if mode == EXPUNGE:
+        return "Server copies are expunged: gone from the server, each is only in your vault."
+    return (
+        f"Server copies go to {safe_line(trash or 'Trash')}, where they still count as on the "
+        'server ("server copy in Trash") until Trash is emptied.'
+    )
+
+
+def _archive_delete(args: argparse.Namespace, backends: Backends) -> int:
+    config = _load(backends)
+    account = _archive_account(args, config)
+    verify = REFETCH if args.verify == REFETCH else HASH
+    with contextlib.closing(connect_database(backends.data_dir / CACHE_FILE, CACHE)) as cache:
+        problem = _unarchivable(cache, account.id, args.folder)
+        if problem is not None:
+            print(f"mail-archive: error: {account.id}: {problem}", file=sys.stderr)
+            return 1
+        if args.dry_run:
+            return _archive_delete_dry_run(args, backends, config, account, cache, verify)
+        vault = open_vault(config.vault, create=True)
+        with vault_lock(backends.data_dir / LOCK_DIR, vault), _vault_db(vault) as vault_db:
+            # As for archive: an account removed meanwhile mustn't have its mail deleted.
+            if account not in _config(backends, check_vault=False).accounts:
+                print(
+                    f"mail-archive: error: {account.id}: the account was removed from, or changed "
+                    "in, the config file while this started; nothing was archived or deleted",
+                    file=sys.stderr,
+                )
+                return 1
+            try:
+                with backends.open_session(account) as session:
+                    mode, trash, why = _can_delete(cache, account, session.capabilities())
+                    if why is not None:
+                        _refuse_delete(account.id, why)
+                        return 1
+                    plan = start_archive_delete(
+                        vault,
+                        vault_db,
+                        cache,
+                        account.id,
+                        host=account.host,
+                        port=account.port,
+                        username=account.username,
+                        folder=args.folder,
+                        after=args.after,
+                        before=args.before,
+                        verify=verify,
+                        server_delete=mode,
+                        trash=trash,
+                    )
+                    if plan.job is None:
+                        print(_nothing_to_delete(account.id, plan))
+                        return 0
+                    _announce_delete(account, plan)
+                    if overridden_on_gmail(account.server_delete, session.capabilities()):
+                        print(_ON_GMAIL)
+                    result = _delete_with(backends, account, session, vault, vault_db, cache, plan)
+            except (ImapError, CredentialError) as error:
+                print(
+                    f"mail-archive: error: {account.id}: {safe_line(str(error))}", file=sys.stderr
+                )
+                return 1
+        status = _report_archive_delete(account.id, result)
+        _index_archived(cache, vault, account.id)
+    return status
+
+
+def _archive_delete_dry_run(
+    args: argparse.Namespace,
+    backends: Backends,
+    config: Config,
+    account: Account,
+    cache: sqlite3.Connection,
+    verify: str,
+) -> int:
+    """Say what archive & delete would do, changing nothing: it reads the server's capabilities
+    alone, and journals nothing.
+
+    Returns:
+        0, or 1 when it couldn't delete on the account's server, or reach it.
+    """
+    try:
+        with backends.open_session(account) as session:
+            capabilities = session.capabilities()
+    except (ImapError, CredentialError) as error:
+        print(f"mail-archive: error: {account.id}: {safe_line(str(error))}", file=sys.stderr)
+        return 1
+    mode, trash, why = _can_delete(cache, account, capabilities)
+    exists = (config.vault / MARKER).is_file()
+    with _vault_db(open_vault(config.vault)) if exists else contextlib.nullcontext() as vault_db:
+        plan = plan_archive_delete(
+            vault_db,
+            cache,
+            account.id,
+            folder=args.folder,
+            after=args.after,
+            before=args.before,
+            verify=verify,
+            server_delete=mode,
+            trash=trash,
+        )
+    noun = "message" if plan.pending == 1 else "messages"
+    print(f"A dry run of archive & delete for {account.id} ({account.host}): nothing changes.")
+    print(
+        f"  {plan.pending:,} {noun} to take off the server, {_size(plan.pending_bytes)} on the "
+        "server:"
+    )
+    print(f"    server only: {plan.server_only:,}, archived first")
+    print(f"    in your vault: {plan.in_vault:,}, each fetched and checked against its copy first")
+    if plan.removed:
+        print(
+            f"  {_count(plan.removed, 'message')} you removed from your vault stay on the server."
+        )
+    print(f"  {_where_copies_go(mode, trash)}")
+    if overridden_on_gmail(account.server_delete, capabilities):
+        print(_ON_GMAIL)
+    if verify == REFETCH:
+        print("  Each message is fetched again and compared with its vault copy before it goes.")
+    if why is not None:
+        _refuse_delete(account.id, why)
+        return 1
+    return 0
+
+
+def _nothing_to_delete(account: str, plan: DeletePlan) -> str:
+    """Say why archive & delete found nothing to take off the server."""
+    if plan.removed:
+        return (
+            f"Nothing to take off the server for {account}: the "
+            f"{_count(plan.removed, 'message')} that "
+            "match you removed from your vault, so they stay on the server."
+        )
+    return (
+        f"Nothing to archive or take off the server for {account}: the last sync found no "
+        "mail that matches."
+    )
+
+
+def _announce_delete(account: Account, plan: DeletePlan) -> None:
+    """Say what an archive & delete run is about to do."""
+    noun = "message" if plan.pending == 1 else "messages"
+    line = (
+        f"Archiving and deleting from {account.id} ({account.host}): {plan.pending:,} {noun}, "
+        f"{_size(plan.pending_bytes)} on the server"
+    )
+    if plan.in_vault:
+        line += f"; {plan.in_vault:,} in your vault already"
+    print(f"{line}.")
+    print(f"  {_where_copies_go(plan.server_delete, plan.trash)}")
+    if plan.removed:
+        print(
+            f"  {_count(plan.removed, 'message')} you removed from your vault stay on the server."
+        )
+    if plan.resumed and plan.job is not None:
+        print(f"  Carrying on with job {plan.job.id}, which a run didn't finish.")
+
+
+def _delete_with(
+    backends: Backends,
+    account: Account,
+    session: ImapSession,
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+    cache: sqlite3.Connection,
+    plan: DeletePlan,
+) -> DeleteResult:
+    """Run an archive & delete job: the read-only session archives and verifies, and a writable
+    session of the job's own takes the verified mail off the server, logging out at its end (D6).
+
+    Returns:
+        What the run did.
+    """
+    progress = _Progress(sys.stderr) if sys.stderr.isatty() else None
+    writer = backends.open_writable_session(account, password=backends.read_password(account))
+    try:
+        with writer:
+            remover = Remover(
+                writer, cache, account.id, server_delete=plan.server_delete, trash=plan.trash
+            )
+            return run_archive_delete(session, vault, vault_db, plan, remover, progress=progress)
+    finally:
+        if progress is not None:
+            progress.clear()
+
+
+def _report_archive_delete(account: str, result: DeleteResult) -> int:
+    """Print what an archive & delete run did.
+
+    Returns:
+        0 if it took every message off the server, 2 if it finished with failures, else 1.
+    """
+    for name, counts in result.folders.items():
+        said = [f"{counts.archived:,} archived"] if counts.archived else []
+        said += [f"{counts.already:,} already in the vault"] if counts.already else []
+        said += [f"{counts.deleted:,} deleted"] if counts.deleted else []
+        said += [f"{counts.in_trash:,} left in Trash"] if counts.in_trash else []
+        said += [f"{counts.skipped:,} skipped"] if counts.skipped else []
+        said += [f"{counts.failed:,} failed"] if counts.failed else []
+        if said:
+            print(f"  {safe_line(name)}: {', '.join(said)}")
+    where = (
+        f"moved to {safe_line(result.trash or 'Trash')}"
+        if result.server_delete == TRASH
+        else "expunged"
+    )
+    noun = "message" if result.deleted == 1 else "messages"
+    line = (
+        f"Deleted from {account}: {result.deleted:,} {noun} taken off the server, {where}; "
+        f"{result.archived:,} archived now, {_size(result.bytes)}"
+    )
+    for count, what in (
+        (result.already, "already in the vault"),
+        (result.in_trash, "left in Trash"),
+        (result.skipped, "skipped"),
+        (result.failed, "failed"),
+    ):
+        if count:
+            line += f"; {count:,} {what}"
+    print(f"{line}.")
+    if result.server_delete == TRASH and result.deleted:
+        print(
+            '  They read "server copy in Trash" until Trash is emptied; then the next sync '
+            "finds them only in your vault."
+        )
+    if result.in_trash:
+        print(
+            f"  The mail in {safe_line(result.trash or 'Trash')} itself is archived and stays "
+            "there, still on the server: empty Trash in your mail client to take it off."
+        )
+    _report_details(account, result)
     if result.error is not None:
         print(
             f"mail-archive: error: {account}: {safe_line(result.error)}; run the same command "
-            "again to carry on",
+            f"again, or mail-archive jobs resume {result.job}, to carry on",
             file=sys.stderr,
         )
-        return 2 if result.archived or result.already else 1
+        return 2 if result.deleted or result.archived or result.already else 1
     return 2 if result.problems else 0
+
+
+#: The order a job's item states are listed in, as they move.
+_STEPS = ("pending", "fetched", "written", "verified", "deleted", "done", "failed", "skipped")
+
+
+def _job_line(summary: JobSummary) -> str:
+    """Write one job as a line of ``mail-archive jobs``: id, kind, account, state, when it was
+    made, its items by state, and what it was asked to do."""
+    job = summary.job
+    items = ", ".join(
+        f"{summary.items[step]:,} {step}" for step in _STEPS if summary.items.get(step)
+    )
+    params = job.params
+    asked = []
+    if isinstance(folder := params.get("folder"), str):
+        asked.append(safe_line(folder))
+    for key, word in (("after", "from"), ("before", "before")):
+        if isinstance(seconds := params.get(key), int):
+            day = datetime.fromtimestamp(seconds, UTC).astimezone().date().isoformat()
+            asked.append(f"{word} {day}")
+    if isinstance(ids := params.get("ids"), list):
+        asked.append(_count(len(ids), "message") + " chosen")
+    if job.kind == ARCHIVE_DELETE:
+        asked.append("expunged" if params.get("server_delete") == EXPUNGE else "to Trash")
+    return (
+        f"{job.id:>5}  {safe_line(job.kind):<14}  {safe_line(job.account)}  {job.state:<9}  "
+        f"{_moment(job.created_at)}  {items or 'no messages'}"
+        + (f"  ({'; '.join(asked)})" if asked else "")
+    )
+
+
+def _jobs_list(args: argparse.Namespace, backends: Backends) -> int:
+    config = _load(backends)
+    if not (config.vault / MARKER).is_file():
+        print("No jobs: there is no vault yet.")
+        return 0
+    with _vault_db(open_vault(config.vault)) as vault_db:
+        summaries = job_summaries(vault_db)
+    if not summaries:
+        print("No jobs.")
+        return 0
+    for summary in summaries:
+        print(_job_line(summary))
+    return 0
+
+
+def _jobs_cancel(args: argparse.Namespace, backends: Backends) -> int:
+    config = _load(backends)
+    if not (config.vault / MARKER).is_file():
+        print(f"mail-archive: error: there's no job {args.id}: no vault yet", file=sys.stderr)
+        return 1
+    vault = open_vault(config.vault)
+    # Under the vault's lock, so that no run of the job is under way.
+    with vault_lock(backends.data_dir / LOCK_DIR, vault), _vault_db(vault) as vault_db:
+        try:
+            job = cancel_job(vault_db, args.id)
+        except KeyError:
+            print(f"mail-archive: error: there's no job {args.id}", file=sys.stderr)
+            return 1
+        except ValueError as error:
+            print(f"mail-archive: error: {error}", file=sys.stderr)
+            return 1
+        verified = job_summary(vault_db, job.id).items.get("verified", 0)
+    print(
+        f"Cancelled job {job.id}: it won't run again. What it archived stays in the vault, and "
+        "mail it hadn't deleted stays on the server."
+    )
+    if job.kind == ARCHIVE_DELETE and verified:
+        print(
+            f"  Verified but not deleted: {_count(verified, 'message')}. A run that lost its "
+            "connection while deleting may have left such mail flagged \\Deleted on the server, "
+            "where another mail client's expunge or compact could still remove it; each has a "
+            "verified copy in your vault."
+        )
+    return 0
+
+
+def _jobs_resume(args: argparse.Namespace, backends: Backends) -> int:
+    config = _load(backends)
+    if not (config.vault / MARKER).is_file():
+        print(f"mail-archive: error: there's no job {args.id}: no vault yet", file=sys.stderr)
+        return 1
+    vault = open_vault(config.vault)
+    with contextlib.closing(connect_database(backends.data_dir / CACHE_FILE, CACHE)) as cache:
+        with vault_lock(backends.data_dir / LOCK_DIR, vault), _vault_db(vault) as vault_db:
+            try:
+                job = load_job(vault_db, args.id)
+            except KeyError:
+                print(f"mail-archive: error: there's no job {args.id}", file=sys.stderr)
+                return 1
+            account = next((each for each in config.accounts if each.id == job.account), None)
+            if account is None:
+                print(
+                    f"mail-archive: error: job {job.id} is of account {safe_line(job.account)}, "
+                    "which the config file doesn't have",
+                    file=sys.stderr,
+                )
+                return 1
+            try:
+                plan = resume_job(
+                    vault,
+                    vault_db,
+                    cache,
+                    job.id,
+                    host=account.host,
+                    port=account.port,
+                    username=account.username,
+                )
+            except ValueError as error:
+                print(f"mail-archive: error: {safe_line(str(error))}", file=sys.stderr)
+                return 1
+            if plan.job is None:
+                print(f"Job {job.id} had nothing left to do: it is done.")
+                return 0
+            try:
+                if isinstance(plan, DeletePlan):
+                    outcome = _resume_archive_delete(
+                        backends, account, vault, vault_db, cache, plan
+                    )
+                else:
+                    outcome = _resume_archive(backends, account, vault, vault_db, plan, job.id)
+            except (ImapError, CredentialError) as error:
+                print(
+                    f"mail-archive: error: {account.id}: {safe_line(str(error))}", file=sys.stderr
+                )
+                return 1
+            if isinstance(outcome, int):
+                return outcome
+        if isinstance(outcome, DeleteResult):
+            status = _report_archive_delete(account.id, outcome)
+        else:
+            status = _report_archive(account.id, outcome)
+        _index_archived(cache, vault, account.id)
+    return status
+
+
+def _resume_archive(
+    backends: Backends,
+    account: Account,
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+    plan: ArchivePlan,
+    job_id: int,
+) -> ArchiveResult:
+    """Carry an archive job on, through the read-only session alone.
+
+    Its own selection plans it again, which may carry on another active job with the same one.
+
+    Returns:
+        What the run did.
+    """
+    noun = "message" if plan.pending == 1 else "messages"
+    print(
+        f"Carrying on with archive job {job_id} of {account.id} ({account.host}): "
+        f"{plan.pending:,} {noun}, {_size(plan.pending_bytes)}"
+    )
+    progress = _Progress(sys.stderr) if sys.stderr.isatty() else None
+    try:
+        with backends.open_session(account) as session:
+            return run_archive(session, vault, vault_db, plan, progress=progress)
+    finally:
+        if progress is not None:
+            progress.clear()
+
+
+def _resume_archive_delete(
+    backends: Backends,
+    account: Account,
+    vault: Vault,
+    vault_db: sqlite3.Connection,
+    cache: sqlite3.Connection,
+    plan: DeletePlan,
+) -> DeleteResult | int:
+    """Carry an archive & delete job on, in the mode it was started in.
+
+    Returns:
+        What the run did; or 1, once it has said the server can't delete now.
+    """
+    with backends.open_session(account) as session:
+        why = why_no_delete(session.capabilities(), plan.server_delete)
+        if why is not None:
+            _refuse_delete(account.id, why)
+            return 1
+        _announce_delete(account, plan)
+        return _delete_with(backends, account, session, vault, vault_db, cache, plan)
 
 
 def _doctor(args: argparse.Namespace, backends: Backends) -> int:

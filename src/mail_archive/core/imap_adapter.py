@@ -80,6 +80,7 @@ from imapclient.response_parser import parse_message_list, parse_response
 from mail_archive.core.imap import (
     HEADER_FIELDS,
     IDLE_CHECK_SECONDS,
+    NO_UID_EXPUNGE,
     NO_UIDPLUS,
     ImapCommandError,
     ImapConnectionError,
@@ -1938,6 +1939,30 @@ class WritableImapSession(ReadOnlyImapSession):
                 functools.partial(self._command, "UID", "EXPUNGE", _uid_set(batch), reply="EXPUNGE")
             )
         return MoveResult("copy", tuple(moved), copied)
+
+    def expunge(self, uids: Iterable[int]) -> None:
+        """Remove messages for good: ``UID STORE +FLAGS.SILENT (\\Deleted)``, then ``UID
+        EXPUNGE`` of those UIDs alone (RFC 4315), batch by batch. Never a plain ``EXPUNGE``.
+
+        Args:
+            uids: The UIDs.
+
+        Raises:
+            ImapCommandError: Without UIDPLUS, before anything is sent
+                (:data:`~mail_archive.core.imap.NO_UID_EXPUNGE`); or if the server refuses.
+        """
+        wanted = _wanted(uids)
+        self._require_open()
+        if "UIDPLUS" not in self._capabilities:
+            raise ImapCommandError(NO_UID_EXPUNGE)
+        if not wanted:
+            return
+        self._require_writing()
+        self._store(wanted, ("\\Deleted",), item="FLAGS", add=True)
+        for batch in _uid_batches(wanted):
+            self._call(
+                functools.partial(self._command, "UID", "EXPUNGE", _uid_set(batch), reply="EXPUNGE")
+            )
 
     def append(
         self,

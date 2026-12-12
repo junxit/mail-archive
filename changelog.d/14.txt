@@ -1,0 +1,5 @@
+- Added: archive-delete archives a folder's mail, checks each copy against the bytes the server sent in that run and the disk, then deletes it by UID, journaled (#14)
+- Added: mail-archive jobs lists the jobs; jobs resume ID carries one on, only at the host, port and login it started at, and jobs cancel ID stops it (#14)
+- Added: server_delete per account: "trash", the default, moves mail to Trash; "expunge" removes it by UID STORE and UID EXPUNGE (#14)
+- Added: vault migration 0016's triggers let a job item be deleted only once verified, while its vault row records its server_sha256, in an archive & delete job (#14)
+- Added: hypothesis 6.173.1 (MPL-2.0, dev only) kills archive & delete at random steps: a few runs by default, 1,000 in the bench job (#14)

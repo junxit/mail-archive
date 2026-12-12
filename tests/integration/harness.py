@@ -26,7 +26,7 @@ import ssl
 import sys
 import time
 import uuid
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from datetime import datetime
 from pathlib import Path
 
@@ -232,6 +232,35 @@ class DovecotContractServer:
         match = re.search(rb"\[APPENDUID [0-9]+ ([0-9]+)\]", reply)
         assert match, f"no APPENDUID in Dovecot's reply: {reply!r}"
         return int(match[1])
+
+    def append_many(
+        self, folder: str, raws: Sequence[bytes], *, internal_date: datetime
+    ) -> list[int]:
+        """Add messages with one MULTIAPPEND (RFC 3502): one command for all of them, where an
+        APPEND each costs a round trip each, which 10,000 messages feel (#14).
+
+        Args:
+            folder: The folder.
+            raws: The messages' bytes.
+            internal_date: The INTERNALDATE each gets.
+
+        Returns:
+            Their UIDs, in order, from the server's APPENDUID reply (UIDPLUS, RFC 4315).
+        """
+        # IMAPClient hands MULTIAPPEND's reply back raw: the status, and the reply's lines.
+        status, lines = self._back_door().multiappend(
+            folder, [{"msg": raw, "date": internal_date} for raw in raws]
+        )
+        assert status == "OK", f"Dovecot refused the MULTIAPPEND: {status} {lines!r}"
+        reply = b" ".join(line for line in lines if isinstance(line, bytes))
+        match = re.search(rb"\[APPENDUID [0-9]+ ([0-9:,]+)\]", reply)
+        assert match, f"no APPENDUID in Dovecot's reply: {reply!r}"
+        uids: list[int] = []
+        for part in match[1].split(b","):
+            low, _, high = part.partition(b":")
+            uids.extend(range(int(low), int(high or low) + 1))
+        assert len(uids) == len(raws), f"APPENDUID named {len(uids)} UIDs for {len(raws)}"
+        return uids
 
     def carries(self, raw: bytes) -> bool:
         """Tell whether :meth:`append` delivers a message's bytes as they are.
