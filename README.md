@@ -890,7 +890,7 @@ reason), 1 when nothing could be done, and 130 when interrupted.
   deleting always moves mail from All Mail to Trash, which Gmail empties after 30 days, and
   `--folder` names All Mail.
 - **Never without a verified copy.** A message leaves the server only once its vault copy has
-  been checked, in the same job, against the bytes the server sent and against the disk. A copy
+  been checked, in the same run, against the bytes the server sent and against the disk. A copy
   that doesn't hold them fails, and its message stays: run `doctor`. So does mail the server
   has changed since it was archived, as some servers rebuild a message's MIME: `archive` never
   fetches mail your vault holds already, so it doesn't save the new bytes. Mail you removed from
