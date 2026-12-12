@@ -6,6 +6,7 @@ import sqlite3
 from collections.abc import Iterator
 from contextlib import closing
 from datetime import UTC, date, datetime, timedelta
+from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -22,7 +23,10 @@ from mail_archive.core.bulk import (
 from mail_archive.core.db import CACHE, CACHE_FILE, connect
 from mail_archive.core.jobs import plan_archive_delete, selection_counts
 from mail_archive.core.vault import open_vault
+from mail_archive.demo.fake_server import FakeImapServer
 from mail_archive.demo.mailbox import DemoMailbox
+from tests.archiving import ACCOUNT, sync
+from tests.messages import note
 
 NEW_YORK = ZoneInfo("America/New_York")
 
@@ -220,3 +224,27 @@ def test_years_of_nothing_are_none(cache: sqlite3.Connection) -> None:
     """A folder the cache doesn't have, or an account it doesn't, has no years."""
     assert years(cache, "work", folder="No such folder", tz=UTC) == []
     assert years(cache, "nobody", tz=UTC) == []
+
+
+def test_a_wild_date_adds_its_year_alone(tmp_path: Path) -> None:
+    """A message dated year 1, and one 9999, as a server's APPEND can date them, each add their
+    own year to the list, read in one pass with no year between counted, and each year's count
+    is what its range selects (#162)."""
+    server = FakeImapServer()
+    for number in range(3):
+        server.add_message("INBOX", note(number), internal_date=datetime(2026, 3, 8, tzinfo=UTC))
+    with closing(connect(tmp_path / "cache.db", CACHE)) as cache:
+        sync(server, cache)
+        rows = [row for (row,) in cache.execute("SELECT id FROM server_messages ORDER BY id")]
+        wild = (datetime(1, 1, 1, 12, tzinfo=UTC), datetime(9999, 12, 31, 12, tzinfo=UTC))
+        for row, moment in zip(rows[:2], wild, strict=True):
+            cache.execute(
+                "UPDATE server_messages SET internal_date = ? WHERE id = ?",
+                (int(moment.timestamp()), row),
+            )
+        found = years(cache, ACCOUNT, folder="INBOX", tz=UTC)
+        assert found == [(9999, 1), (2026, 1), (1, 1)]
+        for year, number in found:
+            span = year_range(year, UTC)
+            counted = selection_counts(cache, ACCOUNT, [(span.after, span.before)], folder="INBOX")
+            assert counted == [number], year

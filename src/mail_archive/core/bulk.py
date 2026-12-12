@@ -22,20 +22,21 @@ The presets count from the day the clock says it is in the time zone:
 A range with an end holds nothing from that moment on; one without holds mail dated later than
 the clock, as a server with a fast clock dates it. Mail without an INTERNALDATE is only in All.
 
-:func:`years` counts the mail of each year a selection's mail spans, through the engine's own
-selection (:func:`mail_archive.core.jobs.selection_counts`), so that the counts are of what
-archive & delete would take. Nothing here imports Textual, and the counts run on a thread of the
-TUI's, never the UI thread (D6).
+:func:`years` counts the mail of each year a selection holds, through the engine's own selection
+(:func:`mail_archive.core.jobs.selection_dates`), so that the counts are of what archive &
+delete would take. Nothing here imports Textual, and the counts run on a thread of the TUI's,
+never the UI thread (D6).
 """
 
 import sqlite3
+from collections import Counter
 from collections.abc import Collection
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta, tzinfo
 from enum import StrEnum
 
 from mail_archive.core.explorer import _local
-from mail_archive.core.jobs import selection_counts, selection_span
+from mail_archive.core.jobs import selection_dates
 from mail_archive.core.search import _day_start
 
 
@@ -186,7 +187,11 @@ def years(
     ids: Collection[int] | None = None,
     tz: tzinfo | None = None,
 ) -> list[tuple[int, int]]:
-    """Count a selection's mail in each year it spans, as archive & delete would select it.
+    """Count a selection's mail in each year it holds, as archive & delete would select it.
+
+    Its dates are read once, each counted in the year it falls in in the time zone, which is
+    the year whose range (:func:`year_range`) holds it: so a wild date, as of year 1, adds one
+    year to the list, not a read of every year between.
 
     Args:
         cache: The header cache.
@@ -198,17 +203,11 @@ def years(
     Returns:
         Each year with mail in it, and how many messages, newest first.
     """
-    span = selection_span(cache, account, folder=folder, ids=ids)
-    if span is None:
-        return []
-    first, last = (_local(moment, tz).year for moment in span)
-    spanned = [year_range(year, tz) for year in range(last, first - 1, -1)]
-    counts = selection_counts(
-        cache, account, [(each.after, each.before) for each in spanned], folder=folder, ids=ids
+    counted = Counter(
+        _local(moment, tz).year
+        for moment in selection_dates(cache, account, folder=folder, ids=ids)
     )
-    return [
-        (int(each.words), number) for each, number in zip(spanned, counts, strict=True) if number
-    ]
+    return sorted(counted.items(), reverse=True)
 
 
 def _start(day: date, tz: tzinfo | None) -> int:

@@ -87,7 +87,7 @@ between batches when its ``cancel`` event is set. Both belong in a thread worker
 
 **For #15** (bulk operations): the rows a selection takes are one statement's
 (:data:`_SELECTABLE`, :data:`_DATED`), so the TUI counts them by dates
-(:func:`selection_counts`, :func:`selection_span`), and Bulk Delete, a plain delete that needs no
+(:func:`selection_counts`, :func:`selection_dates`), and Bulk Delete, a plain delete that needs no
 vault copy and is no job, takes every one of them (:func:`selected_ids`), after its dry run
 (:func:`plan_plain_delete`).
 
@@ -1263,15 +1263,16 @@ def selection_counts(
     return [number for (number,) in cache.execute(statement, params)]
 
 
-def selection_span(
+def selection_dates(
     cache: sqlite3.Connection,
     account: str,
     *,
     folder: str | None = None,
     ids: Collection[int] | None = None,
-) -> tuple[int, int] | None:
-    """Find the first and the last INTERNALDATE of the messages archive & delete would match,
-    for the years bulk operations offer (#15).
+) -> Iterator[int]:
+    """Read the INTERNALDATE of each message archive & delete would match, for the years bulk
+    operations offer (#15): read once, row by row, however many years they span, so that one
+    wild date, such as year 1, costs nothing more (#162).
 
     Args:
         cache: The header cache.
@@ -1279,15 +1280,15 @@ def selection_span(
         folder: Only this folder, as sync lists it.
         ids: Only these rows of the header cache's ``server_messages``.
 
-    Returns:
-        The two moments, in Unix seconds; None when no message with a date matches.
+    Yields:
+        Each matched message's INTERNALDATE, in Unix seconds; none for one without.
     """
     params = _selectable(account, _selection(folder, None, None, ids))
-    statement = f"""SELECT min(m.internal_date), max(m.internal_date)
-        FROM server_messages m JOIN folders f ON f.id = m.folder_id
-        WHERE {_SELECTABLE}"""  # noqa: S608 - built from constants
-    first, last = cache.execute(statement, params).fetchone()
-    return None if first is None or last is None else (first, last)
+    statement = f"""SELECT m.internal_date FROM server_messages m
+        JOIN folders f ON f.id = m.folder_id
+        WHERE {_SELECTABLE} AND m.internal_date IS NOT NULL"""  # noqa: S608
+    for (moment,) in cache.execute(statement, params):
+        yield moment
 
 
 def selected_ids(
