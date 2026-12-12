@@ -450,6 +450,29 @@ def test_an_account_whose_only_vault_mail_is_its_outbox_keeps_its_id_retired(
     assert smtp.sent == []
 
 
+def test_removing_an_account_with_mail_waiting_in_its_outbox_warns_and_lists_it_so(
+    eml: Path, smtp: FakeSmtp, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Without the account nothing can send or file its outbox's mail: account remove warns of
+    it, and outbox list and retry say so rather than offer a retry that fails (#461)."""
+    write_config(CONFIG.format(undo=15))
+    monkeypatch.setattr(cli, "sleep", interrupt)
+    assert main(["send", str(eml)]) == 130
+    capsys.readouterr()
+    assert main(["account", "remove", "work"]) == 0
+    err = capsys.readouterr().err
+    assert "its outbox holds 1 message not sent or not filed yet (number 1)" in err
+    assert main(["outbox", "list"]) == 0
+    listed = capsys.readouterr().out
+    assert "its account, 'work', isn't in the config file any more: add it again" in listed
+    assert "retry sends it, discard cancels it" not in listed
+    assert main(["outbox", "retry", "1"]) == 1
+    assert "message 1 can't be sent: its account, 'work', isn't in the config" in (
+        capsys.readouterr().err
+    )
+    assert smtp.sent == []
+
+
 def test_removing_the_account_removes_its_identity_and_says_so(
     capsys: pytest.CaptureFixture[str],
 ) -> None:

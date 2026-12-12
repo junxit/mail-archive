@@ -1251,7 +1251,38 @@ def _account_remove(args: argparse.Namespace, backends: Backends) -> int:
                 "archived any."
             )
         )
+    _warn_of_waiting_mail(backends, config, account.id)
     return 0
+
+
+def _warn_of_waiting_mail(backends: Backends, config: Config, account_id: str) -> None:
+    """Warn that a removed account's outbox holds mail that wasn't sent or filed (#18), which
+    nothing can send or file until the account is added again."""
+    try:
+        if not (config.vault / MARKER).is_file():
+            return
+        vault = open_vault(config.vault, check_mounts=backends.check_mounts)
+        with _vault_db(vault) as vault_db:
+            waiting = [
+                each
+                for each in outbox_messages(vault_db, tuple(_STATE_ACTIONS))
+                if each.account == account_id
+            ]
+    except (VaultError, sqlite3.Error, DatabaseError, OSError) as error:
+        print(
+            f"mail-archive: warning: couldn't read its outbox: {safe_line(str(error))}",
+            file=sys.stderr,
+        )
+        return
+    if waiting:
+        numbers = ", ".join(str(each.id) for each in waiting)
+        print(
+            f"mail-archive: warning: its outbox holds {_count(len(waiting), 'message')} not sent "
+            f"or not filed yet (number {numbers}), which can't be sent or filed without the "
+            "account: add it again for that, or discard what wasn't sent with mail-archive "
+            "outbox discard.",
+            file=sys.stderr,
+        )
 
 
 def open_session(account: Account, *, password: str | None = None) -> ImapSession:
@@ -3605,9 +3636,31 @@ def _outbox_list(args: argparse.Namespace, backends: Backends) -> int:
         print(f"      {words}")
         if message.error and message.state is not State.FILED:
             print(f"      {safe_line(message.error)}")
-        if not busy and message.state in _STATE_ACTIONS:
+        if busy or message.state not in _STATE_ACTIONS:
+            continue
+        missing = _missing_for(config, message)
+        if missing is None:
             print(f"      mail-archive outbox {_STATE_ACTIONS[message.state]}")
+        elif message.state is State.SENT:
+            print(safe_line(f"      {missing}: add it again, and retry adds it to the Sent folder"))
+        else:
+            print(
+                safe_line(
+                    f"      {missing}: add it again, and retry sends it; mail-archive outbox "
+                    "discard discards it"
+                )
+            )
     return 0
+
+
+def _missing_for(config: Config, message: OutboxMessage) -> str | None:
+    """Say what a message of the outbox lacks in the config file to be sent or filed, if it
+    lacks anything: its account, as after ``account remove``, or its SMTP server."""
+    if not any(account.id == message.account for account in config.accounts):
+        return f"its account, {message.account!r}, isn't in the config file any more"
+    if config.smtp_server(message.smtp_server) is None:
+        return f"its SMTP server, {message.smtp_server!r}, isn't in the config file any more"
+    return None
 
 
 def _outbox_retry(args: argparse.Namespace, backends: Backends) -> int:
@@ -3621,6 +3674,12 @@ def _outbox_retry(args: argparse.Namespace, backends: Backends) -> int:
             return 0
         if message.state is State.DISCARDED:
             raise OutboxError(f"message {message.id} was discarded, so it won't be sent")
+        missing = _missing_for(config, message)
+        if missing is not None:
+            what = "filed" if message.state is State.SENT else "sent"
+            raise OutboxError(
+                f"message {message.id} can't be {what}: {missing}; add it again, then retry"
+            )
         server, account = _sender_parts(config, message.smtp_server, message.account)
         if message.state is State.SENT:
             return _file(backends, vault, vault_db, message.id, account, server, lock_dir=lock_dir)

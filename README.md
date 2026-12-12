@@ -1369,7 +1369,7 @@ go_to_sent = "g t"       # a chord: g, then t within a second
 | `identities[].email` | The address you send from: a message's From must be it. Each identity's is its own, whatever the letter case | required |
 | `identities[].name` | The display name that goes with it in From, with no control characters or line breaks | none |
 | `identities[].reply_to` | Where replies should go, for the Reply-To that compose (#19) adds | none |
-| `identities[].account` | The id of the account it belongs to: its mail waits in that account's outbox, and is added to that account's Sent folder. Removing the account removes its identities too | required |
+| `identities[].account` | The id of the account it belongs to: its mail waits in that account's outbox, and is added to that account's Sent folder. Removing the account removes its identities too, and warns of mail its outbox holds that wasn't sent or filed, which waits, unsendable, until the account is added again | required |
 | `identities[].smtp_server` | The name of the SMTP server it sends through | required |
 | `keys.<action>` | The keys for a TUI action, which replace its own: one key, such as `"n"`, `"?"`, `"ctrl+r"`, `"escape"` or `"f5"`, or a chord of two with a space between, such as `"g t"`, with commas between several. A key you give is taken from any other action that had it, and a key that starts a chord can't also stand alone | the built-in keys |
 
