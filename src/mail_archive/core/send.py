@@ -49,8 +49,13 @@ from mail_archive.config import SmtpServer
 
 logger = logging.getLogger(__name__)
 
-#: Seconds to wait to connect, and then for each reply or write, unless the caller says.
+#: Seconds to wait for each reply or write once logged in, unless the caller says.
 DEFAULT_TIMEOUT = 30.0
+
+#: Seconds to wait to connect, and for each reply or write while greeting the server, starting
+#: TLS and logging in, whatever a big message's handing over is given once logged in: a server
+#: that never answers costs this, not that (#461).
+CONNECT_TIMEOUT = 30.0
 
 #: What the client calls itself in ``EHLO``: an address literal, rather than the machine's own
 #: name, which would tell every server it sends through what the computer is called, and which
@@ -153,7 +158,8 @@ class SmtpOpener(Protocol):
         Args:
             server: The server.
             password: The password to log in with, which the caller read and doesn't keep.
-            timeout: Seconds to wait to connect, and then for each reply or write.
+            timeout: Seconds to wait for each reply or write once logged in. Connecting and
+                logging in wait no longer than :data:`CONNECT_TIMEOUT`.
 
         Returns:
             The connection, to be used in a ``with`` block.
@@ -182,7 +188,9 @@ def connect_smtp(
     Args:
         server: The server.
         password: The password, which isn't kept here.
-        timeout: Seconds to wait to connect, and then for each reply or write.
+        timeout: Seconds to wait for each reply or write once logged in, as the message is
+            handed over. Connecting, starting TLS and logging in wait no longer than
+            :data:`CONNECT_TIMEOUT` for each step, or ``timeout`` if it is shorter.
         ssl_context: How to verify the server. None trusts the system's CAs. One that doesn't
             check the certificate and the host name is refused.
 
@@ -200,6 +208,7 @@ def connect_smtp(
     if not _verifies(context):
         raise ValueError("the TLS context must check the certificate and the host name")
     where = f"{server.host}:{server.port}"
+    bound = min(timeout, CONNECT_TIMEOUT)
     smtp: smtplib.SMTP | None = None
     try:
         if server.tls == "implicit":
@@ -207,11 +216,11 @@ def connect_smtp(
                 server.host,
                 server.port,
                 local_hostname=EHLO_NAME,
-                timeout=timeout,
+                timeout=bound,
                 context=context,
             )
         else:
-            smtp = smtplib.SMTP(server.host, server.port, local_hostname=EHLO_NAME, timeout=timeout)
+            smtp = smtplib.SMTP(server.host, server.port, local_hostname=EHLO_NAME, timeout=bound)
             _greet(smtp, where)
             if not smtp.has_extn("starttls"):
                 raise SendError(
@@ -222,6 +231,9 @@ def connect_smtp(
             smtp.starttls(context=context)
         _greet(smtp, where)
         _log_in(smtp, server.username, password, where)
+        # From here on, the message's size decides how long a reply or a write may take.
+        smtp.timeout = timeout
+        smtp.sock.settimeout(timeout)
     except (smtplib.SMTPException, OSError) as error:  # ssl.SSLError is an OSError.
         if smtp is not None:
             _close(smtp)

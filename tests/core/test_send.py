@@ -3,9 +3,12 @@ failure means for the message: whether it can be sent again, or may have gone al
 
 import socket
 import ssl
+import time
 
 import pytest
 
+from mail_archive.config import make_smtp_server
+from mail_archive.core import send
 from mail_archive.core.send import (
     EHLO_NAME,
     Envelope,
@@ -125,8 +128,6 @@ def test_a_server_that_cant_be_reached_is_transient() -> None:
     with socket.socket() as unused:
         unused.bind(("127.0.0.1", 0))
         port = unused.getsockname()[1]
-    from mail_archive.config import make_smtp_server
-
     server = make_smtp_server(
         {"name": "gone", "host": "127.0.0.1", "port": port, "username": USERNAME}
     )
@@ -201,6 +202,46 @@ def test_a_connection_lost_while_the_message_is_handed_over_may_have_sent_it(
         with smtp, pytest.raises(SendError, match="may have been sent") as caught:
             smtp.submit(ENVELOPE, MESSAGE)
     assert caught.value.failure is Failure.UNKNOWN
+    assert len(server.handler.received) == 1
+
+
+@pytest.mark.parametrize("tls", ["implicit", "starttls"])
+def test_a_server_that_never_answers_costs_the_connect_bound_not_the_messages(
+    monkeypatch: pytest.MonkeyPatch, tls: str
+) -> None:
+    """However long a big message's handing over may take, connecting to a server that takes
+    the connection and never says a word waits only CONNECT_TIMEOUT (#461)."""
+    monkeypatch.setattr(send, "CONNECT_TIMEOUT", 0.5)
+    with socket.socket() as silent:
+        silent.bind(("127.0.0.1", 0))
+        silent.listen(1)  # The system takes the connection; nothing ever answers on it.
+        server = make_smtp_server(
+            {
+                "name": "silent",
+                "host": "127.0.0.1",
+                "port": silent.getsockname()[1],
+                "tls": tls,
+                "username": USERNAME,
+            }
+        )
+        started = time.monotonic()
+        with pytest.raises(SendError, match="couldn't reach 127.0.0.1") as caught:
+            connect_smtp(server, password=PASSWORD, timeout=20)
+        waited = time.monotonic() - started
+    assert caught.value.failure is Failure.TRANSIENT
+    assert waited < 10
+
+
+def test_once_logged_in_a_reply_may_take_as_long_as_the_message_needs(
+    smtp_certificates: Certificates,
+) -> None:
+    """The timeout a big message asks for holds from the login on, for handing it over."""
+    with SmtpTestServer(smtp_certificates) as server:
+        with connect_smtp(
+            server.config, password=PASSWORD, ssl_context=server.client, timeout=600
+        ) as smtp:
+            assert smtp._smtp.sock.gettimeout() == 600
+            smtp.submit(ENVELOPE, MESSAGE)
     assert len(server.handler.received) == 1
 
 

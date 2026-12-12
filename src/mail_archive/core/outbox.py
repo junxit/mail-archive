@@ -94,8 +94,9 @@ ATTEMPTS = 4
 #: Seconds to wait before the second attempt; each wait after doubles it: 5, 10 and 20.
 FIRST_WAIT = 5.0
 
-#: Seconds an SMTP connection waits for each reply or write, before the message's size adds
-#: time for handing it over (:func:`send_timeout`).
+#: Seconds a logged-in SMTP connection waits for each reply or write, before the message's size
+#: adds time for handing it over (:func:`send_timeout`). Connecting and logging in have a bound
+#: of their own, :data:`~mail_archive.core.send.CONNECT_TIMEOUT`, whatever the size.
 SEND_TIMEOUT = 30.0
 
 #: The slowest upload a message's handing over is given time for, in bytes a second.
@@ -678,7 +679,9 @@ class Connect(Protocol):
         """Connect and log in.
 
         Args:
-            timeout: Seconds to wait to connect, and then for each reply or write.
+            timeout: Seconds to wait for each reply or write once logged in, as the message is
+                handed over (:func:`send_timeout`). Connecting and logging in wait no longer
+                than :data:`~mail_archive.core.send.CONNECT_TIMEOUT`, whatever the size.
 
         Returns:
             The connection, to be used in a ``with`` block.
@@ -690,8 +693,8 @@ class Connect(Protocol):
 
 
 def send_timeout(size: int) -> float:
-    """Seconds an SMTP connection gives each reply or write, for a message of a size: enough to
-    hand it over at :data:`SLOWEST_UPLOAD`.
+    """Seconds a logged-in SMTP connection gives each reply or write, for a message of a size:
+    enough to hand it over at :data:`SLOWEST_UPLOAD`. Connecting doesn't wait this long.
 
     Args:
         size: The message's length in bytes.
